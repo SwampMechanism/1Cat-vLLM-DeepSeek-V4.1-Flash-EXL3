@@ -2,10 +2,12 @@
 
 Start with the [fork overview](../README.md). This branch uses `onecat` and `lib1cat_sm70.so` from the **same** build (ABI 20313). It is not interchangeable with upstream binaries.
 
-1. [Architecture, feature flags and build](deepseek-v41-1214-sm70.md)
-2. [Weights, Engram, packing and two-stage launch](1214-inputs.md)
-3. [Optional still images and matched text checks](1214-vision.md)
-4. [Benchmarks and test scope](1214-results.md) · [Saved counters and recalculation](1214-data/)
+1. [Build the engine and Engram adapter](deepseek-v41-1214-sm70.md#rebuild-the-measured-profile)
+2. [Download, verify and pack `.1cw`](1214-inputs.md) · [`prepare.sh`](../prepare.sh)
+3. [8× V100 launch parameters](1214-inputs.md#reference-launch) · [PP2 × TP4 launcher](../tools/v2/v100-exl3.sh) · [Optional still images](1214-vision.md)
+4. [Inside the Volta kernels](1214-kernels.md) · [Implementation notes](deepseek-v41-1214-sm70.md)
+5. [Build 10 + Vision B benchmarks](1214-results.md) · [Measurements and request generator](1214-data/)
+6. [Implementation history](1214-history.md) · [Test scope by build](1214-history.md#test-coverage-by-build)
 
 ## Inherited OneCat V2 documentation
 
