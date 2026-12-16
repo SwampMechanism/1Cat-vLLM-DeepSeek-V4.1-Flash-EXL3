@@ -40,11 +40,13 @@ pub(super) fn run_verify6_sparse_rejection(
     verify_k: usize,
     vocab_size: i32,
     stream: onecat_ops::OnecatStream,
+    proposal: Option<&onecat_ops::DeviceBuffer>,
+    #[cfg(feature = "pp-proposal-shadow")] proposals: &mut super::proposal_shadow::Shadow,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
     let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
     let sharded = runner.lm_head_is_sharded();
-    let has_pen = step.has_penalties();
+    let record_history = step.penalty_csr.is_none() && step.has_penalties();
     let want_lp = step.requests_logprobs();
     let max_top_lp = step.max_top_logprobs();
     let total_verify = b * vk;
@@ -59,7 +61,7 @@ pub(super) fn run_verify6_sparse_rejection(
             world_size,
             b,
             total_verify,
-            csr.1.len(),
+            csr.ids.len(),
             bias_csr.ids.len(),
             packed_masks.num_masked_rows,
             packed_masks.bitmask_words,
@@ -90,33 +92,35 @@ pub(super) fn run_verify6_sparse_rejection(
         let emit_lp = rank == 0 && want_lp && total_verify > 0;
         if sharded || rank == 0 {
             st.upload_filter_params(step, b, stream)?;
-            ops_spec::spec_rejection_sample_topk(
-                &OnecatSpecRejectionTopkDesc {
-                    gathered_packed: gathered,
-                    draft_tokens: st.d_draft_tokens as *const i32,
-                    temperatures: st.d_seq[B_TEMP] as *const f32,
-                    top_ps: st.d_seq[B_TOPP] as *const f32,
-                    top_ks: st.d_seq[B_TOPK] as *const i32,
-                    min_ps: st.d_seq[B_MINP] as *const f32,
-                    out_accepted_counts: st.d_seq[B_ACNT] as *mut i32,
-                    out_accepted_tokens: st.d_acc_tokens as *mut i32,
-                    out_accepted_logprobs: if emit_lp {
-                        st.d_out_logprobs as *mut f32
-                    } else {
-                        ptr::null_mut()
-                    },
-                    seeds: st.d_seeds.cast(),
-                    step_offset: step.step_offset,
-                    tp_size,
-                    num_seqs: b as i32,
-                    verify_k: vk as i32,
-                    k: SPARSE_K as i32,
-                    draft_row_stride: vk as i32,
-                    draft_col_offset: 1,
-                    ..OnecatSpecRejectionTopkDesc::default()
+            let desc = OnecatSpecRejectionTopkDesc {
+                gathered_packed: gathered,
+                draft_tokens: st.d_draft_tokens as *const i32,
+                temperatures: st.d_seq[B_TEMP] as *const f32,
+                top_ps: st.d_seq[B_TOPP] as *const f32,
+                top_ks: st.d_seq[B_TOPK] as *const i32,
+                min_ps: st.d_seq[B_MINP] as *const f32,
+                out_accepted_counts: st.d_seq[B_ACNT] as *mut i32,
+                out_accepted_tokens: st.d_acc_tokens as *mut i32,
+                out_accepted_logprobs: if emit_lp {
+                    st.d_out_logprobs as *mut f32
+                } else {
+                    ptr::null_mut()
                 },
-                stream,
-            )?;
+                seeds: st.d_seeds.cast(),
+                step_offset: step.step_offset,
+                tp_size,
+                num_seqs: b as i32,
+                verify_k: vk as i32,
+                k: SPARSE_K as i32,
+                draft_row_stride: vk as i32,
+                draft_col_offset: 1,
+                ..OnecatSpecRejectionTopkDesc::default()
+            };
+            if let Some(q) = proposal {
+                ops_spec::spec_rejection_sample_sparse(&desc, q, stream)?;
+            } else {
+                ops_spec::spec_rejection_sample_topk(&desc, stream)?;
+            }
         }
         if !sharded && world_size > 1 {
             let c = tp_comm.ok_or_else(|| {
@@ -181,6 +185,12 @@ pub(super) fn run_verify6_sparse_rejection(
             d2h(&mut top_vals, st.d_out_top_lp_vals as *const c_void, stream)?;
             d2h(&mut top_ids, st.d_out_top_lp_ids as *const c_void, stream)?;
         }
+        #[cfg(feature = "pp-proposal-shadow")]
+        let observed = rank == 0
+            && sharded
+            && world_size == 4
+            && b == 1
+            && proposals.enqueue(runner, vk, gathered, stream)?;
         let mut counts = vec![0i32; b];
         let mut tokens = vec![0i32; total_verify];
         d2h(&mut counts, st.d_seq[B_ACNT] as *const c_void, stream)?;
@@ -189,10 +199,18 @@ pub(super) fn run_verify6_sparse_rejection(
             d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
         }
         stream_sync(stream)?;
+        anyhow::ensure!(
+            proposal.is_none() || (counts.len() == 1 && (1..=vk as i32).contains(&counts[0])),
+            "invalid sparse q result"
+        );
+        #[cfg(feature = "pp-proposal-shadow")]
+        if observed {
+            proposals.after_sync(step, vocab_size);
+        }
         if packed_masks.num_masked_rows > 0 {
             clamp_masked_verify_counts(step, &mut counts);
         }
-        if has_pen {
+        if record_history {
             st.hist
                 .record_verify_accepts(&step.input.state_slots, &counts, &tokens, vk);
         }
@@ -226,7 +244,7 @@ pub(super) fn run_standard_sample(
 
     let want_lp = step.requests_logprobs();
     let max_top_lp = step.max_top_logprobs();
-    let use_sparse = step.top_ks.iter().all(|&tk| tk <= SPARSE_K as i32);
+    let use_sparse = step.sparse_batch();
     let temps = pad_slice(&step.temperatures, b, 0.0);
 
     let bias_csr = pack_pp_bias_csr(&step.logit_bias, b);
@@ -239,7 +257,7 @@ pub(super) fn run_standard_sample(
             world_size,
             b,
             b,
-            csr.1.len(),
+            csr.ids.len(),
             bias_csr.ids.len(),
             packed_masks.num_masked_rows,
             packed_masks.bitmask_words,

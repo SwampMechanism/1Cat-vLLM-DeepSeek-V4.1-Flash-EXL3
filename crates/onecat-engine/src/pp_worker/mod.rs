@@ -5,20 +5,35 @@
 // double-buffered `[2]` rank-0 IB NCCL P2P activation handoff + local NVLink P2P TP4 broadcast
 // across 4 cluster nodes over 56G FDR IB.
 
+#[cfg(feature = "pp-adaptive-b1")]
+mod adaptive_b1;
 mod adaptive_verify;
+mod admission;
 mod coordinator;
+mod decode_b1;
 mod dspark;
+#[cfg(feature = "pp-sparse-q")]
+mod group_draft;
 mod ib_ring;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
+#[cfg(feature = "pp-proposal-shadow")]
+mod proposal_shadow;
+#[cfg(feature = "pp-proposal-shadow")]
+mod proposal_stats;
 mod radix_sync;
+#[cfg(feature = "pp-sparse-q")]
+mod sparse_q;
 mod stage_sparse_state;
 mod stage_step;
 mod stage_step_pack;
 mod stage_step_spec;
 mod stage_worker;
 mod stage_worker_init;
+mod step_gate;
+mod stream_prefill;
+mod verify_contract;
 mod wire;
 mod wire_codec;
 mod wire_ext;
@@ -30,8 +45,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use tracing::{error, info, warn};
+use onecat_plan::{EngineConfig, ModelConfig};
+use tracing::{error, info};
 
 pub(crate) use self::coordinator::PpCoordinator;
 #[allow(unused_imports)]
@@ -39,8 +54,8 @@ pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
-    TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
+    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY,
+    TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
 };
 
 // ============================================================================
@@ -67,7 +82,7 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     let abi = verify_abi_version()?;
     let hw_infos = probe_all_devices()?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
+    let plan = crate::resolve_execution_plan(&config, &hw_infos, &model_cfg)?;
     plan.print_manifest();
     info!(
         abi_version = abi,
@@ -77,14 +92,16 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
         "booting multi-node PP worker"
     );
 
+    let contract = admission::Admission::local(&config, &model_cfg, &plan)?;
     let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
     let _ = master.set_nodelay(true);
 
-    let mut hello = WireWriter::with_capacity(12);
+    let mut hello = WireWriter::with_capacity(192);
     hello.u32(config.pp_stage as u32);
     hello.u32(config.tp_size as u32);
     hello.u32(config.pp_size as u32);
-    write_frame(&mut master, TAG_HELLO, &hello.buf)?;
+    contract.append(&mut hello);
+    write_frame(&mut master, contract.tag(), &hello.buf)?;
 
     let num_links = config.pp_size - 1;
     let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
@@ -136,6 +153,8 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     } else {
         None
     };
+    // A flag alone cannot wake the TCP reader blocked on the next frame.
+    let failure_socket = master.try_clone().context("cloning PP failure socket")?;
     let (pending_tx, pending_rx) = std_mpsc::channel::<u32>();
     let worker_failed = Arc::new(AtomicBool::new(false));
     let failed_c = Arc::clone(&worker_failed);
@@ -179,6 +198,9 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
                     }
                 }
             }
+            if failed_c.load(Ordering::Acquire) {
+                let _ = failure_socket.shutdown(std::net::Shutdown::Both);
+            }
         })
         .with_context(|| format!("failed spawning PP stage {pp_stage} reply collector thread"))?;
 
@@ -191,8 +213,9 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
         let (tag, payload) = match read_frame(&mut master) {
             Ok(f) => f,
             Err(e) => {
-                warn!(pp_stage, error = %e, "PP master connection closed; exiting");
+                // The only graceful exit after readiness is TAG_SHUTDOWN.
                 reader_aborted = true;
+                loop_err = Some(e.context("PP master connection lost before shutdown"));
                 break;
             }
         };
@@ -208,6 +231,7 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
                         Ok(mb_id) => {
                             if pending_tx.send(mb_id).is_err() {
                                 reader_aborted = true;
+                                loop_err = Some(anyhow::anyhow!("PP reply collector disconnected"));
                                 break;
                             }
                         }
@@ -239,10 +263,13 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
         pool.abort_ib_recv("PP worker reader stopped");
     }
     drop(pending_tx);
-    let _ = reply_handle.join();
+    let reply = reply_handle.join();
     pool.shutdown();
     if let Some(e) = loop_err {
         return Err(e);
+    }
+    if reply.is_err() || worker_failed.load(Ordering::Acquire) {
+        bail!("PP stage {pp_stage} reply worker failed");
     }
     Ok(())
 }

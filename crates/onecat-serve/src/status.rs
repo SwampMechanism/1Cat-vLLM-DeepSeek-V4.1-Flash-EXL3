@@ -5,7 +5,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use onecat_engine::{EngineStats, PleWarmupSnapshot, StartupBreakdown, ple_warmup_status};
+use onecat_engine::{
+    EngineStats, PleWarmupSnapshot, RollingThroughput, StartupBreakdown, ple_warmup_status,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tracing::warn;
@@ -102,6 +104,17 @@ pub(crate) fn build_throughput_status(st: &EngineStats, metrics: &ServeMetrics) 
     json!({
         "last_prefill_tps": st.last_prefill_tps,
         "last_decode_tps": st.last_decode_tps,
+        "rolling": {
+            "window_seconds": RollingThroughput::WINDOW_SECONDS,
+            "coverage_seconds": st.rolling.coverage_seconds,
+            "prefill_tps": st.rolling.prefill_tps,
+            "decode_tps": st.rolling.decode_tps,
+            "spec_batch_rounds": st.rolling.spec_batch_rounds,
+            "spec_seq_rounds": st.rolling.spec_seq_rounds,
+            "spec_ms_per_batch_round": st.rolling.spec_ms_per_batch_round,
+            "spec_tokens_per_batch_round": st.rolling.spec_tokens_per_batch_round,
+            "spec_tokens_per_seq_round": st.rolling.spec_tokens_per_seq_round,
+        },
         "total_prompt_tokens": st.total_prompt_tokens,
         "total_completion_tokens": st.total_completion_tokens,
         "total_prefill_tokens": st.total_prompt_tokens,
@@ -187,7 +200,7 @@ pub(crate) fn build_kv_status(
         "graph_padding_blocks_excluded": startup.kv_resident.graph_padding_blocks_excluded,
         "effective_max_context": max_context,
         "configured_max_concurrency": max_concurrency,
-        "kv_full_ctx_slots": kv_capacity_tokens.checked_div(max_context).unwrap_or(0),
+        "kv_full_ctx_slots": st.kv_blocks_total.checked_div(max_context.div_ceil(block_size.max(1))).unwrap_or(0),
         "usable_gdn_slots": startup.kv_resident.usable_gdn_slots,
         "prefix_gdn_slots": startup.kv_resident.prefix_gdn_slots,
         "warm_prefix_streams": startup.kv_resident.warm_prefix_streams(),

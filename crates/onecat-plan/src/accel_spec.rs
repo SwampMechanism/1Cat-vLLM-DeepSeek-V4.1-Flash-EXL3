@@ -163,6 +163,12 @@ pub(crate) fn resolve_drafter_presence(
         })
     };
     let has_dspark = match model_cfg.family {
+        // EXL3 uses an explicit PP contract: PP1 must pass the complete sidecar
+        // admission in Exl3Stage::resolve, PP0 only schedules and verifies. Do not
+        // infer PP0's mode from rank0.1cw in a sibling cache or a stale pack_meta.
+        ModelFamily::DeepseekV41 if model_cfg.quant_scheme == crate::QuantScheme::Exl3Mul1 => {
+            config.mtp_steps == crate::exl3::DRAFT_STEPS
+        }
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
                 v

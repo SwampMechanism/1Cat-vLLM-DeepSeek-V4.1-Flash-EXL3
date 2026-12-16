@@ -28,6 +28,57 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
+    /// Optional diagnostic scratch left by the previous B1 Markov replay.
+    /// Enqueue only on rank zero's compute stream before the next draft;
+    /// the caller owns the pinned destination through the normal sample fence.
+    #[cfg(feature = "dspark-proposal-shadow")]
+    pub fn dspark_read_proposal_sample(
+        &self,
+        dst: &mut [u32],
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        const OFFSET: usize = 12 * 1024; // kShadowOffset in v41_markov_5step.cu
+        if self.rank != 0
+            || self.tp_size != 4
+            || self.pp_size != 2
+            || !self.is_last_stage()
+            || self.lm_head.p2p_ll_handle().is_none()
+            || self.dspark_draft_graph_bucket(1) != Some(1)
+            || dst.len() != 42
+        {
+            return Ok(false);
+        }
+        let ws = &self.dspark_ref()?.d_markov_state_ws;
+        if ws.len() < OFFSET + std::mem::size_of_val(dst) {
+            return Ok(false);
+        }
+        ops_mem::memcpy_d2h_slice_async(dst, DevicePtr::from_buf_offset(ws, OFFSET), stream)?;
+        Ok(true)
+    }
+
+    /// Immediately after the B1 replay, before the usual rank-zero draft
+    /// fence. The caller keeps `dst` pinned and alive through that fence.
+    pub fn dspark_read_groups(&self, dst: &mut [u32], stream: OnecatStream) -> Result<bool> {
+        const OFFSET: usize = 13 * 1024;
+        if self.rank != 0
+            || self.tp_size != 4
+            || self.pp_size != 2
+            || !self.is_last_stage()
+            || self.vocab_size != 129_280
+            || self.lm_head.p2p_ll_handle().is_none()
+            || self.dspark_draft_graph_bucket(1) != Some(1)
+            || dst.len() != 162
+        {
+            return Ok(false);
+        }
+        let ws = &self.dspark_ref()?.d_markov_state_ws;
+        if ws.len() < 16 * 1024 {
+            return Ok(false);
+        }
+        ops_mem::memcpy_d2h_slice_async(dst, DevicePtr::from_buf_offset(ws, OFFSET), stream)?;
+        Ok(true)
+    }
+
     /// Configures target aux feature capture for an eager prefill chunk (last <=128 tokens/seq).
     /// Returns `(ctx_slots, ctx_positions)` to pass to `dspark_commit_context_kv` right after forward.
     pub fn dspark_prepare_prefill_aux(
@@ -41,9 +92,8 @@ impl DeepseekV41Rank {
         let mut src_indices = Vec::new();
         let mut ctx_slots = Vec::new();
         let mut ctx_positions = Vec::new();
-        let per_seq_cap = (DSPARK_AUX_MAX_TOKS / (input.num_seqs.max(1) as usize))
-            .min(DSV41_SLIDING_WINDOW as usize)
-            .max(1);
+        let per_seq_cap = DSV41_SLIDING_WINDOW as usize;
+        let capacity = dspark.h_ctx_slots.len();
         for s in 0..(input.num_seqs as usize) {
             let first = input.query_start_loc[s] as usize;
             let end = input.query_start_loc[s + 1] as usize;
@@ -63,8 +113,8 @@ impl DeepseekV41Rank {
                 .take(end)
                 .skip(keep_start)
             {
-                if src_indices.len() >= DSPARK_AUX_MAX_TOKS {
-                    break;
+                if src_indices.len() >= capacity {
+                    bail!("DSpark prefill exceeds {capacity} aux rows");
                 }
                 src_indices.push(tok as i32);
                 ctx_slots.push(slot);
@@ -72,13 +122,16 @@ impl DeepseekV41Rank {
             }
         }
         let count = src_indices.len();
-        if count > 0 {
+        // Small prompts and chunk tails use the input rows in order. As on
+        // verify, pass a null index pointer rather than uploading the identity.
+        let direct = count > 0 && count == input.num_tokens as usize;
+        if count > 0 && !direct {
             dspark
                 .d_aux_src_idx
                 .copy_from_host_slice(&src_indices, stream)?;
         }
         dspark.aux_capture_count = count as i32;
-        dspark.aux_capture_direct = false;
+        dspark.aux_capture_direct = direct;
         Ok((ctx_slots, ctx_positions))
     }
 
@@ -177,7 +230,12 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<usize> {
         let b = input.num_seqs.max(0) as usize;
-        let count = (b * verify_k).min(DSPARK_AUX_MAX_TOKS);
+        let count = b.saturating_mul(verify_k);
+        if count > DSPARK_MAX_DRAFT_BATCH * super::types::DSPARK_VERIFY_K
+            || count != input.num_tokens as usize
+        {
+            bail!("invalid DSpark verify extent {b} x {verify_k}");
+        }
         if count == 0 || self.dspark.is_none() {
             return Ok(0);
         }
@@ -248,12 +306,15 @@ impl DeepseekV41Rank {
         positions: &[i32],
         stream: OnecatStream,
     ) -> Result<()> {
-        let count = state_slots
-            .len()
-            .min(positions.len())
-            .min(DSPARK_AUX_MAX_TOKS);
+        let count = state_slots.len();
         if count == 0 || self.dspark.is_none() {
             return Ok(());
+        }
+        if count != positions.len()
+            || count > self.dspark_ref()?.h_ctx_slots.len()
+            || count > self.step_io.max_step_tokens
+        {
+            bail!("invalid DSpark commit size {count}");
         }
         let use_bucket = self.dspark_ref()?.ctx_runner.select_bucket(count);
         let run_count = use_bucket.unwrap_or(count);
@@ -434,6 +495,7 @@ impl DeepseekV41Rank {
                 t,
                 hidden_elems,
                 stream,
+                None,
             )?;
 
             if li + 1 < dspark.layers.len() {

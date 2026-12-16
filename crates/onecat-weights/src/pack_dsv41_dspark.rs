@@ -21,24 +21,71 @@ use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_bf16_raw, bytes_to_f32_raw, copy_support_files_with_compat,
 };
 
+mod preflight;
+pub(crate) use preflight::StageDraft;
+
+pub(crate) const SIDECAR: &str = "dsv41_dspark";
+/// Maximum per-rank MXFP4 intermediate dimension in the 1214 DSpark runner.
+pub const DSPARK_MAX_LOCAL_INTER: usize = 2304;
+
+/// Bind both sets of ordered rank manifests, including their shared generation
+/// salt. This detects accidental mixing, not malicious edits or payload damage.
+pub(crate) fn pair_hashes(pack: &Path, draft: &Path, tp: usize) -> Result<Vec<u64>> {
+    let mut hashes = Vec::new();
+    for dir in [pack, draft] {
+        for rank in 0..tp {
+            let path = crate::WeightArena::rank_file_path(dir, rank);
+            let (_, header) = crate::OnecwHeader::open(&path)?;
+            anyhow::ensure!(
+                header.rank as usize == rank && header.manifest_fnv64 != 0,
+                "invalid paired rank header {}",
+                path.display()
+            );
+            hashes.push(header.manifest_fnv64);
+        }
+    }
+    Ok(hashes)
+}
+
+/// Resolve only the private draft by default. A relocated explicit copy must
+/// still be the exact generation recorded at PP1 publication, even without
+/// per-tensor checksums. The normal reader verifies the actual manifest bytes.
+pub fn paired_dspark_dir(
+    pack: &Path,
+    explicit: Option<&Path>,
+    tp: usize,
+) -> Result<std::path::PathBuf> {
+    let draft = explicit.map_or_else(|| pack.join(SIDECAR), Path::to_owned);
+    let info: Value = serde_json::from_slice(&fs::read(pack.join("stage_info.json"))?)?;
+    let hashes = pair_hashes(pack, &draft, tp)?;
+    anyhow::ensure!(
+        info["dspark_manifest_hashes"] == serde_json::json!(hashes),
+        "EXL3 target/DSpark generation mismatch; use the paired PP1 pack and its nested {SIDECAR}"
+    );
+    Ok(draft)
+}
+
 /// Packs the DeepSeek-V4.1 DSpark5 3-layer speculative drafter into a TP-sharded `.1cw` sidecar.
 pub fn pack_deepseek_v41_dspark(
     model_dir: &Path,
     out_dir: &Path,
     opts: &DsparkPackOptions,
 ) -> Result<PackSummary> {
+    let cfg: Value = serde_json::from_slice(&fs::read(model_dir.join("config.json"))?)?;
+    let counts = preflight::draft_counts(&cfg)?;
+    let store = RawSafetensorsStore::open(model_dir)?;
+    pack_store(model_dir, out_dir, opts, &store, counts, None)
+}
+
+fn pack_store(
+    model_dir: &Path,
+    out_dir: &Path,
+    opts: &DsparkPackOptions,
+    store: &RawSafetensorsStore,
+    (num_layers, num_experts): (usize, usize),
+    embedding: Option<(&RawSafetensorsStore, &str, u64)>,
+) -> Result<PackSummary> {
     let t0 = Instant::now();
-    fs::create_dir_all(out_dir)?;
-    let cfg: Value = serde_json::from_str(&fs::read_to_string(model_dir.join("config.json"))?)?;
-    let num_layers = cfg
-        .get("num_hidden_layers")
-        .and_then(Value::as_u64)
-        .unwrap_or(3) as usize;
-    let num_experts = cfg
-        .get("dspark_n_routed_experts")
-        .or_else(|| cfg.get("n_routed_experts"))
-        .and_then(Value::as_u64)
-        .unwrap_or(128) as usize;
     let tp = opts.tp_size;
     if !matches!(tp, 1 | 2 | 4 | 8) {
         bail!("DSpark5 packer requires tp_size in {{1, 2, 4, 8}} (got {tp})");
@@ -46,7 +93,6 @@ pub fn pack_deepseek_v41_dspark(
     let arch = "DSparkDeepseekV41ForCausalLM";
     let last_l = num_layers.saturating_sub(1);
 
-    let store = RawSafetensorsStore::open(model_dir)?;
     let mut writers: Vec<StreamingOnecwWriter> = (0..tp)
         .map(|r| {
             StreamingOnecwWriter::create(
@@ -65,7 +111,19 @@ pub fn pack_deepseek_v41_dspark(
         .collect::<Result<Vec<_>>>()?;
 
     // Phase 1: Replicated
-    if let Some(ref ef) = opts.embed_from {
+    if let Some((backbone, key, generation)) = embedding {
+        for writer in &mut writers {
+            writer.dspark_generation = Some(generation);
+        }
+        emit_rep_fp16(
+            &mut writers,
+            backbone,
+            key,
+            "embed_tokens.weight",
+            opts.checksum,
+        )?;
+        backbone.release_shard(key);
+    } else if let Some(ref ef) = opts.embed_from {
         let (eb, esh) = load_embed_tokens_fp16(ef)?;
         emit_rep_bytes(
             &mut writers,
@@ -79,7 +137,7 @@ pub fn pack_deepseek_v41_dspark(
     }
     emit_fp8_linear(
         &mut writers,
-        &store,
+        store,
         "mtp.0.main_proj",
         "main_proj",
         Fp8Mode::Replicated,
@@ -87,7 +145,7 @@ pub fn pack_deepseek_v41_dspark(
     )?;
     emit_rep_fp16(
         &mut writers,
-        &store,
+        store,
         "mtp.0.main_norm.weight",
         "main_norm.weight",
         opts.checksum,
@@ -95,7 +153,7 @@ pub fn pack_deepseek_v41_dspark(
     let last_norm = format!("mtp.{last_l}.norm.weight");
     emit_rep_fp16(
         &mut writers,
-        &store,
+        store,
         &last_norm,
         "norm.weight",
         opts.checksum,
@@ -103,7 +161,7 @@ pub fn pack_deepseek_v41_dspark(
     let m_emb = format!("mtp.{last_l}.markov_head.embed.weight");
     emit_rep_fp16(
         &mut writers,
-        &store,
+        store,
         &m_emb,
         "markov_embed.weight",
         opts.checksum,
@@ -120,7 +178,7 @@ pub fn pack_deepseek_v41_dspark(
         ] {
             emit_rep_fp16(
                 &mut writers,
-                &store,
+                store,
                 &format!("{sp}.{suffix}"),
                 &format!("{dp}.{suffix}"),
                 opts.checksum,
@@ -129,21 +187,21 @@ pub fn pack_deepseek_v41_dspark(
         for hc in ["hc_attn", "hc_ffn"] {
             emit_rep_fp16(
                 &mut writers,
-                &store,
+                store,
                 &format!("{sp}.{hc}_fn"),
                 &format!("{dp}.{hc}_fn.weight"),
                 opts.checksum,
             )?;
             emit_rep_fp32(
                 &mut writers,
-                &store,
+                store,
                 &format!("{sp}.{hc}_base"),
                 &format!("{dp}.{hc}_base"),
                 opts.checksum,
             )?;
             emit_rep_fp32(
                 &mut writers,
-                &store,
+                store,
                 &format!("{sp}.{hc}_scale"),
                 &format!("{dp}.{hc}_scale"),
                 opts.checksum,
@@ -151,7 +209,7 @@ pub fn pack_deepseek_v41_dspark(
         }
         emit_fp8_linear(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.attn.wq_a"),
             &format!("{dp}.attn.wq_a"),
             Fp8Mode::Replicated,
@@ -159,7 +217,7 @@ pub fn pack_deepseek_v41_dspark(
         )?;
         emit_fp8_linear(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.attn.wkv"),
             &format!("{dp}.attn.wkv"),
             Fp8Mode::Replicated,
@@ -167,14 +225,14 @@ pub fn pack_deepseek_v41_dspark(
         )?;
         emit_rep_fp16(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.ffn.gate.weight"),
             &format!("{dp}.ffn.gate.weight"),
             opts.checksum,
         )?;
         emit_rep_fp32(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.ffn.gate.bias"),
             &format!("{dp}.ffn.gate.bias"),
             opts.checksum,
@@ -190,7 +248,7 @@ pub fn pack_deepseek_v41_dspark(
         let dp = format!("layers.{l}");
         emit_fp8_linear(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.attn.wq_b"),
             &format!("{dp}.attn.wq_b"),
             Fp8Mode::Col,
@@ -198,7 +256,7 @@ pub fn pack_deepseek_v41_dspark(
         )?;
         emit_fp8_linear(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.attn.wo_a"),
             &format!("{dp}.attn.wo_a"),
             Fp8Mode::Col,
@@ -206,7 +264,7 @@ pub fn pack_deepseek_v41_dspark(
         )?;
         emit_fp8_linear(
             &mut writers,
-            &store,
+            store,
             &format!("{sp}.attn.wo_b"),
             &format!("{dp}.attn.wo_b"),
             Fp8Mode::Row,
@@ -238,8 +296,8 @@ pub fn pack_deepseek_v41_dspark(
             per_rank: sink_ranks,
         };
         write_sharded_entries_parallel(&mut writers, &[sink_entry], opts.checksum)?;
-        emit_shared_expert_fp8(&mut writers, &store, &sp, &dp, opts.checksum)?;
-        emit_mxfp4_experts_streaming(&mut writers, &store, &sp, &dp, num_experts)?;
+        emit_shared_expert_fp8(&mut writers, store, &sp, &dp, opts.checksum)?;
+        emit_mxfp4_experts_streaming(&mut writers, store, &sp, &dp, num_experts)?;
         write_ranks_parallel(&mut writers, |_r, w| w.flush_data())?;
     }
 

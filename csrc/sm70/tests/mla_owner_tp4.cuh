@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: Apache-2.0
+// test_mla_tp4 --tp4-owner, with the ONECAT_TARGET_FAST library. Reuse the
+// verify fixture, not its compact score layout or candidate-consumer path.
+#pragma once
+
+namespace mla_owner {
+namespace v = mla_verify;
+enum Path { Dense = 1, Owner = 2 };  // Separate graph keys, same addresses.
+constexpr int kTable = v::kMaxPages + 1;  // Maximum stride including dummy.
+constexpr int kProbePages = 2048;  // Disjoint from the random history, ending at 65535.
+
+struct Rank {
+  OnecatStream stream;
+  OnecatGraphCache graph;
+  v::Queries* in;
+  OnecatMlaIndexPartialDesc score;
+  v::Guarded<float> scores;
+  v::Guarded<int32_t> top, blocks;
+  v::Guarded<uint8_t> separate;
+  uint8_t* scratch;
+};
+
+// Keep the ordered dense differential. Probe scores and winner sets also
+// have a closed-form answer independent of either GPU path or scatter order.
+struct Reference {
+  std::vector<float> scores;
+  std::vector<int32_t> top, blocks;
+
+  void compare(int r, Rank& g, Path path, int live, const float* s,
+               const int32_t* probe) {
+    const int rows = g.score.num_rows, width = g.score.max_comp_len;
+    const int page = g.score.page_size_comp, end = kBlocks * page;
+    auto tag = [&](int col) {
+      const int pb = probe[col / page];
+      return unsigned(pb) < kBlocks ? pb * page + col % page + 1 : 0;
+    };
+    const auto* ids = g.top.read(r, g.stream);
+    const auto* list = g.blocks.read(r, g.stream);
+    if (path == Dense && !r) {
+      scores.assign(s, s + rows * width);
+      top.assign(ids, ids + rows * v::kTop);
+      blocks.assign(list, list + rows * v::kIds);
+    }
+    for (int t = 0; t < rows; ++t) {
+      const int n = (live - rows + t + 1) / g.score.ratio;
+      const float scale = 15.f / (1 << (8 + t));  // Sum of the four probe weights.
+      for (int j = 0; j < width; ++j) {
+        const int i = t * width + j;
+        // Require +0 bits for both invalid physical pages and causal padding.
+        const float want = j >= n ? 0.f : (probe ? scale * tag(j) : scores[i]);
+        if (!std::isfinite(s[i]) || std::memcmp(s + i, &want, sizeof(float))) {
+          fail("path=%d rank=%d live=%d score[%d,%d] got %a want %a",
+               int(path), r, live, t, j, s[i], want);
+        }
+      }
+      std::vector<uint8_t> seen(n);
+      for (int j = 0; j < v::kTop; ++j) {
+        const int i = t * v::kTop + j, id = ids[i];
+        const int want = n <= v::kTop ? (j < n ? j : -1) : top[i];
+        if (id != want || (j < n && (id < 0 || id >= n))) {
+          fail("path=%d rank=%d live=%d top[%d,%d] got %d want %d",
+               int(path), r, live, t, j, id, want);
+        }
+        if (j < n && (seen[id]++ || (probe && tag(id) <= end - v::kTop))) {
+          fail("rank=%d row=%d duplicate or nonwinning key %d", r, t, id);
+        }
+      }
+      const bool defined = g.score.ratio == 1 && n > v::kCols;
+      const int newest = (n - 1) / v::kLanes;
+      const int cutoff = end - (v::kIds - 1) * v::kLanes;
+      if (defined) seen.assign(newest + 1, 0);
+      for (int j = 0; j < v::kIds; ++j) {
+        const int i = t * v::kIds + j, id = list[i];
+        const int want = !defined ? 0x55555555
+                                  : (j == v::kIds - 1 ? newest : blocks[i]);
+        if (id != want || (defined && (id < 0 || id > newest))) {
+          fail("path=%d rank=%d live=%d block[%d,%d] got %d want %d",
+               int(path), r, live, t, j, id, want);
+        }
+        if (defined && (seen[id]++ ||
+                        (probe && id != newest && tag(id * v::kLanes) <= cutoff))) {
+          fail("rank=%d row=%d duplicate or nonwinning block %d", r, t, id);
+        }
+      }
+    }
+  }
+};
+
+#if defined(ONECAT_TARGET_FAST) && ONECAT_TARGET_FAST
+// Reuse the last checked owner's gathered Q packets. Compare the raw planes
+// before any TP reduction. No extra symbol, host flag or alternate production
+// dispatch: these two single-kernel graphs live only in the test executable.
+void time_stripes(Rank* gpu, int rows, int ratio, int horizon) {
+  constexpr int pairs = 10, launches = 8;
+  float times[2][pairs][kTP]{};
+  v::all_ranks([&](int r) {
+    auto& g = gpu[r];
+    auto d = g.score;
+    const auto* packet = g.scratch + rows * kVerifyPacketRowBytes;
+    d.q_idx_fp16 = packet;
+    d.q_weights_fp32 = reinterpret_cast<const float*>(packet + rows * kVerifyQRowBytes);
+    const int count = rows * d.max_comp_len;
+    const auto cu = onecat::detail::unwrap_stream(g.stream);
+    const dim3 grid(kVerifyTiles / 4, 4);
+    std::vector<float> ref;
+    for (int path : {0, 1}) {
+      CHECK_OK(onecat_graph_begin_capture(g.graph, g.stream));
+      if (path == 0) {
+        v41_mla_index_score_verify_kernel<false><<<grid, kVerifyThreads, 0, cu>>>(d);
+      } else {
+        v41_mla_index_score_verify_kernel<true><<<grid, kVerifyThreads, 0, cu>>>(d);
+      }
+      if (cudaGetLastError() != cudaSuccess) fail("stripe capture rank=%d", r);
+      CHECK_OK(onecat_graph_end_capture(g.graph, path + 3, g.stream));
+      // Poison only the planes; for contiguous allocations scratch follows them.
+      CHECK_OK(onecat_memset_async(d.out_scores, path ? 0xff : 0x55, count * sizeof(float), g.stream));
+      CHECK_OK(onecat_graph_launch(g.graph, path + 3, g.stream));
+      const float* scores = g.scores.read(r, g.stream);
+      if (!path) ref.assign(scores, scores + count);
+      else if (std::memcmp(scores, ref.data(), count * sizeof(float))) {
+        fail("raw stripe mismatch K=%d ratio=%d H=%d rank=%d", rows, ratio, horizon, r);
+      }
+    }
+    OnecatEvent start{}, stop{};
+    CHECK_OK(onecat_event_create(sessions[r], true, &start));
+    CHECK_OK(onecat_event_create(sessions[r], true, &stop));
+    auto batch = [&](int path) {
+      for (int n = 0; n < launches; ++n) CHECK_OK(onecat_graph_launch(g.graph, path + 3, g.stream));
+    };
+    batch(0);
+    batch(1);
+    CHECK_OK(onecat_stream_sync(g.stream));
+    for (int i = 0; i < pairs; ++i) {
+      for (int j = 0; j < 2; ++j) {
+        const int path = (i + j) % 2;
+        CHECK_OK(onecat_comm_barrier(comms[r], g.stream));
+        CHECK_OK(onecat_event_record(start, g.stream));
+        batch(path);
+        CHECK_OK(onecat_event_record(stop, g.stream));
+        CHECK_OK(onecat_event_sync(stop));
+        float& us = times[path][i][r];
+        CHECK_OK(onecat_event_elapsed_us(start, stop, &us));
+        if (!std::isfinite(us) || us <= 0.f) fail("invalid stripe time rank=%d", r);
+      }
+    }
+    onecat_event_destroy(stop);
+    onecat_event_destroy(start);
+  });
+  auto median = [&](int path) {
+    float slow[pairs];
+    for (int i = 0; i < pairs; ++i) {
+      const auto* t = times[path][i];
+      slow[i] = *std::max_element(t, t + kTP);
+    }
+    std::sort(slow, slow + pairs);
+    return (slow[4] + slow[5]) / (2 * launches);
+  };
+  std::printf("OWNER_STRIPE K=%d ratio=%d H=%d pairs=%d launches=%d raw=exact "
+              "generic_us=%.3f local_us=%.3f\n", rows, ratio, horizon, pairs, launches,
+              median(0), median(1));
+}
+#endif
+
+void run_case(const History& keys, int rows, int ratio, int horizon) {
+  const int width = horizon / ratio, page = kPage / ratio;
+  const size_t count = size_t(rows) * width, bytes = 65536 + 5 * count;
+  const bool contiguous = horizon == 131072;  // Production [FP32 scores][scratch].
+  std::fprintf(stderr, "MLA owner TP4 K=%d ratio=%d width=%d\n", rows, ratio,
+               width);
+  Rank gpu[kTP]{};
+  for (int r = 0; r < kTP; ++r) {
+    auto& g = gpu[r];
+    g.stream = onecat_session_compute_stream(sessions[r]);
+    CHECK_OK(onecat_graph_cache_create(sessions[r], &g.graph));
+    g.in = static_cast<v::Queries*>(alloc(r, sizeof(v::Queries)));
+    g.scores.init(r, count + (contiguous ? bytes / sizeof(float) : 0));
+    g.top.init(r, rows * v::kTop);
+    g.blocks.init(r, rows * v::kIds);
+    if (!contiguous) g.separate.init(r, bytes);
+    g.scratch = contiguous ? reinterpret_cast<uint8_t*>(g.scores.d + count) : g.separate.d;
+    g.score = {g.in->q, keys.local[r], g.in->w[0], g.in->table, g.in->seq,
+               g.in->pos, g.scores.d, rows, kIdxHeads, page, kTable, ratio,
+               width, keys.at(r)};
+  }
+  auto admission = [&](int r, bool check_only) {
+    auto& g = gpu[r];
+    g.scores.poison(g.stream, 0xff);
+    if (!contiguous) g.separate.poison(g.stream, 0x55);
+    if (check_only) {
+      CHECK_OK(onecat_attn_mla_index_owner_check(comms[r], &g.score, g.scratch, bytes, g.stream));
+    }
+    auto decline = [&](const char* what, void* out, void* tmp, size_t size) {
+      auto d = g.score;
+      d.out_scores = out;
+      auto call = check_only ? onecat_attn_mla_index_owner_check
+                             : onecat_attn_mla_index_score_owner_fp32;
+      if (call(comms[r], &d, tmp, size, g.stream) == ONECAT_OK) {
+        fail("rank=%d %s accepted %s", r, check_only ? "check" : "launch", what);
+      }
+    };
+    decline("short scratch", g.scores.d, g.scratch, bytes - 1);
+    if (contiguous) {  // Even the shifted spans fit within the guarded allocation.
+      decline("alias", g.scores.d, g.scores.d, bytes);
+      decline("overlap", g.scores.d, g.scratch - 16, bytes);
+      decline("unaligned scratch", g.scores.d, g.scratch + 1, bytes);
+      decline("unaligned scores", g.scores.d - 1, g.scratch, bytes);
+    }
+    g.scores.read(r, g.stream, true);
+    if (!contiguous) g.separate.read(r, g.stream, true);
+  };
+  auto enqueue = [&](int r, Path path) {
+    auto& g = gpu[r];
+    if (path == Dense) {
+      CHECK_OK(onecat_attn_mla_index_score_partial(sessions[r], &g.score,
+                                                  g.stream));
+      CHECK_OK(onecat_comm_all_reduce(comms[r], g.scores.d, g.scores.d, count,
+                                      ONECAT_DTYPE_FP32, g.stream));
+    } else {
+      // UNSUPPORTED is a failure here. No retry and no second reduction.
+      CHECK_OK(onecat_attn_mla_index_score_owner_fp32(
+          comms[r], &g.score, g.scratch, bytes, g.stream));
+    }
+    OnecatMlaTopkCausalDesc sel{g.scores.d, g.in->pos, g.top.d, rows, ratio,
+                                width, kTable * page, v::kTop};
+    if (ratio == 1) {  // L20 publishes blocks AND selects dense top-512.
+      CHECK_OK(onecat_attn_mla_index_topk_candidates(
+          &sel, g.blocks.d, true, false, g.stream));
+    } else {
+      CHECK_OK(onecat_attn_mla_index_topk_causal(&sel, g.stream));
+    }
+  };
+
+  Reference ref;
+  int gen = 0;
+  auto exercise = [&](int live, int shift = 0) {
+    int32_t table[kTable];
+    std::fill_n(table, kTable, -1);
+    for (int p = 0; p * kPage < live; ++p) {
+      table[p] = shift ? kBlocks - kProbePages + (37 * p + shift) % kProbePages
+                       : (37 * p + 199 * gen + 1) % v::kMaxPages;
+    }
+    if (shift) {  // Two visible holes; row_ptr rejects both physical IDs.
+      table[0] = -1;
+      table[1] = kBlocks;
+    }
+    v::all_ranks([&](int r) {
+      auto& g = gpu[r];
+      v::Queries x{};  // B1: every token maps to sequence zero.
+      std::minstd_rand rng(457 + gen * kTP + r);
+      std::copy_n(table, kTable, x.table);
+      for (int t = 0; t < rows; ++t) {
+        x.pos[t] = live - rows + t;
+        if (shift) {
+          for (auto& head : x.q[t]) std::fill_n(head, kIdxDim, __float2half(0.f));
+          const int h = 2 * r + ((gen + t) & 1);  // Distinct Q and weight packets.
+          x.q[t][h][0] = __float2half(1024.f);
+          x.q[t][h][1] = __float2half(1.f);
+          x.w[t][h] = float(1 << r) / (1 << (8 + t));
+        } else {
+          for (auto& w : x.w[t]) w = v::sample(rng);
+          for (auto& h : x.q[t]) {
+            for (auto& q : h) q = __float2half(v::sample(rng));
+          }
+        }
+      }
+      CHECK_OK(onecat_memcpy_h2d_async(g.in, &x, sizeof(x), g.stream));
+      CHECK_OK(onecat_stream_sync(g.stream));
+      if (!gen) admission(r, false);  // All peers decline the same launches.
+    });
+    if (!gen && contiguous) {  // Check alone on rank zero, with all peers idle.
+      CHECK_OK(onecat_session_bind_thread(sessions[0]));
+      admission(0, true);
+    }
+    for (Path path : {Dense, Owner}) {
+      v::all_ranks([&](int r) {
+        auto& g = gpu[r];
+        g.scores.poison(g.stream, 0xff);
+        g.top.poison(g.stream, 0x55);
+        g.blocks.poison(g.stream, 0x55);
+        if (path == Owner && !contiguous) g.separate.poison(g.stream, 0xff);
+        if (!gen) enqueue(r, path);
+        else CHECK_OK(onecat_graph_launch(g.graph, path, g.stream));
+        CHECK_OK(onecat_stream_sync(g.stream));
+      });
+      for (int r = 0; r < kTP; ++r) {
+        auto& g = gpu[r];
+        const auto* s = g.scores.read(r, g.stream);
+        if (path == Owner) {
+          const auto* p = contiguous ? reinterpret_cast<const uint8_t*>(s + count)
+                                     : g.separate.read(r, g.stream);
+          if (live == horizon && std::all_of(p, p + bytes,
+                                             [](uint8_t b) { return b == 0xff; })) {
+            fail("rank=%d unused owner scratch (dense fallback?)", r);
+          }
+        }
+        ref.compare(r, g, path, live, s, shift ? table : nullptr);
+      }
+    }
+    // Both eager paths have drained on all ranks before any capture.
+    if (!gen) {
+      v::all_ranks([&](int r) {
+        auto& g = gpu[r];
+        for (Path path : {Dense, Owner}) {
+          CHECK_OK(onecat_graph_begin_capture(g.graph, g.stream));
+          enqueue(r, path);
+          CHECK_OK(onecat_graph_end_capture(g.graph, path, g.stream));
+        }
+      });
+    }
+    ++gen;
+  };
+  for (int live : {horizon - 3, rows, v::kTop * ratio + 2,
+                   v::kCols * ratio + 3, horizon}) exercise(live);
+#if defined(ONECAT_TARGET_FAST) && ONECAT_TARGET_FAST
+  time_stripes(gpu, rows, ratio, horizon);
+#endif
+  if (contiguous) {
+    // Odd stride permutes all pages. Both shifts keep the holes and newest
+    // page in the low half, moving every winning page (including 65535).
+    exercise(kProbePages * kPage - 3, 73);
+    exercise(kProbePages * kPage, 811);
+  }
+  for (int r = 0; r < kTP; ++r) {
+    auto& g = gpu[r];
+    onecat_graph_cache_destroy(g.graph);
+    onecat_vram_free(sessions[r], g.in);
+    g.scores.release(r);
+    g.top.release(r);
+    g.blocks.release(r);
+    if (!contiguous) g.separate.release(r);
+  }
+}
+
+void run() {
+  for (int ratio : {1, 2}) {
+    History keys(0, ratio, kIdxDim);
+    v::all_ranks([&](int r) {
+      std::minstd_rand rng(1151 + r);
+      std::vector<half> stripe(size_t(v::kLimit / ratio / kTP) * kIdxDim);
+      for (auto& x : stripe) x = __float2half(v::sample(rng));
+      auto stream = onecat_session_compute_stream(sessions[r]);
+      CHECK_OK(onecat_memcpy_h2d_async(keys.local[r], stripe.data(),
+                                       stripe.size() * sizeof(half), stream));
+      // Split the one-based physical key tag into exact half operands.
+      // Even the largest reduced numerator, 15 * 2^20, fits in FP32.
+      const int page = kPage / ratio, first = (kBlocks - kProbePages) * page / kTP;
+      std::vector<half> bank(kProbePages * page / kTP * kIdxDim, __float2half(0.f));
+      for (int i = 0; i < kProbePages * page / kTP; ++i) {
+        const int col = (first + i) * kTP + r;
+        bank[i * kIdxDim] = __float2half(float(col / 1024));
+        bank[i * kIdxDim + 1] = __float2half(float(col % 1024 + 1));
+      }
+      CHECK_OK(onecat_memcpy_h2d_async(static_cast<half*>(keys.local[r]) + first * kIdxDim,
+                                       bank.data(), bank.size() * sizeof(half), stream));
+      CHECK_OK(onecat_stream_sync(stream));  // Publish before peer reads.
+    });
+    for (int rows : {5, 6}) {
+      for (int horizon : {131072, 163840, 196608, 229376, 262144}) {
+        run_case(keys, rows, ratio, horizon);
+      }
+    }
+  }
+}
+}  // namespace mla_owner

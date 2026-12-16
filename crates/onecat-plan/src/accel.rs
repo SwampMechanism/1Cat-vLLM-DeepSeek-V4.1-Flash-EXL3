@@ -89,6 +89,10 @@ pub enum MoeAccelPolicy {
     SkinnyFp8Qpn8Hcx,
     SkinnyNvfp4Qpn2Hcx,
     Mxfp4QpnOverlap,
+    #[serde(rename = "exl3_mul1_v1")]
+    Exl3Mul1,
+    #[serde(rename = "exl3_mul1_v1_warp")]
+    Exl3Mul1Warp,
     MoeWna16Hmma,
     MoeGgufDp4a,
     FusedFp8,
@@ -102,6 +106,8 @@ impl MoeAccelPolicy {
             Self::SkinnyFp8Qpn8Hcx => "skinny_fp8_qpn8_hcx",
             Self::SkinnyNvfp4Qpn2Hcx => "skinny_nvfp4_qpn2_hcx",
             Self::Mxfp4QpnOverlap => "mxfp4_qpn_overlap",
+            Self::Exl3Mul1 => "exl3_mul1_v1",
+            Self::Exl3Mul1Warp => "exl3_mul1_v1_warp",
             Self::MoeWna16Hmma => "moe_wna16_hmma",
             Self::MoeGgufDp4a => "moe_gguf_dp4a",
             Self::FusedFp8 => "fused_fp8",
@@ -399,6 +405,9 @@ fn resolve_gemm(
             GemmAccelPolicy::Fp8Qpn8,
             "SM70 FP8 block-128 QPN8 decode GEMM + cuBLASLt FP16 prefill",
         ),
+        QuantScheme::Exl3Mul1 => {
+            AccelDecision::active(GemmAccelPolicy::Fp8Qpn8, "FP8 block-32 MLA/shared")
+        }
         QuantScheme::Mxfp4 => AccelDecision::active(
             GemmAccelPolicy::Fp8Qpn8,
             "SM70 MXFP4 model: FP8 QPN8 for dense MLA/shared projections + cuBLASLt prefill",
@@ -468,6 +477,16 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
             MoeAccelPolicy::FusedNvfp4,
             format!("SM70 fused NVFP4 QPN2/VEC4 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
         ),
+        #[cfg(feature = "experimental-exl3-warp-read")]
+        (ModelFamily::DeepseekV41, QuantScheme::Exl3Mul1) if ctx.is_tp4_nvlink => {
+            AccelDecision::active(
+                MoeAccelPolicy::Exl3Mul1Warp,
+                "experimental SM70 K2/K3/K4 warp reads; scalar K2.5/K5",
+            )
+        }
+        (_, QuantScheme::Exl3Mul1) => {
+            AccelDecision::active(MoeAccelPolicy::Exl3Mul1, "EXL3 MUL1 routed experts")
+        }
         (_, QuantScheme::Mxfp4) => AccelDecision::active(
             MoeAccelPolicy::Mxfp4QpnOverlap,
             format!("SM70 MXFP4 UE8M0 QPN MoE ({e}E top-{k}) + overlapped FP8 shared expert"),

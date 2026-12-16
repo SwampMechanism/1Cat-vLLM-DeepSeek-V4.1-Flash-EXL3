@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 FP32 mHC transitions & async-overlapped Shared+Routed MXFP4 MoE.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 FP32 mHC transitions & async-overlapped shared + routed MoE.
 
 use std::ptr;
 
@@ -12,19 +12,47 @@ use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatHcMixesDesc,
-    OnecatHcTransitionDesc, OnecatMoeFusedDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeRouterDesc,
-    OnecatMoeRouterSqrtSpDesc, OnecatStream, Session,
+    OnecatHcTransitionDesc, OnecatMoeExl3ForwardDesc, OnecatMoeFusedDesc,
+    OnecatMoeMxfp4ForwardDesc, OnecatMoeRouterDesc, OnecatMoeRouterSqrtSpDesc, OnecatStream,
+    Session,
 };
 
+use crate::LinearWeight;
 use crate::blocks::require_comm;
+use crate::pp_timing::{Component, LayerTimer};
 
 use super::DeepseekV41Rank;
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
-    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct, linear_forward_fast,
+    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, RoutedExperts, is_qpn8_direct, linear_forward_fast,
 };
 
+/// The auxiliary stream must admit the same single-slice FP8 GEMM as the
+/// main workspace. The two projections reuse this storage in stream order.
+fn fits_shared_prefill(w: &LinearWeight, bytes: usize) -> bool {
+    matches!(
+        w,
+        LinearWeight::Fp8 {
+            layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+            ..
+        }
+    ) && w.out_features() > 0
+        && w.in_features() > 0
+        && w.out_features() % 32 == 0
+        && (w.in_features() as usize).saturating_mul(w.out_features() as usize) <= bytes / 2
+}
+
 impl DeepseekV41Rank {
+    pub fn can_capture_short_decode(&self) -> bool {
+        self.can_bound_sampled_verify() && self.idx_topk == 512
+            && self.num_experts == 384 && self.top_k == 6
+            && self.accel.moe.policy == onecat_plan::MoeAccelPolicy::Exl3Mul1
+            && self.layers.len() == 20 && self.layers.iter().all(|layer| {
+                matches!(&layer.moe.routed, RoutedExperts::Exl3(ex)
+                    if ex.local_experts == self.num_experts && matches!(ex.intermediate_size, 512 | 640))
+            })
+    }
+
     pub(super) fn run_mhc_mixes(
         &self,
         hc: &MhcWeights,
@@ -104,10 +132,8 @@ impl DeepseekV41Rank {
         )
     }
 
-    /// Runs Shared FP8 Expert (asynchronously overlapped on `shared_stream` for ALL `num_tokens >= 1`
-    /// using strictly disjoint scratch buffers `d_shared_gate_up`/`d_shared_mid`/`d_shared_out_fp16`/
-    /// `d_shared_workspace` with CUDA-Graph-capturable fork/join events) + Router + Volta QPN MXFP4
-    /// Routed MoE + TP4 FP32 AllReduce. Shared cleanly by all 40 Target layers and 3 DSpark5 layers!
+    /// Both target and DSpark share the router, optional FP8 overlap and FP32 AllReduce.
+    /// Only the routed expert computation and its join with the shared branch vary.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_moe_block(
         &self,
@@ -119,66 +145,106 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         hidden_elems: usize,
         stream: OnecatStream,
+        timer: Option<&mut LayerTimer>,
+    ) -> Result<()> {
+        // Preserve the drafter's entry point and dispatch unconditionally.
+        self.run_target_moe_block(
+            sess,
+            comm,
+            moe,
+            num_experts,
+            top_k,
+            num_tokens,
+            hidden_elems,
+            false,
+            stream,
+            timer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_target_moe_block(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        moe: &MoeWeights,
+        num_experts: i32,
+        top_k: i32,
+        num_tokens: i32,
+        hidden_elems: usize,
+        short_decode: bool,
+        stream: OnecatStream,
+        mut timer: Option<&mut LayerTimer>,
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        // P0-3: Overlap FP8 shared_experts on dedicated `shared_stream` ONLY when BOTH projections
-        // execute via direct SM70 QPN8 HMMA884 (`M <= 64`, zero cuBLAS / zero workspace), matching
-        // `mla_proj.rs`. Prefill (`M > 64`) or non-QPN8 weights use the shared `cublasHandle_t` /
-        // `cublas_workspace` and larger dequant scratch, so they must run sequentially on `stream`
-        // to avoid multi-stream cuBLAS races and 16 MiB `d_shared_workspace` overflow.
-        let overlap_shared = num_tokens >= 1
-            && is_qpn8_direct(&moe.shared_gate_up, num_tokens)
-            && is_qpn8_direct(&moe.shared_down, num_tokens);
-        let sh_stream = if overlap_shared {
-            ops_mem::event_record(&self.ev_shared_start, stream)?;
-            ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
-            self.shared_stream.raw()
-        } else {
-            stream
-        };
-        let sh_ws_ptr = if overlap_shared {
-            DeviceMutPtr::from_buf(&self.d_shared_workspace)
-        } else {
-            ws_ptr
-        };
-        let sh_ws_bytes = if overlap_shared {
-            self.d_shared_workspace.len()
-        } else {
-            ws_bytes
-        };
+        // Small direct projections can overlap the router. Large projections
+        // need the session's cuBLAS workspace: fork only AFTER router GEMM.
+        // Between that event and the join in EXL3's reduction, the main stream
+        // runs custom kernels only. Neither branch touches the other's scratch.
+        let overlap_prefill = num_tokens > 256
+            && matches!(&moe.routed, RoutedExperts::Exl3(_))
+            && fits_shared_prefill(&moe.shared_gate_up, self.d_shared_workspace.len())
+            && fits_shared_prefill(&moe.shared_down, self.d_shared_workspace.len());
+        let overlap_shared = overlap_prefill
+            || (num_tokens >= 1
+                && is_qpn8_direct(&moe.shared_gate_up, num_tokens)
+                && is_qpn8_direct(&moe.shared_down, num_tokens));
+        let run_shared = || -> Result<()> {
+            let sh_stream = if overlap_shared {
+                ops_mem::event_record(&self.ev_shared_start, stream)?;
+                ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
+                self.shared_stream.raw()
+            } else {
+                stream
+            };
+            let sh_ws_ptr = if overlap_shared {
+                DeviceMutPtr::from_buf(&self.d_shared_workspace)
+            } else {
+                ws_ptr
+            };
+            let sh_ws_bytes = if overlap_shared {
+                self.d_shared_workspace.len()
+            } else {
+                ws_bytes
+            };
 
-        linear_forward_fast(
-            &moe.shared_gate_up,
-            sess,
-            DevicePtr::from_buf(&self.d_block_in),
-            DeviceMutPtr::from_buf(&self.d_shared_gate_up),
-            num_tokens,
-            sh_ws_ptr,
-            sh_ws_bytes,
-            sh_stream,
-        )?;
-        ops_norm::silu_and_mul_fp16(
-            DevicePtr::from_buf(&self.d_shared_gate_up),
-            DeviceMutPtr::from_buf(&self.d_shared_mid),
-            num_tokens,
-            self.shared_inter_local,
-            DSV41_SWIGLU_LIMIT,
-            sh_stream,
-        )?;
-        linear_forward_fast(
-            &moe.shared_down,
-            sess,
-            DevicePtr::from_buf(&self.d_shared_mid),
-            DeviceMutPtr::from_buf(&self.d_shared_out_fp16),
-            num_tokens,
-            sh_ws_ptr,
-            sh_ws_bytes,
-            sh_stream,
-        )?;
-        if overlap_shared {
-            ops_mem::event_record(&self.ev_shared_done, sh_stream)?;
+            linear_forward_fast(
+                &moe.shared_gate_up,
+                sess,
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_shared_gate_up),
+                num_tokens,
+                sh_ws_ptr,
+                sh_ws_bytes,
+                sh_stream,
+            )?;
+            ops_norm::silu_and_mul_fp16(
+                DevicePtr::from_buf(&self.d_shared_gate_up),
+                DeviceMutPtr::from_buf(&self.d_shared_mid),
+                num_tokens,
+                moe.shared_down.in_features(),
+                DSV41_SWIGLU_LIMIT,
+                sh_stream,
+            )?;
+            linear_forward_fast(
+                &moe.shared_down,
+                sess,
+                DevicePtr::from_buf(&self.d_shared_mid),
+                DeviceMutPtr::from_buf(&self.d_shared_out_fp16),
+                num_tokens,
+                sh_ws_ptr,
+                sh_ws_bytes,
+                sh_stream,
+            )?;
+            if overlap_shared {
+                ops_mem::event_record(&self.ev_shared_done, sh_stream)?;
+            }
+            Ok(())
+        };
+        if !overlap_prefill {
+            run_shared()?;
         }
 
         // Main stream: fused router GEMV+TopK (M<=64, covers all C=1..16 decode/verify batches
@@ -187,7 +253,13 @@ impl DeepseekV41Rank {
         let is_fast_v41_router =
             (num_experts == 384 && top_k == 6) || (num_experts == 128 && top_k == 3);
         let router_pairs_bytes = (num_tokens as usize) * (num_experts as usize) * 8;
-        if num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
+        // The fused GEMV has one bias for all rows. Only target image prefills
+        // need a separate TopK per span; DSpark has no vision bias.
+        let vl_bias = moe
+            .gate_bias_vl
+            .filter(|_| !self.step_image_runs.is_empty());
+        if vl_bias.is_none()
+            && num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
             && is_fast_v41_router
             && (self.hidden_size & 255) == 0
             && router_pairs_bytes <= self.d_router_logits.len()
@@ -228,25 +300,43 @@ impl DeepseekV41Rank {
             };
             ops_linear::gemm_fp16(sess, &gate_desc, stream)?;
 
-            if is_fast_v41_router {
-                ops_moe::moe_router_topk_sqrtsoftplus_fp32(
-                    &OnecatMoeRouterSqrtSpDesc {
-                        logits_fp32: DevicePtr::from_buf(&self.d_router_logits)
+            if is_fast_v41_router || vl_bias.is_some() {
+                let route = |start: usize, rows: i32, bias: DevicePtr| {
+                    let logits_off = start * num_experts as usize * size_of::<f32>();
+                    let routes_off = start * top_k as usize * 4; // i32 IDs and FP32 weights
+                    ops_moe::moe_router_topk_sqrtsoftplus_fp32(
+                        &OnecatMoeRouterSqrtSpDesc {
+                            logits_fp32: DevicePtr::from_buf_offset(
+                                &self.d_router_logits,
+                                logits_off,
+                            )
                             .as_typed_ptr::<f32>(),
-                        bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
-                        out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids)
-                            .as_typed_mut_ptr::<i32>(),
-                        out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
+                            bias_fp32: bias.as_typed_ptr::<f32>(),
+                            out_ids: DeviceMutPtr::from_buf_offset(&self.d_expert_ids, routes_off)
+                                .as_typed_mut_ptr::<i32>(),
+                            out_weights: DeviceMutPtr::from_buf_offset(
+                                &self.d_expert_weights,
+                                routes_off,
+                            )
                             .as_typed_mut_ptr::<f32>(),
-                        num_tokens,
-                        num_experts,
-                        top_k,
-                        routed_scaling_factor: DSV41_ROUTED_SCALING_FACTOR,
-                        norm_topk_prob: true,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+                            num_tokens: rows,
+                            num_experts,
+                            top_k,
+                            routed_scaling_factor: DSV41_ROUTED_SCALING_FACTOR,
+                            norm_topk_prob: true,
+                            ..Default::default()
+                        },
+                        stream,
+                    )
+                };
+                if let Some(bias_vl) = vl_bias {
+                    for (rows, image) in &self.step_image_runs {
+                        let bias = if *image { bias_vl } else { moe.gate_bias };
+                        route(rows.start, rows.len() as i32, bias)?;
+                    }
+                } else {
+                    route(0, num_tokens, moe.gate_bias)?;
+                }
             } else {
                 let router_desc = OnecatMoeRouterDesc {
                     logits: self.d_router_logits.as_ptr(),
@@ -265,76 +355,127 @@ impl DeepseekV41Rank {
             }
         }
 
-        if moe.qpn_prepacked {
-            let mxfp4_desc = OnecatMoeMxfp4ForwardDesc {
-                hidden_states: self.d_block_in.as_ptr(),
-                w13_qcodes: moe.w13_codes.as_ptr(),
-                w13_qscales: moe.w13_scales.as_ptr(),
-                w13_gscales: DevicePtr::from_buf(&moe.w13_gscales).as_typed_ptr::<f32>(),
-                w2_qcodes: moe.w2_codes.as_ptr(),
-                w2_qscales: moe.w2_scales.as_ptr(),
-                w2_gscales: DevicePtr::from_buf(&moe.w2_gscales).as_typed_ptr::<f32>(),
-                expert_ids: DevicePtr::from_buf(&self.d_expert_ids).as_typed_ptr::<i32>(),
-                expert_weights: DevicePtr::from_buf(&self.d_expert_weights).as_typed_ptr::<f32>(),
-                shared_out_fp16: self.d_shared_out_fp16.as_ptr(),
-                shared_done_event: if overlap_shared {
-                    self.ev_shared_done.raw()
-                } else {
-                    ptr::null_mut()
-                },
-                output_fp32: DeviceMutPtr::from_buf(&self.d_block_out_fp32)
-                    .as_typed_mut_ptr::<f32>(),
-                workspace: ws_ptr.as_mut_ptr(),
-                workspace_bytes: ws_bytes,
-                num_tokens,
-                num_experts,
-                top_k,
-                hidden_size: self.hidden_size,
-                intermediate_size: self.moe_inter_local,
-                swiglu_limit: DSV41_SWIGLU_LIMIT,
-            };
-            if overlap_shared {
-                ops_moe::moe_mxfp4_qpn_forward_overlap_fp32(sess, &mxfp4_desc, stream)?;
-            } else {
-                ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &mxfp4_desc, stream)?;
+        if overlap_prefill {
+            run_shared()?;
+            if let Some(t) = &mut timer {
+                t.shared_forks += 1;
             }
+        }
+        let expert_ids = DevicePtr::from_buf(&self.d_expert_ids).as_typed_ptr::<i32>();
+        let expert_weights = DevicePtr::from_buf(&self.d_expert_weights).as_typed_ptr::<f32>();
+        let shared_done_event = if overlap_shared {
+            self.ev_shared_done.raw()
         } else {
-            let moe_desc = OnecatMoeFusedDesc {
-                hidden_states: self.d_block_in.as_ptr(),
-                w13_codes: moe.w13_codes.as_ptr(),
-                w13_scales: moe.w13_scales.as_ptr(),
-                w2_codes: moe.w2_codes.as_ptr(),
-                w2_scales: moe.w2_scales.as_ptr(),
-                expert_ids: self.d_expert_ids.as_ptr() as *const i32,
-                expert_weights: self.d_expert_weights.as_ptr() as *const f32,
-                output: self.d_moe_out_fp32.as_mut_ptr(),
-                workspace: ws_ptr.as_mut_ptr(),
-                workspace_bytes: ws_bytes,
-                num_tokens,
-                num_experts,
-                top_k,
-                hidden_size: self.hidden_size,
-                intermediate_size: self.moe_inter_local,
-                swiglu_limit: DSV41_SWIGLU_LIMIT,
-                layout: moe.moe_layout,
-                block_n: 1,
-                block_k: 32,
-                ..Default::default()
-            };
-            ops_moe::moe_fused_forward_fp32(sess, &moe_desc, stream)?;
-            if overlap_shared {
-                ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
-            }
-            ops_mhc::tensor_add_fp32_fp16(
-                DevicePtr::from_buf(&self.d_moe_out_fp32),
-                DevicePtr::from_buf(&self.d_shared_out_fp16),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp32),
-                hidden_elems as i64,
+            ptr::null_mut()
+        };
+        let output_fp32 = DeviceMutPtr::from_buf(&self.d_block_out_fp32).as_typed_mut_ptr::<f32>();
+        match &moe.routed {
+            // EXL3 joins the shared stream just before reduction, including for EP
+            // tokens with no local routes. Do not wait here or add shared twice.
+            RoutedExperts::Exl3(ex) => ops_moe::moe_exl3_forward_fp32(
+                &OnecatMoeExl3ForwardDesc {
+                    hidden_states: self.d_block_in.as_ptr(),
+                    codes: ex.codes.as_ptr(),
+                    scales: ex.scales.as_ptr(),
+                    meta: ex.meta.as_typed_ptr::<u32>(),
+                    expert_ids,
+                    expert_weights,
+                    shared_out_fp16: self.d_shared_out_fp16.as_ptr(),
+                    shared_done_event,
+                    output_fp32,
+                    workspace: ws_ptr.as_mut_ptr(),
+                    workspace_bytes: ws_bytes,
+                    codes_bytes: ex.codes_bytes,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size: self.hidden_size,
+                    intermediate_size: ex.intermediate_size,
+                    local_experts: ex.local_experts,
+                    swiglu_limit: DSV41_SWIGLU_LIMIT,
+                    // Same graph launch geometry and split-K order. Only the opt-in
+                    // comparison build can select the vector strip reader.
+                    tuning: if self.accel.moe.policy == onecat_plan::MoeAccelPolicy::Exl3Mul1Warp {
+                        14
+                    } else if short_decode && num_tokens == 1 {
+                        11
+                    } else {
+                        0
+                    },
+                },
                 stream,
-            )?;
+            )?,
+            RoutedExperts::Mxfp4(mx) => {
+                if let Some(qpn) = &mx.qpn {
+                    let desc = OnecatMoeMxfp4ForwardDesc {
+                        hidden_states: self.d_block_in.as_ptr(),
+                        w13_qcodes: mx.w13_codes.as_ptr(),
+                        w13_qscales: mx.w13_scales.as_ptr(),
+                        w13_gscales: DevicePtr::from_buf(&qpn.w13).as_typed_ptr::<f32>(),
+                        w2_qcodes: mx.w2_codes.as_ptr(),
+                        w2_qscales: mx.w2_scales.as_ptr(),
+                        w2_gscales: DevicePtr::from_buf(&qpn.w2).as_typed_ptr::<f32>(),
+                        expert_ids,
+                        expert_weights,
+                        shared_out_fp16: self.d_shared_out_fp16.as_ptr(),
+                        shared_done_event,
+                        output_fp32,
+                        workspace: ws_ptr.as_mut_ptr(),
+                        workspace_bytes: ws_bytes,
+                        num_tokens,
+                        num_experts,
+                        top_k,
+                        hidden_size: self.hidden_size,
+                        intermediate_size: mx.intermediate_size,
+                        swiglu_limit: DSV41_SWIGLU_LIMIT,
+                    };
+                    if overlap_shared {
+                        ops_moe::moe_mxfp4_qpn_forward_overlap_fp32(sess, &desc, stream)?;
+                    } else {
+                        ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &desc, stream)?;
+                    }
+                } else {
+                    let desc = OnecatMoeFusedDesc {
+                        hidden_states: self.d_block_in.as_ptr(),
+                        w13_codes: mx.w13_codes.as_ptr(),
+                        w13_scales: mx.w13_scales.as_ptr(),
+                        w2_codes: mx.w2_codes.as_ptr(),
+                        w2_scales: mx.w2_scales.as_ptr(),
+                        expert_ids,
+                        expert_weights,
+                        output: self.d_moe_out_fp32.as_mut_ptr(),
+                        workspace: ws_ptr.as_mut_ptr(),
+                        workspace_bytes: ws_bytes,
+                        num_tokens,
+                        num_experts,
+                        top_k,
+                        hidden_size: self.hidden_size,
+                        intermediate_size: mx.intermediate_size,
+                        swiglu_limit: DSV41_SWIGLU_LIMIT,
+                        layout: mx.layout,
+                        block_n: 1,
+                        block_k: 32,
+                        ..Default::default()
+                    };
+                    ops_moe::moe_fused_forward_fp32(sess, &desc, stream)?;
+                    if overlap_shared {
+                        ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+                    }
+                    ops_mhc::tensor_add_fp32_fp16(
+                        DevicePtr::from_buf(&self.d_moe_out_fp32),
+                        DevicePtr::from_buf(&self.d_shared_out_fp16),
+                        DeviceMutPtr::from_buf(&self.d_block_out_fp32),
+                        hidden_elems as i64,
+                        stream,
+                    )?;
+                }
+            }
         }
 
         if self.tp_size > 1 {
+            if let Some(t) = &mut timer {
+                t.begin(Component::MoeReduce, stream);
+            }
             ops_comm::all_reduce(
                 require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?,
                 DevicePtr::from_buf(&self.d_block_out_fp32),
@@ -343,6 +484,9 @@ impl DeepseekV41Rank {
                 OnecatDtype::ONECAT_DTYPE_FP32,
                 stream,
             )?;
+            if let Some(t) = timer {
+                t.end(stream);
+            }
         }
         Ok(())
     }

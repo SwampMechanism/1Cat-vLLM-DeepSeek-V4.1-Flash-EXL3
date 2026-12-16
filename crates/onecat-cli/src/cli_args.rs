@@ -78,6 +78,9 @@ pub(crate) enum Commands {
         tp: Option<usize>,
         #[arg(long, default_value_t = 1)]
         pp: usize,
+        /// Local pipeline stage of the supplied pack, as in `serve` and `bench`.
+        #[arg(long, default_value_t = 0)]
+        pp_stage: usize,
         #[arg(long, value_delimiter = ',')]
         devices: Vec<i32>,
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
@@ -94,7 +97,7 @@ pub(crate) enum Commands {
         /// Optional minimum SM clock threshold in MHz (omitted: warn only, never refuse idle P8 GPUs).
         #[arg(long)]
         min_sm_clock: Option<i32>,
-        /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
+        /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
@@ -134,6 +137,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
+        /// Explicit DeepSeek V4.1 EXL3 pack: distribute whole experts instead of H128 slices.
+        /// Changes only ownership, not the input bits or shared-expert placement.
+        #[arg(long, conflicts_with_all = ["refresh_tokenizer", "dflash2_dir", "embed_from", "qpn2"])]
+        exl3_ep: bool,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -263,7 +270,7 @@ pub(crate) enum Commands {
         gpu_memory_util: f32,
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
-        /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
+        /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
@@ -346,7 +353,7 @@ pub(crate) enum Commands {
         /// Force greedy sampling (temperature=0.0) when clients omit sampling params, ignoring generation_config.json.
         #[arg(long)]
         default_greedy: bool,
-        /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
+        /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
@@ -635,11 +642,15 @@ mod tests {
 
         let doc = Cli::try_parse_from(["onecat", "doctor", "--json"]).unwrap();
         assert!(matches!(doc.command, Commands::Doctor { json: true, .. }));
-        let pl =
-            Cli::try_parse_from(["onecat", "plan", "--model", "/models/qwen", "--json"]).unwrap();
+        let pl = Cli::try_parse_from(
+            "onecat plan --model stage1 --pp 2 --pp-stage 1 --json".split_whitespace(),
+        )
+        .unwrap();
         assert!(matches!(
             pl.command,
             Commands::Plan {
+                pp: 2,
+                pp_stage: 1,
                 json: true,
                 max_context: None,
                 ..

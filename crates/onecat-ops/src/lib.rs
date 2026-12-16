@@ -67,8 +67,8 @@ pub use onecat_sys::ffi::{
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc,
     OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMlaAttnDesc,
     OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
-    OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
+    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeExl3ForwardDesc,
+    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
     OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
     OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc,
     OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc,
@@ -90,6 +90,7 @@ pub use onecat_sys::ffi::{
     OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
     OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
 };
+pub use onecat_sys::ffi::{OnecatMlaHistory, OnecatMlaWindow};
 
 #[cfg(test)]
 mod tests {

@@ -139,7 +139,10 @@ impl ContinuousScheduler {
         if !self.allow_prefix_reuse || bs == 0 || prompt_len <= bs {
             return false;
         }
-        let replay_blocks = (prompt_len - 1) / bs;
+        let replay_blocks = self.reusable_prompt_blocks(prompt_len);
+        if replay_blocks == 0 {
+            return false;
+        }
         let replay_end = replay_blocks * bs;
 
         let resident = self.peek_resident_hashes(

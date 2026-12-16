@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod exl3;
 pub mod lane;
 pub mod model_config;
 pub mod plan;

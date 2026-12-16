@@ -121,6 +121,62 @@ function(onecat_add_test_if_exists target_name base_relpath)
   endif()
 endfunction()
 
+# Restrict the experimental paged scoring kernel to its own translation unit.
+option(ONECAT_TARGET_FAST "Qualify B1 short verify index scoring on SM70" OFF)
+if(ONECAT_TARGET_FAST)
+  set_property(SOURCE kernels/attention/mla_indexer_causal.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_TARGET_FAST=1)
+endif()
+
+# Stable FP32 B1 radix scatter. No change to the reduction or exported API.
+option(ONECAT_RADIX_FAST "Qualify the warp-partitioned FP32 index selector on SM70" OFF)
+if(ONECAT_RADIX_FAST)
+  set_property(SOURCE kernels/attention/mla_indexer_causal.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_RADIX_FAST=1)
+  onecat_add_test_if_exists(test_radix_b1 "tests/test_radix_b1")
+  if(TARGET test_radix_b1)
+    add_test(NAME test_radix_parallel COMMAND test_radix_b1 --parallel)
+    set_tests_properties(test_radix_parallel PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+  endif()
+  set_tests_properties(test_radix_b1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
+endif()
+
+# Capture the four existing rank winners in private scratch. No new
+# collective, no RNG and no change to the IDs returned by the draft graph.
+option(ONECAT_PROPOSAL_SHADOW "Instrument the TP4 B1 proposal for offline qualification" OFF)
+if(ONECAT_PROPOSAL_SHADOW)
+  set_property(SOURCE kernels/spec_decode/v41_markov_5step.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_PROPOSAL_SHADOW=1)
+endif()
+
+# Same B1 five-step top-1 contract and CTest for the scalar and tiled scans.
+option(ONECAT_PROPOSAL_TILE4 "Fold four B1 Markov vocab rows per warp on SM70" OFF)
+if(ONECAT_PROPOSAL_TILE4)
+  set_property(SOURCE kernels/spec_decode/v41_markov_5step.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_PROPOSAL_TILE4=1)
+endif()
+option(ONECAT_PROPOSAL_GROUPS "Collect grouped TP4 Markov winners for sampled B1" OFF)
+if(ONECAT_PROPOSAL_GROUPS)
+  set_property(SOURCE kernels/spec_decode/v41_markov_5step.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_PROPOSAL_GROUPS=1)
+  # Must be launched explicitly on four reserved NVLink peers, not by CTest.
+  add_executable(test_markov_groups EXCLUDE_FROM_ALL tests/test_markov_groups.cu)
+  target_include_directories(test_markov_groups PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_target_properties(test_markov_groups PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_markov_groups PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+onecat_add_test_if_exists(test_sparse_q "tests/test_sparse_q")
+if(TARGET test_sparse_q)
+  set_tests_properties(test_sparse_q PROPERTIES RUN_SERIAL TRUE TIMEOUT 45 SKIP_RETURN_CODE 77)
+endif()
+onecat_add_test_if_exists(test_markov_tile4 "tests/test_markov_tile4")
+if(TARGET test_markov_tile4)
+  set_tests_properties(test_markov_tile4 PROPERTIES RUN_SERIAL TRUE TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
+# Diagnostic builds only. Profiled graphs use external timing markers; all
+# dependency events (including shared-expert fork/join) stay internal.
+option(ONECAT_GRAPH_TIMERS "Record timing-enabled events inside diagnostic CUDA graphs" OFF)
+if(ONECAT_GRAPH_TIMERS)
+  set_property(SOURCE runtime/device_session.cpp APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_GRAPH_TIMERS=1)
+  onecat_add_test_if_exists(test_graph_timers "tests/test_graph_timers")
+endif()
+
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
@@ -130,6 +186,39 @@ onecat_add_test_if_exists(test_vision "tests/test_vision")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
+onecat_add_test_if_exists(test_exl3 "tests/test_exl3")
+onecat_add_test_if_exists(test_mla_history "tests/test_mla_history")
+onecat_add_test_if_exists(test_mla_layout "tests/test_mla_layout")
+
+# Four physical GPUs must be explicitly reserved. Never run in default CTest.
+add_executable(test_mla_tp4 EXCLUDE_FROM_ALL tests/test_mla_tp4.cu)
+target_include_directories(test_mla_tp4 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(test_mla_tp4 PRIVATE 1cat_sm70 CUDA::cudart pthread)
+set_target_properties(test_mla_tp4 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+option(ONECAT_TEST_MLA_COMPACT_TP4 "Enable compact MLA CTest on four reserved NVLink SM70s" OFF)
+if(ONECAT_TEST_MLA_COMPACT_TP4)
+  set_property(TARGET test_mla_tp4 PROPERTY EXCLUDE_FROM_ALL FALSE)
+  add_test(NAME test_mla_compact_tp4 COMMAND test_mla_tp4 --tp4-compact)
+  set_tests_properties(test_mla_compact_tp4 PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+endif()
+
+if(ONECAT_TARGET_FAST AND ONECAT_TEST_MLA_COMPACT_TP4)
+  target_compile_definitions(test_mla_tp4 PRIVATE ONECAT_TARGET_FAST=1)
+  add_test(NAME test_mla_index_tp4 COMMAND test_mla_tp4 --tp4-index)
+  add_test(NAME test_mla_verify_tp4 COMMAND test_mla_tp4 --tp4-verify)
+  add_test(NAME test_mla_owner_tp4 COMMAND test_mla_tp4 --tp4-owner)
+  set_tests_properties(test_mla_index_tp4 test_mla_verify_tp4 test_mla_owner_tp4
+                       PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+endif()
+
+# Explicit opt-in microbenchmark: never run as a CTest, no external control
+# implementation or comparison weights linked into the production library.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_exl3.cu")
+  add_executable(bench_exl3 EXCLUDE_FROM_ALL tests/bench_exl3.cu)
+  target_include_directories(bench_exl3 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(bench_exl3 PRIVATE 1cat_sm70 CUDA::cudart)
+  set_target_properties(bench_exl3 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)

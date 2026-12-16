@@ -65,6 +65,17 @@ impl PackCacheKey {
 }
 
 fn hash_source(path: &Path, h: &mut Fnv1a128) -> Result<()> {
+    // Include placement and widths by content, even across same-size rewrites
+    // with restored mtimes. Applies to both HF directories and explicit files.
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("."))
+    };
+    if let Some(raw) = crate::pack_dsv41_exl3::plan_bytes(dir)? {
+        h.update_lp(crate::EXL3_MUL1_LAYOUT.as_bytes());
+        h.update_lp(&raw);
+    }
     if path.is_dir() {
         hash_model_dir(path, h)
     } else {
@@ -326,11 +337,25 @@ impl PackCache {
     /// Pre-flight free disk space check before writing a `.1cw` pack into `self.root`.
     /// Requires `source_weight_bytes + 2 GiB` headroom so auto-packing never fills `/` silently.
     pub fn check_disk_space(&self, model_path: &Path) -> Result<()> {
+        self.check_space(estimate_source_weight_bytes(model_path), false)
+    }
+
+    /// A failed statvfs is not permission to stream a hundred-GiB EXL3 stage.
+    pub(crate) fn check_output_space(&self, src_bytes: u64) -> Result<()> {
+        self.check_space(src_bytes, true)
+    }
+
+    fn check_space(&self, src_bytes: u64, required: bool) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         let Some(avail) = available_disk_bytes(&self.root) else {
+            if required {
+                bail!(
+                    "cannot determine free space for EXL3 output '{}'",
+                    self.root.display()
+                );
+            }
             return Ok(());
         };
-        let src_bytes = estimate_source_weight_bytes(model_path);
         const HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         let needed = src_bytes.saturating_add(HEADROOM_BYTES);
         if src_bytes > 0 && avail < needed {

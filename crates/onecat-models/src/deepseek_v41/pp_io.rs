@@ -10,9 +10,24 @@ use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentWriteDesc, Onec
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::types::PP_RING_SLOTS;
+use super::types::{
+    DSV41_INDEX_TOPK, PP_RING_SLOTS, dsv41_compress_ratio, dsv41_is_index_source,
+    dsv41_is_kv_source,
+};
 
 impl DeepseekV41Rank {
+    /// Physical text-path payload before allocation, for the PP2/TP4 rendezvous.
+    pub fn exl3_boundary_bytes(first_downstream_layer: usize) -> usize {
+        let compressed = dsv41_compress_ratio(first_downstream_layer) > 0;
+        Self::pp_bytes_per_token(
+            5120,
+            4,
+            compressed && !dsv41_is_kv_source(first_downstream_layer),
+            compressed && !dsv41_is_index_source(first_downstream_layer),
+            DSV41_INDEX_TOPK as usize,
+        )
+    }
+
     #[inline]
     pub(super) fn pp_bytes_per_token(
         hidden_size: usize,
@@ -313,6 +328,7 @@ impl DeepseekV41Rank {
                     &OnecatPagedLatentWriteDesc {
                         src_fp16: DevicePtr::from_buf_offset(&self.d_pp_recv, off).as_ptr(),
                         kv_cache_fp16: self.comp_kv_caches[comp_slot].as_mut_ptr(),
+                        history: self.mla_history(comp_slot, false)?,
                         block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                             .as_typed_ptr::<i32>(),
                         token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -332,6 +348,7 @@ impl DeepseekV41Rank {
                     &OnecatPagedLatentWriteDesc {
                         src_fp16: DevicePtr::from_buf_offset(&self.d_pp_recv, off).as_ptr(),
                         kv_cache_fp16: self.k_idx_caches[idx_slot].as_mut_ptr(),
+                        history: self.mla_history(idx_slot, true)?,
                         block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                             .as_typed_ptr::<i32>(),
                         token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -347,6 +364,7 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
                 off += ik_bytes;
+                self.mla_fence(comm, stream)?;
             }
             if self.import_topk {
                 let tk_bytes = (num_tokens as usize) * (self.idx_topk as usize) * 4;

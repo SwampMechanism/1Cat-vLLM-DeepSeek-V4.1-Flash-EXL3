@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — PP Final-Stage Sparse Sampler VRAM Pool, Penalty/Bias/Bitmask & Top-K State.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::c_void;
 
@@ -14,12 +15,13 @@ use onecat_ops::spec::{
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, Session, VramPool};
 
 use crate::request::MAX_TOP_LOGPROBS;
+use crate::scheduler::PenaltyHistoryCsr;
 
 use super::stage_step_pack::{BiasCsr, PackedBitmaskBatch};
 use super::wire::{PpStepWire, SlotPenaltyHistory, pad_slice};
 
 pub(super) const SPARSE_K: usize = SPARSE_TOPK_MAX_K;
-const SPARSE_PACK_STRIDE: usize = sparse_topk_packed_u32_stride(SPARSE_K);
+pub(super) const SPARSE_PACK_STRIDE: usize = sparse_topk_packed_u32_stride(SPARSE_K);
 
 pub(super) const B_TEMP: usize = 0;
 pub(super) const B_TOPP: usize = 1;
@@ -238,7 +240,7 @@ impl StageSparseState {
         sharded: bool,
         step: &PpStepWire,
         temps: &[f32],
-        csr: &(Vec<i32>, Vec<i32>, Vec<i32>),
+        csr: &PenaltyHistoryCsr,
         bias_csr: &BiasCsr,
         packed_masks: &PackedBitmaskBatch,
         num_rows: usize,
@@ -295,14 +297,14 @@ impl StageSparseState {
                         &pad_slice(&step.frequency_penalties, b, 0.0),
                         stream,
                     )?;
-                    h2d(self.d_hist_offsets, &csr.0, stream)?;
+                    h2d(self.d_hist_offsets, &csr.offsets, stream)?;
                     desc.repetition_penalties = self.d_seq[B_REP] as *const f32;
                     desc.presence_penalties = self.d_seq[B_PRES] as *const f32;
                     desc.frequency_penalties = self.d_seq[B_FREQ] as *const f32;
                     desc.hist_offsets = self.d_hist_offsets as *const i32;
-                    if !csr.1.is_empty() {
-                        h2d(self.d_hist_ids, &csr.1, stream)?;
-                        h2d(self.d_hist_counts, &csr.2, stream)?;
+                    if !csr.ids.is_empty() {
+                        h2d(self.d_hist_ids, &csr.ids, stream)?;
+                        h2d(self.d_hist_counts, &csr.counts, stream)?;
                         desc.hist_token_ids = self.d_hist_ids as *const i32;
                         desc.hist_token_counts = self.d_hist_counts as *const i32;
                     }
@@ -379,18 +381,26 @@ impl StageSparseState {
     }
 }
 
-pub(super) fn build_step_csr(
+pub(super) fn build_step_csr<'a>(
     guard: &Option<StageSparseState>,
-    step: &PpStepWire,
+    step: &'a PpStepWire,
     b: usize,
-) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
-    if !step.has_penalties() {
-        return (Vec::new(), Vec::new(), Vec::new());
+) -> Cow<'a, PenaltyHistoryCsr> {
+    if let Some(csr) = step.penalty_csr.as_deref() {
+        return Cow::Borrowed(csr);
     }
-    guard.as_ref().map_or_else(
+    if !step.has_penalties() {
+        return Cow::Owned(PenaltyHistoryCsr::default());
+    }
+    let (offsets, ids, counts) = guard.as_ref().map_or_else(
         || (vec![0; b + 1], Vec::new(), Vec::new()),
         |s| s.hist.build_csr(&step.input.state_slots),
-    )
+    );
+    Cow::Owned(PenaltyHistoryCsr {
+        offsets,
+        ids,
+        counts,
+    })
 }
 
 pub(super) fn with_sparse_state<R>(f: impl FnOnce(&mut Option<StageSparseState>) -> R) -> R {

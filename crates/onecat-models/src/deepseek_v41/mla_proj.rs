@@ -16,8 +16,8 @@ use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
-    /// When all three weights execute on direct SM70 QPN8 HMMA884 (`M <= 64`, zero cuBLAS / zero
-    /// workspace), forks `wkv` (`N=512`, 16 CTAs) onto `shared_stream` in parallel with
+    /// With direct SM70 QPN8 HMMA884 (`M <= 64`, no cuBLAS, disjoint scratch),
+    /// fork `wkv` (`N=512`, 16 CTAs) onto `shared_stream` in parallel with
     /// `wq_a -> q_norm -> wq_b` on `stream` (100% disjoint outputs & CUDA-Graph capturable).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mla_qkv_proj(
@@ -45,8 +45,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_block_in),
                 DeviceMutPtr::from_buf(&self.d_kv_latent),
                 num_tokens,
-                DeviceMutPtr::null(),
-                0,
+                DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                self.d_shared_workspace.len(),
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -201,8 +201,8 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf_offset(&self.d_attn_out, in_group_bytes),
                     DeviceMutPtr::from_buf_offset(&self.d_q_full, out_group_bytes),
                     num_tokens,
-                    DeviceMutPtr::null(),
-                    0,
+                    DeviceMutPtr::from_buf(&self.d_shared_workspace),
+                    self.d_shared_workspace.len(),
                     self.shared_stream.raw(),
                 )?;
                 ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -212,8 +212,8 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_attn_out),
                     DeviceMutPtr::from_buf(&self.d_q_full),
                     num_tokens,
-                    DeviceMutPtr::null(),
-                    0,
+                    ws_ptr,
+                    ws_bytes,
                     stream,
                 )?;
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;

@@ -10,6 +10,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::exl3::StageBudget;
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 
@@ -33,6 +34,8 @@ pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
     pub architecture: String,
     pub quant_scheme: QuantScheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exl3_partition: Option<crate::exl3::Exl3Partition>,
     pub tp_size: usize,
     pub pp_size: usize,
     pub dcp_size: usize,
@@ -87,13 +90,8 @@ impl SM70ExecutionPlan {
         }
     }
 
-    /// Pure deterministic planner: resolves exact SM70 kernels and VRAM budgets from
-    /// strongly-typed config, probed GPU info, and model config.
-    ///
-    /// Keeps Decode Context Parallelism (`dcp_size > 1`) enabled by default for MoE models
-    /// whose `num_key_value_heads < tp_size` (e.g., Qwen4-35B / Qwen3.5-35B-MoE with 2 KV heads
-    /// on TP=4 -> `DCP=2`): on 4×32GB V100 at C=32, `DCP=2` boosts KV/prefix-cache capacity by
-    /// +61% (1.48M–1.71M tokens vs 916K < 1M unsharded) and halves KV HBM read traffic.
+    /// Configuration-only resolver. Packed startup goes through the engine's
+    /// `resolve_execution_plan` to supply validated rank evidence when available.
     pub fn resolve(
         config: &EngineConfig,
         hw_infos: &[DeviceInfo],
@@ -108,6 +106,16 @@ impl SM70ExecutionPlan {
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
         enable_dcp: bool,
+    ) -> Result<Self> {
+        Self::resolve_inner(config, hw_infos, model_cfg, enable_dcp, None)
+    }
+
+    pub(crate) fn resolve_inner(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        stage: Option<StageBudget>,
     ) -> Result<Self> {
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
@@ -291,7 +299,9 @@ impl SM70ExecutionPlan {
                     "sm70_nvfp4_raw_decode + cublaslt_fp16_prefill"
                 }
             }
-            QuantScheme::Fp8Block => "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill",
+            QuantScheme::Fp8Block | QuantScheme::Exl3Mul1 => {
+                "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill"
+            }
             QuantScheme::Mxfp4 => "sm70_mxfp4_v41_decode + cublaslt_fp16_prefill",
             QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 => {
                 if config.repack_qpn2_on_load {
@@ -336,6 +346,7 @@ impl SM70ExecutionPlan {
                 QuantScheme::Fp8Block => "sm70_moe_fused_fp8_block",
                 QuantScheme::Nvfp4 => "sm70_moe_fused_nvfp4",
                 QuantScheme::Mxfp4 => "sm70_moe_fused_mxfp4",
+                QuantScheme::Exl3Mul1 => "sm70_moe_exl3_mul1_v1",
                 QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::W8A16 => {
                     "sm70_moe_fused_wna16"
                 }
@@ -368,7 +379,10 @@ impl SM70ExecutionPlan {
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let mut accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        if let Some(stage) = stage {
+            accel.moe.reason = stage.description();
+        }
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,
@@ -387,40 +401,30 @@ impl SM70ExecutionPlan {
             1
         };
 
-        // 5. Exact per-rank VRAM budget calculation. Step down `prefill_chunk` in powers of 2
-        //    (down to 512) only when a tight VRAM budget (e.g., 2x16GB V100) would starve KV
-        //    blocks, while keeping full 4096 on spacious 32GB GPUs.
-        let min_kv_blocks = if config.max_context > 0 {
-            config
-                .max_context
-                .div_ceil(config.block_size)
-                .saturating_add(1)
-        } else {
-            512
-        };
+        // Reuse the validated stage evidence on every prefill-chunk retry.
+        let min_kv_blocks = crate::exl3::min_blocks(config, stage, mtp_steps);
         let mut resolved_prefill_chunk = config.prefill_chunk.max(1);
-        let spec_budget = (accel.spec.policy, mtp_steps);
-        let mut vram = compute_vram_budget(
-            config,
-            model_cfg,
-            spec_budget,
-            dcp_size,
-            resolved_prefill_chunk,
-            min_total_vram,
-            min_free_vram,
-        )?;
-        while vram.num_kv_blocks < min_kv_blocks && resolved_prefill_chunk > 512 {
-            let next_chunk = (resolved_prefill_chunk / 2).max(512);
-            let candidate = compute_vram_budget(
+        let budget_for = |chunk| {
+            compute_vram_budget(
                 config,
                 model_cfg,
-                spec_budget,
+                (accel.spec.policy, mtp_steps),
                 dcp_size,
-                next_chunk,
-                min_total_vram,
-                min_free_vram,
-            )?;
-            if candidate.num_kv_blocks > vram.num_kv_blocks {
+                chunk,
+                (min_total_vram, min_free_vram),
+                stage,
+            )
+        };
+        let mut vram = budget_for(resolved_prefill_chunk)?;
+        // PP0 schedules the step. PP1 cannot independently shrink its receive
+        // buffers (including layer-20 candidates) below the requested chunk.
+        let can_shrink = stage.is_none() || config.pp_stage == 0;
+        while can_shrink && vram.num_kv_blocks < min_kv_blocks && resolved_prefill_chunk > 512 {
+            let next_chunk = (resolved_prefill_chunk / 2).max(512);
+            let candidate = budget_for(next_chunk)?;
+            if candidate.num_kv_blocks > vram.num_kv_blocks
+                || (stage.is_some() && vram.num_kv_blocks == 0)
+            {
                 resolved_prefill_chunk = next_chunk;
                 vram = candidate;
             } else {
@@ -434,6 +438,10 @@ impl SM70ExecutionPlan {
                 vram.kv_capacity_tokens,
                 vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
+        }
+
+        if let Some(stage) = stage {
+            stage.check_context(config, &vram)?;
         }
 
         let graph_buckets = if config.enable_cudagraph {
@@ -475,6 +483,7 @@ impl SM70ExecutionPlan {
             model_family: model_cfg.family,
             architecture: model_cfg.architecture.clone(),
             quant_scheme: model_cfg.quant_scheme,
+            exl3_partition: None,
             tp_size: config.tp_size,
             pp_size: config.pp_size,
             dcp_size,
@@ -502,22 +511,11 @@ impl SM70ExecutionPlan {
     }
 }
 
-fn compute_vram_budget(
+fn estimate_weights(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    spec_budget: (SpecAccelPolicy, usize),
-    dcp_size: usize,
-    prefill_chunk: usize,
-    total_vram_bytes: u64,
-    free_vram_bytes: u64,
-) -> Result<VramBudget> {
-    let (spec_policy, mtp_steps) = spec_budget;
-    // The user limit is a fraction of physical VRAM. Do not charge the CUDA context
-    // against that fraction a second time on an otherwise idle GPU.
-    let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
-    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
-
-    // Estimate per-rank weight footprint (bytes per param for linear layers).
+    mtp_steps: usize,
+) -> Result<u64> {
     let bits_or = |fallback: f64| {
         if model_cfg.quant_bits_per_weight > 0.0 {
             (model_cfg.quant_bits_per_weight as f64) / 8.0
@@ -531,6 +529,7 @@ fn compute_vram_budget(
             bits_or(0.5625_f64)
         }
         QuantScheme::W8A16 => bits_or(1.03125_f64),
+        QuantScheme::Exl3Mul1 => bail!("EXL3 requires validated stage arenas"),
         QuantScheme::Fp8Block => 1.02_f64,
         QuantScheme::Fp16 => 2.0_f64,
     };
@@ -605,8 +604,22 @@ fn compute_vram_budget(
         ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + gemma4_ple_vision_bytes)
             * 1.03)
             .ceil() as u64;
+    Ok(estimated_weights_bytes)
+}
 
-    // Pre-allocated activation scratch + dequant workspace (zero runtime cudaMalloc).
+fn compute_vram_budget(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    (spec_policy, mtp_steps): (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    (total_vram_bytes, free_vram_bytes): (u64, u64),
+    stage: Option<StageBudget>,
+) -> Result<VramBudget> {
+    // Limit physical VRAM by utilization and actual free bytes independently.
+    let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
+    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
+
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
     let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
     let h_u64 = model_cfg.hidden_size as u64;
@@ -654,6 +667,17 @@ fn compute_vram_budget(
     let activation_workspace_bytes =
         act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
 
+    if let Some(stage) = stage {
+        return Ok(stage.budget(
+            config,
+            (total_vram_bytes, free_vram_bytes, usable_vram_bytes),
+            activation_workspace_bytes,
+            max_tokens,
+            mtp_steps,
+        ));
+    }
+
+    let estimated_weights_bytes = estimate_weights(config, model_cfg, mtp_steps)?;
     // GDN recurrent state pool per rank (decoupled physical slots when 3-in-1 verify replay holds).
     let gdn_replay = mtp_steps > 0
         && mtp_steps < 8

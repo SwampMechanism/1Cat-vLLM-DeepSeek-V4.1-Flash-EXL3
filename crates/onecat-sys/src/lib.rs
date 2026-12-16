@@ -22,8 +22,8 @@ pub use ffi::{
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc,
     OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMlaAttnDesc,
     OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
-    OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
+    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeExl3ForwardDesc,
+    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
     OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
     OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc,
     OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc,
@@ -46,6 +46,7 @@ pub use ffi::{
     OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
     OnecatVisionSpatialMergeDesc, OnecatVramPoolStats,
 };
+pub use ffi::{OnecatMlaHistory, OnecatMlaWindow};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OnecatError {
@@ -140,6 +141,13 @@ pub fn device_count() -> Result<i32> {
     let mut count = 0i32;
     check(unsafe { ffi::onecat_device_count(&mut count) })?;
     Ok(count)
+}
+
+pub fn device_uuid(device_id: i32) -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    // SAFETY: the runtime writes exactly one CUDA UUID to this host array.
+    check(unsafe { ffi::onecat_device_uuid(device_id, bytes.as_mut_ptr()) })?;
+    Ok(bytes)
 }
 
 pub fn device_query(device_id: i32) -> Result<DeviceInfo> {

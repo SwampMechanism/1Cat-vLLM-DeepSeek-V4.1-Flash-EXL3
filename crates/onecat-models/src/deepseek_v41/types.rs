@@ -20,6 +20,9 @@ use super::engram::EngramGpuWeights;
 pub(super) const DSV41_SWIGLU_LIMIT: f32 = 10.0;
 pub(super) const DSV41_ROUTED_SCALING_FACTOR: f32 = 1.5;
 pub(super) const DSV41_INDEX_TOPK: i32 = 512;
+pub(super) const CANDIDATE_SOURCE: usize = 20;
+pub(super) const CANDIDATE_BLOCKS: usize = 2048;
+pub(super) const CANDIDATE_WINDOW: usize = CANDIDATE_BLOCKS * 8;
 pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
@@ -28,6 +31,8 @@ pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
 pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
+pub(super) const DSV41_IMAGE_TOKEN_ID: i32 =
+    onecat_vision::deepseek_vit::DSV41_DEFAULT_IMAGE_TOKEN_ID;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
@@ -38,10 +43,10 @@ pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
 pub(super) const DSPARK_NUM_EXPERTS: i32 = 128;
 pub(super) const DSPARK_TOP_K: i32 = 3;
-pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
+pub(super) const DSPARK_AUX_MAX_TOKS: usize =
+    DSPARK_MAX_DRAFT_BATCH * DSV41_SLIDING_WINDOW as usize;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
-pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 7] = [5, 6, 8, 12, 16, 24, 48];
 pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 64;
 
 // Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;
@@ -155,8 +160,8 @@ pub(super) fn prepack_fp8_qpn8_in_place(
     Ok(true)
 }
 
-/// Returns `true` when `w` is an FP8 QPN8 weight that runs directly via custom Volta HMMA884
-/// kernels without touching cuBLAS or scratch workspace (`m <= 64`, covering all C=1..16 verify).
+/// Direct Volta HMMA884, never cuBLAS. For M=9..40 the cooperative kernel
+/// may pack its input in the caller's stream-private workspace.
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
@@ -169,9 +174,20 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
         )
 }
 
-/// Executes a `LinearWeight`, keeping QPN8 FP8 weights on direct Volta HMMA884 (`ws = null`)
-/// for `M <= 64` (decode & verify `C=1..16`) instead of paying 2.5x HBM traffic for dequant+cuBLAS,
-/// while preserving full workspace cuBLAS TensorCore GEMM on prefill (`M > 64`).
+/// Only admit the exact K16 input scratch consumed by launch_fp8_qpn8_small_m.
+/// In particular the shared expert's K=576 is *not* eligible: a non-null
+/// workspace there could select dequant + cuBLAS on the auxiliary stream.
+#[inline]
+pub(super) fn qpn8_pack_bytes(m: i32, n: i32, k: i32, capacity: usize) -> usize {
+    if !(9..=40).contains(&m) || n <= 0 || n % 32 != 0 || k <= 0 || k % 128 != 0 {
+        return 0;
+    }
+    let bytes = m as usize * k as usize * 2;
+    if bytes <= capacity { bytes } else { 0 }
+}
+
+/// Keep generic direct fallback scratch-free. On prefill preserve the full
+/// workspace, including for the ordinary dequant + cuBLAS path.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_forward_fast(
@@ -185,7 +201,12 @@ pub(super) fn linear_forward_fast(
     stream: OnecatStream,
 ) -> Result<()> {
     let (eff_ws, eff_ws_bytes) = if is_qpn8_direct(w, m) {
-        (ptr::null_mut(), 0)
+        let packed = qpn8_pack_bytes(m, w.out_features(), w.in_features(), ws_bytes);
+        if packed == 0 || ws_ptr.is_null() {
+            (ptr::null_mut(), 0)
+        } else {
+            (ws_ptr.as_mut_ptr(), packed)
+        }
     } else {
         (ws_ptr.as_mut_ptr(), ws_bytes)
     };
@@ -238,17 +259,49 @@ pub(super) struct MlaIndexerWeights {
     pub(super) idx_cache_slot: usize,   // index into k_idx_caches
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MoeGeometry {
+    pub(super) hidden_size: i32,
+    pub(super) num_experts: i32,
+    pub(super) top_k: i32,
+    pub(super) intermediate_size: usize, // Global; routed shards may rotate across layers.
+    pub(super) shared_inter_local: i32,
+}
+
+pub(super) struct Exl3Experts {
+    pub(super) codes: DevicePtr,
+    pub(super) scales: DevicePtr,
+    pub(super) meta: DevicePtr,
+    pub(super) codes_bytes: usize,
+    pub(super) intermediate_size: i32,
+    pub(super) local_experts: i32,
+}
+
+pub(super) struct QpnScales {
+    pub(super) w13: DeviceBuffer,
+    pub(super) w2: DeviceBuffer,
+}
+
+pub(super) struct Mxfp4Experts {
+    pub(super) w13_codes: DevicePtr,
+    pub(super) w13_scales: DevicePtr,
+    pub(super) w2_codes: DevicePtr,
+    pub(super) w2_scales: DevicePtr,
+    pub(super) layout: OnecatQuantLayout,
+    pub(super) intermediate_size: i32,
+    pub(super) qpn: Option<QpnScales>,
+}
+
+pub(super) enum RoutedExperts {
+    Mxfp4(Mxfp4Experts),
+    Exl3(Exl3Experts),
+}
+
 pub(super) struct MoeWeights {
     pub(super) gate_weight: DevicePtr, // [num_experts, H] FP16 (GEMM with out_fp32=true)
     pub(super) gate_bias: DevicePtr,   // [num_experts] FP32
-    pub(super) w13_codes: DevicePtr,
-    pub(super) w13_scales: DevicePtr,
-    pub(super) w13_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
-    pub(super) w2_codes: DevicePtr,
-    pub(super) w2_scales: DevicePtr,
-    pub(super) w2_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
-    pub(super) qpn_prepacked: bool,
-    pub(super) moe_layout: OnecatQuantLayout,
+    pub(super) gate_bias_vl: Option<DevicePtr>, // [num_experts] FP32, target image rows only
+    pub(super) routed: RoutedExperts,
     pub(super) shared_gate_up: LinearWeight,
     pub(super) shared_down: LinearWeight,
 }
@@ -276,7 +329,7 @@ pub(super) struct DeepseekV41Layer {
     pub(super) win_cache_slot: usize,
     pub(super) comp_cache_slot: Option<usize>,
 
-    // 384-choose-6 MXFP4 MoE (QPN-prepacked at load time) + FP8 Shared Expert
+    // Per-layer routed experts + FP8 shared expert
     pub(super) moe: MoeWeights,
 }
 
@@ -306,10 +359,10 @@ pub(super) struct DsparkDrafter {
     pub(super) markov_head_bf16: DevicePtr,
     pub(super) layers: Vec<DsparkLayer>,
     pub(super) ctx_rings: Vec<DeviceBuffer>, // [3] each [total_state_slots, 256, 512] FP16
-    pub(super) d_aux_cat: DeviceBuffer,      // [DSPARK_AUX_MAX_TOKS, 3 * 5120] FP16
-    pub(super) d_aux_src_idx: DeviceBuffer,  // [DSPARK_AUX_MAX_TOKS] i32
-    pub(super) d_ctx_slots: DeviceBuffer,    // [DSPARK_AUX_MAX_TOKS] i32
-    pub(super) d_ctx_positions: DeviceBuffer, // [DSPARK_AUX_MAX_TOKS] i32
+    pub(super) d_aux_cat: DeviceBuffer,      // [aux_capacity, 3 * 5120] FP16
+    pub(super) d_aux_src_idx: DeviceBuffer,  // [aux_capacity] i32
+    pub(super) d_ctx_slots: DeviceBuffer,    // [aux_capacity] i32
+    pub(super) d_ctx_positions: DeviceBuffer, // [aux_capacity] i32
     /// Coalesced 832B device staging buffer holding `[tokens, positions, slots, anchors, markov_prev]`.
     pub(super) d_draft_meta: DeviceBuffer,
     pub(super) d_draft_query_kv: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5, 512] FP16

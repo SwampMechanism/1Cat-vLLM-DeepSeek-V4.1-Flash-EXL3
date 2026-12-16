@@ -352,12 +352,7 @@ impl ContinuousScheduler {
                 if cand.cancel.is_cancelled() || cand.tx.is_closed() {
                     return;
                 }
-                let cand_len = cand.prompt_tokens.len();
-                let max_cand_reuse = if bs > 0 && cand_len > bs {
-                    ((cand_len - 1) / bs) * bs
-                } else {
-                    0
-                };
+                let max_cand_reuse = self.reusable_prompt_blocks(cand.prompt_tokens.len()) * bs;
                 let matched = targets
                     .iter()
                     .any(|&(idx, start, committed_end, planned_cp)| {
@@ -633,7 +628,8 @@ impl ContinuousScheduler {
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
-        is_dspark_round: bool,
+        draft_widths: &[usize],
+        logprobs: Option<&[Option<TokenLogprobInfo>]>,
         tokenizer: &Tokenizer,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
@@ -653,7 +649,10 @@ impl ContinuousScheduler {
             if toks.is_empty() {
                 continue;
             }
-            let k_pp = self.mtp_steps;
+            // Generic scheduler MTP stays off for PP. The producing verify K
+            // can differ between prelaunched rows and the current micro-batch.
+            let k_pp = draft_widths.get(i).copied().unwrap_or(0);
+            let is_dspark_round = k_pp != 0;
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
             if is_dspark_round {
                 stats.mtp_rounds += 1;
@@ -668,11 +667,17 @@ impl ContinuousScheduler {
                 let seq = &mut self.running[idx];
                 let detok = self.detok_states.get_mut(&meta.seq_id);
                 if let Some(detok) = detok {
+                    let mut lp = logprobs.and_then(|rows| rows.get(i)).cloned().flatten();
                     for &tok in toks {
                         emitted += 1;
                         stats.decode_tokens += 1;
-                        let item =
-                            Self::stage_token_for_seq(seq, tok, None, &self.eos_token_ids, max_ctx);
+                        let item = Self::stage_token_for_seq(
+                            seq,
+                            tok,
+                            lp.take(),
+                            &self.eos_token_ids,
+                            max_ctx,
+                        );
                         if emit_deferred_token(detok, &item, tokenizer) {
                             finished = true;
                             break;

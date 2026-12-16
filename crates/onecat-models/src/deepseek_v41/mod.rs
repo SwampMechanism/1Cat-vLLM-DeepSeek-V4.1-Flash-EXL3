@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1-Flash-1017 Exact Architecture Recipe & PP4 x TP4 Runner.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1-Flash architecture recipe & PP x TP runner.
 //
-// Exact numerical parity with DeepSeek-V4.1-Flash-1017:
+// Shared backbone with per-layer routed expert bindings:
 //   - Delayed-pre-mix FP32 4-stream mHC Hyper-Connections (20-iter Sinkhorn, eps=1e-20/1e-6)
 //   - Dual-table interleaved tail-64 RoPE (window base=10k on layers 0..1; YaRN base=160k on 2..39)
 //     + inverse RoPE prior to grouped wo_a -> wo_b output projection
 //   - Multi-Head Latent Attention (head_dim=512, K==V, sliding_window=128 + ratio-2/ratio-1
 //     compressed KV + TP4-AllReduced causal MLA Indexer top-512 + per-head FP32 attn_sink)
-//   - 384-choose-6 MXFP4 UE8M0 MoE (FP32 router logits, sqrtsoftplus + e_score_bias, scale=1.5,
+//   - MXFP4 UE8M0 or EXL3 MUL1 MoE (FP32 router logits, sqrtsoftplus + e_score_bias, scale=1.5,
 //     swiglu_limit=10.0, FP32 routed sum) + async-overlapped FP8 Shared Expert + TP4 FP32 AllReduce
 //   - Node-shared CPU Engram 264B-row pread + GPU FP8 wkv + TP4 AllGather + FP32 4-stream gate
 //     on layers 1 (Stage 0) and 14 (Stage 1)
@@ -19,8 +19,11 @@ mod dspark_load;
 mod engram;
 mod engram_host;
 mod engram_io;
+mod exl3;
 mod forward;
+mod index_select;
 mod init;
+mod kv;
 mod mla;
 mod mla_proj;
 mod moe;
@@ -41,12 +44,17 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
+pub use forward::PpForwardOptions;
+pub use kv::MlaPeers;
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStageConfig,
 };
 
 use engram_host::{EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
+
+/// A target KV prefix does not include the drafter's independent context ring.
+pub const DSPARK_CONTEXT_WINDOW: usize = types::DSV41_SLIDING_WINDOW as usize;
 
 /// Each Engram layer owns its input and outstanding transfer, even when
 /// a single pipeline stage spans both layers. Scratch tensors are reused.
@@ -94,7 +102,6 @@ pub struct DeepseekV41Rank {
 
     num_experts: i32,
     top_k: i32,
-    moe_inter_local: i32,
     shared_inter_local: i32,
     block_size: i32,
     max_rope_pos: i32,
@@ -112,16 +119,23 @@ pub struct DeepseekV41Rank {
     lm_head: UnifiedLmHead,
     step_io: StepDeviceStaging,
     layers: Vec<DeepseekV41Layer>,
+    dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
+    _owned_bias_vl: Vec<DeviceBuffer>, // Backs gate_bias_vl for layers missing it in the arena.
+    // Contiguous (rows, is_image) partition on every PP stage; empty for text-only steps.
+    step_image_runs: Vec<(std::ops::Range<usize>, bool)>,
 
     // Shared host Engram reader (layers 1 & 14)
     engram_channels: Vec<EngramChannel>,
 
     // Persistent RoPE caches & KV/Index/C2 caches
-    window_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=10k)
-    compressed_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=160k YaRN)
-    win_kv_caches: Vec<DeviceBuffer>, // per layer: [num_blocks, block_size, 512] FP16
-    comp_kv_caches: Vec<DeviceBuffer>, // per KV source/mirror: [num_blocks, block_size/ratio, 512] FP16
-    k_idx_caches: Vec<DeviceBuffer>, // per KV source/mirror: [num_blocks, block_size/ratio, 128] FP16
+    window_rope_cache: DeviceBuffer, // [step or max_pos, 64] FP32 (base=10k)
+    compressed_rope_cache: DeviceBuffer, // [2*step or max_pos, 64] FP32 (base=160k YaRN)
+    mla_layout: Option<onecat_plan::exl3::MlaLayout>,
+    mla_views: Vec<[onecat_ops::OnecatMlaHistory; 2]>, // [source][latent, index]
+    window_boundaries: Vec<Option<usize>>,
+    win_kv_caches: Vec<DeviceBuffer>, // ring + bounded prefix tails, or legacy paged
+    comp_kv_caches: Vec<DeviceBuffer>, // local stripe per KV source/mirror
+    k_idx_caches: Vec<DeviceBuffer>,  // matching local index stripe
     comp_cache_ratios: Vec<i32>,
     c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [max_slots, 2, 512] FP32
     c2_verify_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [max_verify_tokens, 2, 512] FP32
@@ -129,6 +143,8 @@ pub struct DeepseekV41Rank {
     d_kv_copy_src: DeviceBuffer,      // [max_batch * 2] i32
     d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
     verify_save_c2: bool,
+    compact_verify: bool, // TP-wide decision before any graph warmup.
+    owner_verify: bool,   // Independent TP-wide vote for full-history sources.
     dspark: Option<DsparkDrafter>,
 
     // FP32 4-stream mHC state & coefficients
@@ -140,28 +156,30 @@ pub struct DeepseekV41Rank {
     d_hc_mixes_ws: DeviceBuffer, // [max_tokens, 24] FP32
 
     // Attention & MoE scratch buffers
-    d_block_in: DeviceBuffer,        // [max_tokens, H] FP16
-    d_block_out_fp16: DeviceBuffer,  // [max_tokens, H] FP16
-    d_block_out_fp32: DeviceBuffer,  // [max_tokens, H] FP32
-    d_q_latent: DeviceBuffer,        // [max_tokens, q_lora_rank] FP16
-    d_q_full: DeviceBuffer,          // [max_tokens, local_q_heads * 512] FP16
-    d_kv_latent: DeviceBuffer,       // [max_tokens, 512] FP16
-    d_comp_latent: DeviceBuffer,     // [max_tokens, 512] FP16
-    d_c2_kv_fp32: DeviceBuffer,      // [max_tokens, 512] FP32
-    d_c2_score_fp32: DeviceBuffer,   // [max_tokens, 512] FP32
-    d_attn_out: DeviceBuffer,        // [max_tokens, local_q_heads * 512] FP16
-    d_o_mid: DeviceBuffer,           // [max_tokens, wo_a_out_dim] FP16
-    d_idx_q: DeviceBuffer,           // [max_tokens, local_idx_heads * 128] FP16
-    d_idx_k: DeviceBuffer,           // [max_tokens, 128] FP16
-    d_idx_q_weights: DeviceBuffer,   // [max_tokens, local_idx_heads] FP32
-    d_idx_scores: DeviceBuffer,      // [idx_score_chunk_rows, idx_max_comp_cols] FP32
-    d_idx_topk: DeviceBuffer,        // [max_tokens, 512] INT32
-    d_router_logits: DeviceBuffer,   // [max_tokens, 384] FP32
-    d_expert_ids: DeviceBuffer,      // [max_tokens, 6] INT32
-    d_expert_weights: DeviceBuffer,  // [max_tokens, 6] FP32
-    d_moe_out_fp32: DeviceBuffer,    // [max_tokens, H] FP32
-    d_shared_gate_up: DeviceBuffer,  // [max_tokens, 2 * shared_inter_local] FP16
-    d_shared_mid: DeviceBuffer,      // [max_tokens, shared_inter_local] FP16
+    d_block_in: DeviceBuffer,                    // [max_tokens, H] FP16
+    d_block_out_fp16: DeviceBuffer,              // [max_tokens, H] FP16
+    d_block_out_fp32: DeviceBuffer,              // [max_tokens, H] FP32
+    d_q_latent: DeviceBuffer,                    // [max_tokens, q_lora_rank] FP16
+    d_q_full: DeviceBuffer,                      // [max_tokens, local_q_heads * 512] FP16
+    d_kv_latent: DeviceBuffer,                   // [max_tokens, 512] FP16
+    d_comp_latent: DeviceBuffer,                 // [max_tokens, 512] FP16
+    d_c2_kv_fp32: DeviceBuffer,                  // [max_tokens, 512] FP32
+    d_c2_score_fp32: DeviceBuffer,               // [max_tokens, 512] FP32
+    d_attn_out: DeviceBuffer,                    // [max_tokens, local_q_heads * 512] FP16
+    d_o_mid: DeviceBuffer,                       // [max_tokens, wo_a_out_dim] FP16
+    d_idx_q: DeviceBuffer,                       // [max_tokens, local_idx_heads * 128] FP16
+    d_idx_k: DeviceBuffer,                       // [max_tokens, 128] FP16
+    d_idx_q_weights: DeviceBuffer,               // [max_tokens, local_idx_heads] FP32
+    standalone_idx_scores: Option<DeviceBuffer>, // legacy only; EXL3 borrows d_workspace
+    idx_score_bytes: usize, // [query tile, all columns] FP16/32, EXL3 <= 64 MiB
+    d_idx_topk: DeviceBuffer, // [max_tokens, 512] INT32
+    d_idx_candidates: Option<DeviceBuffer>, // 1214 long contexts only, [max_tokens, 2048] i32
+    d_router_logits: DeviceBuffer, // [max_tokens, 384] FP32
+    d_expert_ids: DeviceBuffer, // [max_tokens, 6] INT32
+    d_expert_weights: DeviceBuffer, // [max_tokens, 6] FP32
+    d_moe_out_fp32: DeviceBuffer, // [max_tokens, H] FP32
+    d_shared_gate_up: DeviceBuffer, // [max_tokens, 2 * shared_inter_local] FP16
+    d_shared_mid: DeviceBuffer, // [max_tokens, shared_inter_local] FP16
     d_shared_out_fp16: DeviceBuffer, // [max_tokens, H] FP16
 
     // Engram scratch buffers (allocated only on Stage 0 / Stage 1 when Engram active)

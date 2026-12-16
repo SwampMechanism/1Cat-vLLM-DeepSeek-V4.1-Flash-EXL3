@@ -27,6 +27,7 @@ use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMas
 use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr};
 
+use super::rolling::{PublishedStats, RollingThroughput};
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -65,6 +66,7 @@ pub struct EngineStats {
     pub total_completion_tokens: u64,
     pub last_prefill_tps: f64,
     pub last_decode_tps: f64,
+    pub rolling: RollingThroughput,
     pub last_queue_wait_ms: f64,
     pub avg_queue_wait_ms: f64,
     pub mtp_steps: usize,
@@ -564,7 +566,7 @@ pub(crate) struct SharedState {
     pub(super) has_control: AtomicBool,
     pub(super) lifecycle_lock: Mutex<()>,
     pub(super) next_req_id: AtomicU64,
-    pub(super) stats: RwLock<EngineStats>,
+    pub(super) stats: RwLock<PublishedStats>,
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
@@ -595,7 +597,7 @@ impl SharedState {
             has_control: AtomicBool::new(false),
             lifecycle_lock: Mutex::new(()),
             next_req_id: AtomicU64::new(1),
-            stats: RwLock::new(stats),
+            stats: RwLock::new(PublishedStats::new(stats)),
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
             spec_round_samples: Mutex::new(Vec::new()),
@@ -612,7 +614,7 @@ impl SharedState {
     }
 
     pub(crate) fn snapshot_stats(&self) -> EngineStats {
-        let mut st = self.stats.read().clone();
+        let mut st = self.stats.read().snapshot();
         let inc = self.incoming_reqs.load(Ordering::Acquire);
         st.waiting_reqs = st.waiting_reqs.saturating_add(inc);
         let lane_toks = self.lane_step_tokens.load(Ordering::Acquire);
@@ -745,14 +747,13 @@ pub(super) fn update_stats(
     let main_toks = shared.gpu_step_tokens.load(Ordering::Acquire);
     let lane_toks = shared.lane_step_tokens.load(Ordering::Acquire);
     let gpu_toks = main_toks.saturating_add(lane_toks);
-    let mut st = shared.stats.write();
+    let mut published = shared.stats.write();
+    let st = published.update_counters(total_prompt_tokens, total_completion_tokens, spec);
     st.running_reqs = scheduler.running_count().saturating_add(lane_active);
     st.waiting_reqs = scheduler.waiting_count();
     st.kv_blocks_free = scheduler.kv_blocks_free();
     st.kv_blocks_total = scheduler.kv_blocks_total();
     st.kv_util = scheduler.kv_utilization();
-    st.total_prompt_tokens = total_prompt_tokens;
-    st.total_completion_tokens = total_completion_tokens;
     st.last_prefill_tps = last_prefill_tps;
     st.last_decode_tps = last_decode_tps;
     st.last_queue_wait_ms = scheduler.last_queue_wait_ms();
@@ -770,7 +771,6 @@ pub(super) fn update_stats(
     } else {
         0.0
     };
-    st.spec = spec.clone();
     st.prefix_cache_hit_tokens = scheduler.prefix_cache_hit_tokens();
     st.prefix_cache_total_prompt_tokens = scheduler.prefix_cache_total_prompt_tokens();
     st.prefix_cache_hits = scheduler.prefix_cache_hits();
@@ -788,7 +788,7 @@ pub(super) fn update_stats(
     st.prefill_lane_step_tokens = lane_toks;
     st.gpu_step_tokens = gpu_toks;
     st.gpu_step_in_flight = gpu_toks > 0;
-    drop(st);
+    drop(published);
     if refresh_digest {
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);
     }

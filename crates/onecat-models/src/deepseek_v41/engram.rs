@@ -17,7 +17,7 @@ use crate::StepInput;
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::engram_host::wait_engram_ticket_and_upload;
+use super::engram_host::{FetchMode, wait_engram_ticket_and_upload};
 use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, V41_QPN8_DIRECT_MAX_M};
 use onecat_weights::{SafetensorsSource, WeightSource};
 
@@ -128,23 +128,53 @@ impl DeepseekV41Rank {
         async_bg: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        for channel in &self.engram_channels {
+        // PP0 owns both 1214 channels (layers 1 and 14). Start the first
+        // channel's pread before preparing the second even on graph replay.
+        // Both H2Ds remain on compute and precede the prep-complete event.
+        let overlap = self.engram_channels.len() > 1;
+        // This boundary sees StepInput, not the wire mode. A prompt-only
+        // tail matching the exact same shape is safe too (no async prefill).
+        let fast = cfg!(feature = "engram-fast-prep")
+            && !async_bg
+            && self.pp_size == 2
+            && self.pp_stage == 0
+            && self.tp_size == 4
+            && self.mla_layout.is_some()
+            && self.engram_channels.len() == 2
+            && self.engram_channels.iter().all(|ch| ch.host.is_split())
+            && FetchMode::short_step(input, padded_tokens);
+        for (i, channel) in self.engram_channels.iter().enumerate() {
+            let mode = if fast {
+                FetchMode::Short
+            } else if async_bg || (overlap && i + 1 < self.engram_channels.len()) {
+                FetchMode::Background
+            } else {
+                FetchMode::Inline
+            };
             let ticket = channel.host.start_fetch_for_step(
                 self.rank,
                 self.tp_size,
                 input,
                 padded_tokens,
-                async_bg,
+                mode,
             )?;
             let mut pending = channel
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?;
-            if async_bg {
-                *pending = Some(ticket);
-            } else {
-                wait_engram_ticket_and_upload(&ticket, &channel.raw, stream)?;
-                *pending = None;
+            *pending = Some(ticket);
+        }
+        if !async_bg {
+            for channel in &self.engram_channels {
+                let ticket = channel
+                    .pending
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("missing Engram graph ticket"))?;
+                // Each rank owns its stream and raw buffer. Don't serialize
+                // the four H2D submissions on a shared Ready ticket.
+                wait_engram_ticket_and_upload(&ticket, &channel.raw, stream, fast)?;
             }
         }
         Ok(())
@@ -165,7 +195,10 @@ impl DeepseekV41Rank {
             .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
             .take();
         if let Some(ticket) = pending {
-            wait_engram_ticket_and_upload(&ticket, &channel.raw, stream)?;
+            // Only eager TP prefills beyond the entire decode/verify staging
+            // range. Each rank uploads into its own raw buffer on compute.
+            let concurrent = self.tp_size > 1 && num_tokens as usize > self.step_io.max_pad_tokens;
+            wait_engram_ticket_and_upload(&ticket, &channel.raw, stream, concurrent)?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         ops_mhc::ngram_embed_decode_rows_fp16(
@@ -178,10 +211,20 @@ impl DeepseekV41Rank {
 
         let (wkv_layout, wkv_ws, wkv_ws_bytes) = if engram.wkv_qpn8 {
             if num_tokens <= V41_QPN8_DIRECT_MAX_M {
+                let bytes = super::types::qpn8_pack_bytes(
+                    num_tokens,
+                    engram.local_cols,
+                    6144,
+                    self.d_workspace.len(),
+                );
                 (
                     OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                    ptr::null_mut(),
-                    0,
+                    if bytes == 0 {
+                        ptr::null_mut()
+                    } else {
+                        self.d_workspace.as_mut_ptr()
+                    },
+                    bytes,
                 )
             } else {
                 (
@@ -232,48 +275,62 @@ impl DeepseekV41Rank {
                 (false, self.engram_gather_chunk_rows.max(1))
             };
 
-        let mut start = 0usize;
-        while start < total {
-            let rows = (total - start).min(chunk);
-            let local_ptr =
-                DevicePtr::from_buf_offset(&self.d_engram_local, start * local_cols * 2);
-            let gathered_ptr = if self.tp_size > 1 {
-                let dst_buf = if use_ws_gather {
-                    &self.d_workspace
+        let gate_span = |mut start: usize, end: usize| -> Result<()> {
+            while start < end {
+                let rows = (end - start).min(chunk);
+                let local_ptr =
+                    DevicePtr::from_buf_offset(&self.d_engram_local, start * local_cols * 2);
+                let gathered_ptr = if self.tp_size > 1 {
+                    let dst_buf = if use_ws_gather {
+                        &self.d_workspace
+                    } else {
+                        &self.d_engram_gathered
+                    };
+                    ops_comm::all_gather(
+                        require_comm(comm, "DeepSeek-V4.1 Engram all_gather")?,
+                        local_ptr,
+                        DeviceMutPtr::from_buf(dst_buf),
+                        rows * local_cols,
+                        OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                    DevicePtr::from_buf(dst_buf)
                 } else {
-                    &self.d_engram_gathered
+                    local_ptr
                 };
-                ops_comm::all_gather(
-                    require_comm(comm, "DeepSeek-V4.1 Engram all_gather")?,
-                    local_ptr,
-                    DeviceMutPtr::from_buf(dst_buf),
-                    rows * local_cols,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
+
+                let hidden_ptr =
+                    DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
+                ops_mhc::ngram_embed_gate_fp32(
+                    &OnecatNgramGateDesc {
+                        key: gathered_ptr.as_ptr(),
+                        q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32)
+                            .as_typed_ptr::<f32>(),
+                        k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32)
+                            .as_typed_ptr::<f32>(),
+                        hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
+                        num_tokens: rows as i32,
+                        hidden_size: self.hidden_size,
+                        tp_size: self.tp_size as i32,
+                        local_cols: engram.local_cols,
+                        eps: DSV41_RMS_EPS,
+                        ..Default::default()
+                    },
                     stream,
                 )?;
-                DevicePtr::from_buf(dst_buf)
-            } else {
-                local_ptr
-            };
-
-            let hidden_ptr =
-                DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
-            ops_mhc::ngram_embed_gate_fp32(
-                &OnecatNgramGateDesc {
-                    key: gathered_ptr.as_ptr(),
-                    q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32).as_typed_ptr::<f32>(),
-                    k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32).as_typed_ptr::<f32>(),
-                    hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
-                    num_tokens: rows as i32,
-                    hidden_size: self.hidden_size,
-                    tp_size: self.tp_size as i32,
-                    local_cols: engram.local_cols,
-                    eps: DSV41_RMS_EPS,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            start += rows;
+                start += rows;
+            }
+            Ok(())
+        };
+        if self.step_image_runs.is_empty() {
+            return gate_span(0, total);
+        }
+        // Gate = 0 on image rows. Slice before AllGather so the rank stride
+        // seen by the gate kernel is the actual number of gathered text rows.
+        for (rows, image) in &self.step_image_runs {
+            if !*image {
+                gate_span(rows.start, rows.end)?;
+            }
         }
         Ok(())
     }

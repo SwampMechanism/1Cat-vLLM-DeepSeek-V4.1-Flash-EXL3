@@ -69,7 +69,8 @@ pub(crate) fn resolve_auto_tp(
     1
 }
 
-/// Only apply the DFlash2 default when the caller omitted the draft width.
+/// Resolve the actual PP draft width before either stage probes its local weights.
+/// A DSpark5 round drafts five tokens; dynamic K limits target verification only.
 pub(crate) fn resolve_mtp_steps(
     requested: Option<usize>,
     pack: &Path,
@@ -78,6 +79,9 @@ pub(crate) fn resolve_mtp_steps(
     if let Some(k) = requested {
         anyhow::ensure!(k <= 7, "--mtp-steps must be in 0..=7");
         return Ok(k);
+    }
+    if onecat_weights::is_exl3_stage(pack)? {
+        return Ok(onecat_plan::exl3::DRAFT_STEPS);
     }
     Ok(if onecat_plan::pack_has_dflash2(pack) {
         7
@@ -141,11 +145,32 @@ pub(crate) struct PackCliArgs {
     pub(crate) embed_from: Option<PathBuf>,
     pub(crate) qpn2: bool,
     pub(crate) dedup_replicated: bool,
+    pub(crate) exl3_ep: bool,
     pub(crate) refresh_tokenizer: bool,
 }
 
 pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
     let fmt = SourceFormat::detect(&args.model)?;
+    if args.exl3_ep {
+        if fmt != SourceFormat::Safetensors || !args.model.is_dir() {
+            bail!("--exl3-ep requires a DeepSeek V4.1 EXL3 Safetensors model directory");
+        }
+        let summary = onecat_weights::pack_deepseek_v41_exl3_ep(
+            &args.model,
+            &args.out,
+            &onecat_weights::Dsv41PackOptions {
+                tp_size: args.tp,
+                pp_size: args.pp,
+                pp_stage: args.pp_stage,
+                layer_split: args.layer_split,
+                dspark_dir: args.dspark_dir,
+                dedup_replicated: args.dedup_replicated,
+                ..Default::default()
+            },
+        )?;
+        println!("{}", format_pack_done_line(&summary));
+        return Ok(());
+    }
     if args.refresh_tokenizer {
         if fmt != SourceFormat::Gguf {
             bail!(
@@ -466,6 +491,7 @@ mod tests {
             embed_from: None,
             qpn2: false,
             dedup_replicated: true,
+            exl3_ep: false,
             refresh_tokenizer: true,
         }
     }
@@ -571,6 +597,18 @@ mod tests {
         out.extend_from_slice(&hdr);
         out.extend_from_slice(&manifest);
         fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn exl3_pp_defaults_to_dspark5_even_before_the_peer_starts() {
+        let dir = TempDirGuard::new("dspark_pp");
+        fs::write(
+            dir.0.join("stage_info.json"),
+            r#"{"routed_layout":"exl3_mul1_v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_mtp_steps(None, &dir.0, 4).unwrap(), 5);
+        assert_eq!(resolve_mtp_steps(Some(0), &dir.0, 4).unwrap(), 0);
     }
 
     #[test]

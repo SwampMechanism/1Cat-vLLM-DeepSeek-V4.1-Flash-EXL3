@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
 
-use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use anyhow::{Result, bail};
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
+use anyhow::Result;
+use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PpForwardOptions};
 use onecat_models::{DeepseekV41Rank, ModelRunner};
 use onecat_ops::{
     Comm, DeviceBuffer, Event, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event,
 };
 
-use super::adaptive_verify::{resolve_step_graph_and_xfer, verify_graph_key};
+use super::adaptive_verify::{
+    B1_SHORT_K, resolve_step_graph_and_xfer, sampled_horizon, sampled_verify_graph_key,
+    verify_graph_key,
+};
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection,
 };
+use super::stage_worker::timing::Mark;
 use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageSamplerBufs};
+use super::step_gate::StepGate;
 use super::wire::{
     PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
     STEP_MODE_VERIFY6_DSPARK, StageStepReply, pack_verify_accepts,
@@ -33,8 +35,7 @@ pub(super) fn execute_pp_rank_step(
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
     async_state: &mut StageAsyncState,
-    tp_barrier: &Barrier,
-    recv_ok: &AtomicBool,
+    gate: &StepGate,
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
@@ -43,12 +44,17 @@ pub(super) fn execute_pp_rank_step(
     stream: OnecatStream,
     pp_send_stream: Option<OnecatStream>,
 ) -> Result<StageStepReply> {
+    #[cfg(feature = "pp-proposal-shadow")]
+    sb.proposals.enter(frame);
+    let timing = &mut async_state.timings;
+    timing.enter();
     // Ensure previous GPU-async step's host pinned H2D metadata copies (`h_kv_copy_*`, `h_pad_*`,
     // `h_token_to_seq`, `h_ctx_*`, `h_draft_meta`, Engram rows) finished reading host memory
     // before CPU overwrites them. Recorded right after prep/draft-meta H2D, so this returns
     // immediately while GPU executes the previous micro-batch and bounds queued depth to <= 2.
     if async_state.prep_pending {
         async_state.ev_prep_done.sync()?;
+        timing.prep_synced();
         async_state.prep_pending = false;
     }
 
@@ -59,16 +65,17 @@ pub(super) fn execute_pp_rank_step(
             .apply_deltas(&frame.prefix_deltas)?;
     }
     if !frame.commit_slots.is_empty() {
+        // This is the physical slot stride, NOT the incoming query width.
+        // A K5 frame can commit index 5 from a validated K6 reply.
         runner.commit_verify_accept(
             &frame.commit_slots,
             &frame.commit_accept_idx,
             DSPARK_VERIFY_K as i32,
             stream,
         )?;
-        // Rank 0 rolls back the shared host Engram history; synchronize TP ranks only on
-        // stages that own an Engram channel (Stages 0 & 1), skipping barrier on Stages 2 & 3!
+        // Rank 0 rolls back the shared host history before any rank starts fetching rows.
         if runner.has_stage_engram() {
-            tp_barrier.wait();
+            gate.wait()?;
         }
     }
     if !frame.kv_copy_src.is_empty() {
@@ -90,6 +97,55 @@ pub(super) fn execute_pp_rank_step(
         |b| graph_cache.has(b as u64),
         |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
     );
+    let horizons = if verify_k == B1_SHORT_K {
+        sb.sampled_k5_horizons
+    } else {
+        sb.sampled_horizons
+    };
+    let short = sampled_horizon(frame, use_graph_key, horizons);
+    let decode_h = super::decode_b1::resolve(frame, use_graph_key, sb.short_decode_ready);
+    let is_prefill = !is_verify && !step.input.is_pure_decode;
+    let handoff = async_state.prefill_handoff
+        && super::stream_prefill::is_rolling_block(frame)
+        && use_graph_key.is_none()
+        && !is_async_xfer
+        && async_recv_gen.is_none();
+    let defer_send = handoff && runner.is_first_stage();
+    let previous = async_state.full_send_pending;
+    let transition = (previous != defer_send).then(std::time::Instant::now);
+    if previous && !defer_send {
+        // Graphs also pack into d_pp_send. Drain before entering any other path.
+        async_state
+            .full_send_done
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing PP send fence"))?
+            .sync()?;
+        async_state.full_send_pending = false;
+        timing.drained();
+    } else if defer_send && !previous {
+        // Retire a preceding ring sample before lending the event bank to an
+        // eager send. Never drain the transfer stream between prompt blocks.
+        if let Some(tx) = pp_send_stream {
+            stream_sync(tx)?;
+        }
+        timing.drained();
+    }
+    let drain = transition.map(|start| start.elapsed());
+    timing.begin(
+        step_seq,
+        frame,
+        use_graph_key.map(|_| {
+            short
+                .or(decode_h)
+                .unwrap_or_else(|| runner.graph_max_kv_len())
+        }),
+        xfer_tokens,
+        stream,
+        handoff,
+    );
+    if let Some(elapsed) = drain {
+        timing.phase_drain(elapsed);
+    }
 
     // 1. Prepare step metadata, CPU Engram pread + H2D, & Stage-3 pre-staged verify ctx metadata
     //    (overlaps 100% with upstream stage compute and IB transfer!).
@@ -132,72 +188,118 @@ pub(super) fn execute_pp_rank_step(
         }
     }
 
+    // Preparation resets the logical C2/Engram slot. Restore the rank-local window
+    // afterwards on the same compute stream, before any stage enters forward.
+    if is_prefill && !step.restore_gdn_copies.is_empty() {
+        runner.restore_mla_windows(&step.restore_gdn_copies, &step.input, stream)?;
+    }
+
     // Record completion of pinned host->device metadata copies BEFORE forward so the next
     // micro-batch can safely overwrite host pinned buffers while this micro-batch computes.
     if !runner.is_last_stage() && use_graph_key.is_some() {
         async_state.ev_prep_done.record(stream)?;
+        timing.prep_recorded();
         async_state.prep_pending = true;
     }
+    timing.mark(Mark::Prepared, stream);
 
     // 2. Upstream IB recv via Rank-0 non-blocking `PpIbRecvWorker` (`pp_recv_stream` + double-
     //    buffered `d_pp_recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
     //    Zero CPU sync on CUDA-Graph steps: GPU hardware waits on `ev_recv_done[slot]`, copies
     //    `ring[slot] -> d_pp_recv` (~1 us), and signals `ev_recv_consumed[slot]` so `PpIbRecvWorker`
     //    immediately posts `ncclRecv` for micro-batch `m+2` into `slot` while `m` computes!
-    if !runner.is_first_stage() {
-        if rank == 0 {
-            let res = (|| -> Result<()> {
-                let shared = ib_recv_shared.ok_or_else(|| {
-                    anyhow::anyhow!("rank 0 missing PpIbRecvShared on non-first PP stage")
-                })?;
-                if let Some(agen) = async_recv_gen {
-                    let slot = (agen as usize) & 1;
-                    shared.wait_recv_posted(step_seq)?;
-                    shared.wait_recv_event_on_compute(slot, stream)?;
-                    runner.pp_stage_recv_slot_to_graph(slot, xfer_tokens, stream)?;
-                    shared.record_consumed_on_compute(slot, agen, stream)?;
-                } else {
-                    // Large/eager step receiving directly into full `d_pp_recv`: drain prior
-                    // reads of `d_pp_recv` on `compute_stream`, unblock IB receiver, then wait.
-                    stream_sync(stream)?;
-                    shared.mark_full_buf_free(step_seq);
-                    shared.wait_recv_posted(step_seq)?;
-                }
-                Ok(())
-            })();
-            recv_ok.store(res.is_ok(), Ordering::Release);
-            tp_barrier.wait();
-            res?;
+    if !runner.is_first_stage() && rank == 0 {
+        let shared = ib_recv_shared.ok_or_else(|| {
+            anyhow::anyhow!("rank 0 missing PpIbRecvShared on non-first PP stage")
+        })?;
+        if let Some(agen) = async_recv_gen {
+            let slot = (agen as usize) & 1;
+            shared.wait_recv_posted(step_seq)?;
+            shared.wait_recv_event_on_compute(slot, stream)?;
+            runner.pp_stage_recv_slot_to_graph(slot, xfer_tokens, stream)?;
+            shared.record_consumed_on_compute(slot, agen, stream)?;
         } else {
-            tp_barrier.wait();
-            if !recv_ok.load(Ordering::Acquire) {
-                bail!("upstream PP IB recv failed on rank 0");
-            }
+            // Large/eager step receiving directly into full `d_pp_recv`: drain prior
+            // reads of `d_pp_recv` on `compute_stream`, unblock IB receiver, then wait.
+            stream_sync(stream)?;
+            shared.mark_full_buf_free(step_seq);
+            timing.full_receive(shared.wait_recv_posted(step_seq)?);
         }
+        timing.mark(Mark::Received, stream);
+    }
+    // Include the first stage: a failed prefix delta, Engram read or H2D must
+    // not leave peers entering a captured AllReduce without this rank.
+    timing.gate_start();
+    gate.wait()?;
+    timing.gate_done();
+    if !runner.is_first_stage() {
+        timing.mark(Mark::Broadcast, stream);
         runner.pp_broadcast_recv_tp(tp_comm, xfer_tokens, stream)?;
     }
+    timing.mark(Mark::Target, stream);
 
     // 3. Local stage forward pass (CUDA Graph replay or eager prefill/decode/verify).
     match use_graph_key {
-        Some((gkey, _)) => graph_cache.launch(gkey, stream)?,
+        Some((gkey, _)) => {
+            let key = decode_h.map_or_else(
+                || short.map_or(gkey, |h| sampled_verify_graph_key(h, verify_k)),
+                super::decode_b1::key,
+            );
+            graph_cache.launch(timing.graph_key(key, &sb.profiles), stream)?;
+        }
         None => {
             let logit_indices = if step.input.is_pure_decode || is_verify {
                 None
             } else {
                 Some(step.input.logit_token_indices.as_slice())
             };
-            let _ = runner.forward_prepared(
+            let release = |s| {
+                // Root has already passed the gate. A failed optimization must
+                // not strand the other TP ranks inside the next collective.
+                // No permit was published: the receiver waits for the normal
+                // compute drain on the next step. Normal CUDA checks still apply.
+                if let Some(shared) = ib_recv_shared
+                    && let Err(error) = shared.release_next_full(step_seq, s)
+                {
+                    tracing::warn!(step_seq, %error, "skipping early PP receive; using host fence");
+                }
+            };
+            let options = PpForwardOptions {
+                layers: timing.layers(),
+                release_ingress: if handoff && runner.is_last_stage() {
+                    Some(&release)
+                } else {
+                    None
+                },
+                reuse_egress: if defer_send && previous {
+                    async_state.full_send_done.as_ref()
+                } else {
+                    None
+                },
+                logits_only: false,
+                short_decode: false,
+            };
+            let _ = runner.forward_prepared_pp(
                 sess,
                 tp_comm,
                 step.input.forward_dims(),
                 logit_indices,
+                None,
                 stream,
+                options,
             )?;
             if is_verify {
                 runner.set_verify_save_c2(false);
                 runner.dspark_clear_aux_capture();
             }
         }
+    }
+
+    timing.mark(Mark::ForwardDone, stream);
+
+    // Every TP rank on every stage saves before send, sampling or a no-logits return.
+    if is_prefill && !step.save_gdn_copies.is_empty() {
+        runner.save_mla_windows(&step.save_gdn_copies, &step.input, stream)?;
     }
 
     // 4. Downstream full-duplex IB send on dedicated `pp_send_stream` + double-buffered
@@ -212,19 +314,34 @@ pub(super) fn execute_pp_rank_step(
                 let (slot, wait_prev) = async_state.ring_tracker.next_send_slot();
                 if wait_prev {
                     stream_wait_event(stream, &async_state.ev_send_done[slot])?;
+                    timing.slot_waited(slot);
                 }
                 if runner.pp_stage_graph_to_send_slot(slot, xfer_tokens, stream)? {
                     async_state.ev_compute_done[slot].record(stream)?;
                     stream_wait_event(send_stream, &async_state.ev_compute_done[slot])?;
+                    timing.mark(Mark::Send, send_stream);
                     runner.pp_send_ib_rank0_slot(slot, xfer_tokens, send_stream)?;
+                    timing.mark(Mark::Sent, send_stream);
                     async_state.ev_send_done[slot].record(send_stream)?;
+                    timing.ring_sent(slot);
                     used_send_ring = true;
                 }
             }
             if !used_send_ring {
                 async_state.ev_compute_done[0].record(stream)?;
                 stream_wait_event(send_stream, &async_state.ev_compute_done[0])?;
+                timing.mark(Mark::Send, send_stream);
                 runner.pp_send_after_forward(xfer_tokens, send_stream)?;
+                timing.mark(Mark::Sent, send_stream);
+                if defer_send {
+                    async_state
+                        .full_send_done
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("missing PP send fence"))?
+                        .record(send_stream)?;
+                    async_state.full_send_pending = true;
+                    timing.full_sent();
+                }
             }
         }
         // Snapshot per-batch C2 verify history into per-slot buffers so pipelined micro-batches
@@ -235,13 +352,17 @@ pub(super) fn execute_pp_rank_step(
         if !is_async_xfer
             || (rank == 0 && !used_send_ring && runner.pp_send_nbytes(xfer_tokens) > 0)
         {
-            // Eager prefill/decode/verify: drain both streams to bound cross-stage latency cleanly.
-            if rank == 0
+            // Always retire compute (including DMA, KV and checkpoint writes).
+            // A deferred send only reads d_pp_send. Its successor waits just
+            // before overwrite, and PP1 still ACKs only after consuming it.
+            if !defer_send
+                && rank == 0
                 && let Some(send_stream) = pp_send_stream
             {
                 stream_sync(send_stream)?;
             }
             stream_sync(stream)?;
+            timing.drained();
             async_state.prep_pending = false;
         }
         return Ok(StageStepReply::Empty);
@@ -251,7 +372,7 @@ pub(super) fn execute_pp_rank_step(
     if is_verify && runner.has_c2_states() {
         runner.snapshot_verify_c2_by_slot(&step.input.state_slots, verify_k, stream)?;
     }
-    if !step.input.reset_state_slots.is_empty() {
+    if step.penalty_csr.is_none() && !step.input.reset_state_slots.is_empty() {
         reset_sparse_slots_tls(&step.input.reset_state_slots);
     }
 
@@ -311,14 +432,46 @@ pub(super) fn execute_pp_rank_step(
                 .collect();
             (counts, vtoks, Vec::new(), launched_ctx)
         } else {
+            #[cfg(feature = "pp-sparse-q")]
+            let proposal = if frame.proposal_q.is_empty() {
+                None
+            } else {
+                anyhow::ensure!(
+                    world_size == 4 && runner.lm_head_is_sharded() && vocab_size == 129_280,
+                    "proposal target mismatch"
+                );
+                sb.group_draft
+                    .q
+                    .copy_from_host_slice(&frame.proposal_q, stream)?;
+                Some(&sb.group_draft.q)
+            };
+            #[cfg(not(feature = "pp-sparse-q"))]
+            let proposal = None;
             let (counts, tokens, logprobs) = run_verify6_sparse_rejection(
-                rank, world_size, sess, tp_comm, runner, step, verify_k, vocab_size, stream,
+                rank,
+                world_size,
+                sess,
+                tp_comm,
+                runner,
+                step,
+                verify_k,
+                vocab_size,
+                stream,
+                proposal,
+                #[cfg(feature = "pp-proposal-shadow")]
+                &mut sb.proposals,
             )?;
             (counts, tokens, logprobs, false)
         };
 
         let (acc_counts, acc_tokens, anc_toks, anc_pos, anc_slots, ctx_slots, ctx_pos) =
             pack_verify_accepts(step, &raw_counts, &raw_tokens, b, verify_k);
+        let paired_horizon =
+            frame.b1_trial() && short.is_some_and(|h| sb.sampled_k5_horizons.contains(&h));
+        #[cfg(feature = "pp-sparse-q")]
+        let mut groups = Vec::new();
+        #[cfg(not(feature = "pp-sparse-q"))]
+        let groups = Vec::new();
         let new_drafts = if runner.has_dspark() {
             if !ctx_already_launched {
                 if staged_ctx_count > 0 {
@@ -327,6 +480,7 @@ pub(super) fn execute_pp_rank_step(
                     runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_pos, stream)?;
                 }
             }
+            timing.draft(runner, anc_toks.len(), stream);
             let out_n = runner.dspark_enqueue_draft_5(
                 sess,
                 tp_comm,
@@ -336,8 +490,26 @@ pub(super) fn execute_pp_rank_step(
                 stream,
                 Some(&async_state.ev_prep_done),
             )?;
+            timing.mark(Mark::DraftDone, stream);
             if rank == 0 {
+                #[cfg(feature = "pp-sparse-q")]
+                let pending_groups = paired_horizon
+                    && super::group_draft::paired(frame)
+                    && out_n == 5
+                    && runner.lm_head_is_sharded()
+                    && runner.dspark_read_groups(sb.group_draft.packet.as_mut_slice(), stream)?;
                 let drafts = runner.dspark_finish_draft_5_rank0(out_n, stream)?;
+                #[cfg(feature = "pp-sparse-q")]
+                if pending_groups {
+                    let packet = sb.group_draft.packet.as_slice();
+                    anyhow::ensure!(
+                        packet[0] == 0x5747_3136 && packet[1] as i32 == anc_toks[0],
+                        "missing Markov groups"
+                    );
+                    groups = packet.to_vec();
+                }
+                #[cfg(feature = "pp-proposal-shadow")]
+                sb.proposals.drafted(&anc_pos, &anc_toks, verify_k);
                 async_state.prep_pending = false;
                 drafts
             } else {
@@ -351,6 +523,9 @@ pub(super) fn execute_pp_rank_step(
         };
         return Ok(if rank == 0 {
             StageStepReply::Verify6Dspark {
+                // PP1 votes only for a real paired horizon, not a full fallback.
+                paired_horizon,
+                groups,
                 accepted_counts: acc_counts,
                 accepted_tokens: acc_tokens,
                 new_drafts,
@@ -361,14 +536,21 @@ pub(super) fn execute_pp_rank_step(
         });
     }
 
-    if is_prefill_dspark_ctx {
-        if step.has_penalties() {
-            record_prompt_tokens_tls(sess, world_size, step)?;
-        }
-        if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
+    // Only legacy penalty frames need local recording and all-rank token readback.
+    let record_history = step.penalty_csr.is_none() && step.has_penalties();
+    if is_prefill && record_history {
+        record_prompt_tokens_tls(sess, world_size, step)?;
+    }
+    // Context-only means no *draft*. Mixed masked/logprob batches may still
+    // have ordinary target outputs for rows that reached the end of prompt.
+    let no_logits = is_prefill && step.input.logit_token_indices.is_empty();
+    if is_prefill_dspark_ctx || no_logits {
+        if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta.take() {
             runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_positions, stream)?;
         }
         runner.dspark_clear_aux_capture();
+    }
+    if no_logits {
         stream_sync(stream)?;
         return Ok(if rank == 0 {
             StageStepReply::Standard {
@@ -382,9 +564,8 @@ pub(super) fn execute_pp_rank_step(
 
     // Standard or PrefillWithDspark sampling
     let b_i32 = step.input.num_seqs;
-    let has_pen = step.has_penalties();
     let is_dspark_prefill = is_prefill_dspark && runner.has_dspark();
-    let need_all_ranks_tokens = is_dspark_prefill || has_pen;
+    let need_all_ranks_tokens = is_dspark_prefill || record_history;
     let step_logprobs = if step.is_pure_greedy() {
         runner.greedy_argmax_prepared(
             tp_comm,
@@ -394,9 +575,6 @@ pub(super) fn execute_pp_rank_step(
         )?;
         Vec::new()
     } else {
-        if !step.input.is_pure_decode && has_pen {
-            record_prompt_tokens_tls(sess, world_size, step)?;
-        }
         run_standard_sample(
             rank,
             world_size,
@@ -413,7 +591,7 @@ pub(super) fn execute_pp_rank_step(
 
     if is_dspark_prefill {
         let host_tokens = read_dev_i32(&sb.d_out_tokens, &mut sb.h_out_tokens, b, stream)?;
-        if has_pen {
+        if record_history {
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
@@ -431,7 +609,21 @@ pub(super) fn execute_pp_rank_step(
             anc_pos.push(last_pos + 1);
             anc_slots.push(step.input.state_slots[s]);
         }
-        let drafts = if b <= 16 {
+        let drafts = if b <= 16 && rank == 0 {
+            // Record before the existing D2H fence, just as for verify.
+            timing.draft(runner, b, stream);
+            let n = runner.dspark_enqueue_draft_5(
+                sess,
+                tp_comm,
+                &host_tokens,
+                &anc_pos,
+                &anc_slots,
+                stream,
+                None,
+            )?;
+            timing.mark(Mark::DraftDone, stream);
+            runner.dspark_finish_draft_5_rank0(n, stream)?
+        } else if b <= 16 {
             runner.dspark_draft_5(sess, tp_comm, &host_tokens, &anc_pos, &anc_slots, stream)?
         } else {
             Vec::new()
@@ -448,9 +640,9 @@ pub(super) fn execute_pp_rank_step(
         });
     }
 
-    if rank == 0 || has_pen {
+    if rank == 0 || record_history {
         let host_tokens = read_dev_i32(&sb.d_out_tokens, &mut sb.h_out_tokens, b, stream)?;
-        if has_pen {
+        if record_history {
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
         Ok(if rank == 0 {

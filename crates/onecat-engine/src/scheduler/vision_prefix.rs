@@ -149,33 +149,36 @@ pub(super) fn collect_chunk_vision_inputs(
 }
 
 impl ContinuousScheduler {
-    /// Peeks the longest resident RadixCache block-hash prefix (text or multimodal),
-    /// always leaving at least 1 uncached token so logits are produced.
+    /// Peeks contiguous L1 blocks, reserving the replay suffix. For PP rings even
+    /// LPM tie-breaking must not credit KV beyond a restorable window.
     pub(super) fn peek_resident_hashes(
         &self,
         prompt_tokens: &[i32],
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Vec<u64> {
-        if images.is_empty() {
-            return self
-                .kv_pool
-                .peek_prefix_hashes_for_lora(prompt_tokens, tenant);
-        }
         let bs = self.kv_pool.block_size();
-        if bs == 0 || prompt_tokens.len() <= bs {
+        let max_match = self.reusable_prompt_blocks(prompt_tokens.len());
+        if bs == 0 || max_match == 0 {
             return Vec::new();
         }
-        let max_match = (prompt_tokens.len() - 1) / bs;
-        let spans = image_spans(images);
-        let key = PrefixKey::from_tokens_with_images_for_lora(
-            &prompt_tokens[..max_match * bs],
-            &spans,
-            bs,
-            tenant,
-        );
-        let matched = self.kv_pool.match_prefix_len(key.as_slice());
-        key.as_slice()[..matched].to_vec()
+        let mut resident = if images.is_empty() {
+            self.kv_pool
+                .peek_prefix_hashes_for_lora(&prompt_tokens[..max_match * bs + 1], tenant)
+        } else {
+            let key = PrefixKey::from_tokens_with_images_for_lora(
+                &prompt_tokens[..max_match * bs],
+                &image_spans(images),
+                bs,
+                tenant,
+            );
+            let matched = self.kv_pool.match_prefix_len(key.as_slice());
+            key.as_slice()[..matched].to_vec()
+        };
+        if self.pp_mla_windows {
+            resident.truncate(self.peek_matched_prefix_blocks(&resident));
+        }
+        resident
     }
 
     pub(super) fn match_req_prefix_blocks(
@@ -184,10 +187,11 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> usize {
-        if images.is_empty() {
+        if images.is_empty() && !self.pp_mla_windows {
+            let len = self.prefix_search_len(prompt_tokens.len());
             return self
                 .kv_pool
-                .match_prompt_prefix_blocks_for_lora(prompt_tokens, tenant);
+                .match_prompt_prefix_blocks_for_lora(&prompt_tokens[..len], tenant);
         }
         self.peek_resident_hashes(prompt_tokens, images, tenant)
             .len()
@@ -199,6 +203,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Vec<usize> {
+        let prompt_tokens = &prompt_tokens[..self.prefix_search_len(prompt_tokens.len())];
         if images.is_empty() {
             return self
                 .kv_pool
@@ -228,6 +233,7 @@ impl ContinuousScheduler {
         tenant: u64,
         max_blocks: usize,
     ) -> Result<PrefixMatch> {
+        let max_blocks = max_blocks.min(self.reusable_prompt_blocks(prompt_tokens.len()));
         if images.is_empty() {
             return self.kv_pool.register_sequence_with_limit_for_lora(
                 seq_id,
@@ -237,15 +243,10 @@ impl ContinuousScheduler {
             );
         }
         let bs = self.kv_pool.block_size();
-        let max_match = if max_blocks > 0 && prompt_tokens.len() > bs {
-            ((prompt_tokens.len() - 1) / bs).min(max_blocks)
-        } else {
-            0
-        };
-        let key = if max_match > 0 {
+        let key = if max_blocks > 0 {
             let spans = image_spans(images);
             PrefixKey::from_tokens_with_images_for_lora(
-                &prompt_tokens[..max_match * bs],
+                &prompt_tokens[..max_blocks * bs],
                 &spans,
                 bs,
                 tenant,
@@ -257,7 +258,7 @@ impl ContinuousScheduler {
             seq_id,
             &key,
             prompt_tokens.len(),
-            max_match,
+            max_blocks,
             tenant,
         )
     }

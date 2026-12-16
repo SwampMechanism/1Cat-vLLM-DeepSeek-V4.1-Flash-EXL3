@@ -75,15 +75,15 @@ __device__ __forceinline__ void hist_add_bin_coalesced(uint32_t* s_hist,
   }
 }
 
-// Philox-4x32-10 producing two independent uniform floats strictly in (0, 1).
-__device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
-                                                     uint64_t step_offset,
-                                                     uint32_t row_idx) {
+// Keep the full x/y words for bounded integer draws. Existing samplers use
+// domain zero and exactly the same 23-bit midpoints as before.
+__device__ __forceinline__ uint2 philox4x32_10_words(
+    uint64_t seed, uint64_t step_offset, uint32_t row_idx, uint32_t domain) {
   constexpr uint32_t kM0 = 0xD2511F53u, kM1 = 0xCD9E8D57u;
   constexpr uint32_t kW0 = 0x9E3779B9u, kW1 = 0xBB67AE85u;
   uint32_t c0 = static_cast<uint32_t>(step_offset & 0xFFFFFFFFULL);
   uint32_t c1 = static_cast<uint32_t>(step_offset >> 32);
-  uint32_t c2 = row_idx, c3 = 0u;
+  uint32_t c2 = row_idx, c3 = domain;
   uint32_t k0 = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
   uint32_t k1 = static_cast<uint32_t>(seed >> 32);
 #pragma unroll
@@ -97,11 +97,21 @@ __device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
     k0 += kW0;
     k1 += kW1;
   }
+  return make_uint2(c0, c1);
+}
+
+__device__ __forceinline__ float2 philox_midpoints(uint2 words) {
   return make_float2(
-      fminf((static_cast<float>(c0 >> 9) + 0.5f) * (1.0f / 8388608.0f),
+      fminf((static_cast<float>(words.x >> 9) + 0.5f) * (1.0f / 8388608.0f),
             0x1.fffffep-1f),
-      fminf((static_cast<float>(c1 >> 9) + 0.5f) * (1.0f / 8388608.0f),
+      fminf((static_cast<float>(words.y >> 9) + 0.5f) * (1.0f / 8388608.0f),
             0x1.fffffep-1f));
+}
+
+__device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
+                                                     uint64_t step_offset,
+                                                     uint32_t row_idx) {
+  return philox_midpoints(philox4x32_10_words(seed, step_offset, row_idx, 0u));
 }
 
 template <typename KeyT>
@@ -1264,6 +1274,8 @@ __global__ __launch_bounds__(128, 4) void spec_rejection_sample_topk_kernel(
   }
 }
 
+#include "rejection_sparse.cuh"
+
 }  // namespace
 
 // ============================================================================
@@ -1417,6 +1429,41 @@ OnecatStatus onecat_spec_rejection_sample_topk(
                                       128, 0, cu_stream>>>(d);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_rejection_sample_topk");
+}
+
+OnecatStatus onecat_spec_rejection_sample_sparse(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream) {
+  if (desc == nullptr || desc->num_seqs != 1 || desc->tp_size != 4 ||
+      desc->k != kMaxTopK || (desc->verify_k != 5 && desc->verify_k != 6) ||
+      desc->draft_col_offset != 1 || desc->draft_row_stride != desc->verify_k ||
+      desc->draft_probs != nullptr || desc->out_accepted_logprobs != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_spec_rejection_sample_sparse: unsupported descriptor");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (proposal_u32 == nullptr || desc->draft_tokens == nullptr ||
+      desc->seeds == nullptr || desc->temperatures == nullptr ||
+      desc->top_ks == nullptr || desc->top_ps == nullptr ||
+      desc->min_ps == nullptr || desc->out_accepted_counts == nullptr ||
+      desc->out_accepted_tokens == nullptr ||
+      (desc->gathered_packed == nullptr &&
+       (desc->gathered_vals == nullptr || desc->gathered_ids == nullptr))) {
+    onecat::detail::set_last_error(
+        "onecat_spec_rejection_sample_sparse: null required pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "onecat_spec_rejection_sample_sparse(dev)");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  spec_rejection_sample_sparse_kernel<<<1, 128 * desc->verify_k, 0, cu_stream>>>(
+      *desc, proposal_u32);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_spec_rejection_sample_sparse");
 }
 
 }  // extern "C"

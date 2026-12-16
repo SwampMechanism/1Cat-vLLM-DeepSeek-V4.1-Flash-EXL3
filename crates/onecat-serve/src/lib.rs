@@ -91,6 +91,7 @@ pub struct ServeState {
     pub metrics: Arc<ServeMetrics>,
     pub ops: Arc<OpsState>,
     pub vision_meta: VisionModelMetadata,
+    vision_admission: Result<vision_input::VisionAdmission, &'static str>,
     pub http_client: reqwest::Client,
     pub created_unix: u64,
     pub default_sampling: DefaultSamplingConfig,
@@ -127,7 +128,14 @@ impl ServeState {
             &served_name,
         ));
         let parser_family = ParserFamily::detect(arch_hint, &served_name);
-        let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+        let mut vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+        let vision_admission = vision_input::VisionAdmission::resolve(
+            family_str,
+            &model_cfg.sources.model_dir,
+            model_cfg.vocab_size,
+            model_cfg.hidden_size,
+            &mut vision_meta,
+        );
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
@@ -175,6 +183,7 @@ impl ServeState {
             metrics,
             ops,
             vision_meta,
+            vision_admission,
             http_client,
             created_unix: unix_now(),
             default_sampling,

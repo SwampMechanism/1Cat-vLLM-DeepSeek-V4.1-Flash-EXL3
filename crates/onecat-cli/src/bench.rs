@@ -434,6 +434,9 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         format_bench_concurrency_line(concurrency, plan.max_concurrency, max_concurrency_explicit)
     );
     println!("{}", format_bench_spec_line(plan, st.mtp_steps));
+    if plan.exl3_partition.is_some() {
+        println!("  exl3_reader     : {}", plan.accel.moe.policy.as_str());
+    }
     println!(
         "  lm_head         : {} ({})",
         plan.accel.lm_head.policy.as_str(),

@@ -47,6 +47,9 @@ pub enum QuantScheme {
     Nvfp4,
     Fp8Block,
     Mxfp4,
+    /// Resolved packed format only; HF quantization metadata cannot select this.
+    #[serde(rename = "exl3_mul1_v1")]
+    Exl3Mul1,
     Awq,
     Gptq,
     W4A16,
@@ -61,6 +64,7 @@ impl QuantScheme {
             Self::Nvfp4 => "nvfp4_group16",
             Self::Fp8Block => "fp8_e4m3_block",
             Self::Mxfp4 => "mxfp4_ue8m0",
+            Self::Exl3Mul1 => "exl3_mul1_v1",
             Self::Awq => "awq_w4a16",
             Self::Gptq => "gptq_w4a16",
             Self::W4A16 => "w4a16",
@@ -198,16 +202,29 @@ impl ModelConfig {
             .get("architectures")
             .and_then(|v| v.as_array())
             .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .unwrap_or("Qwen3_5ForConditionalGeneration")
-            .to_string();
-
+            .and_then(Value::as_str);
         let model_type = text
             .get("model_type")
             .or_else(|| root.get("model_type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen3_5_text")
-            .to_string();
+            .and_then(Value::as_str);
+        // The V4.1 packer recognizes either identifier. Do not invent a Qwen
+        // identifier for the missing half of an otherwise explicit V4.1 pair.
+        let v41 = architecture.is_some_and(|a| a.eq_ignore_ascii_case("DeepseekV41ForCausalLM"))
+            || matches!(model_type, Some("deepseek_v41" | "deepseek_v41_text"));
+        let architecture = architecture
+            .unwrap_or(if v41 {
+                "DeepseekV41ForCausalLM"
+            } else {
+                "Qwen3_5ForConditionalGeneration"
+            })
+            .to_owned();
+        let model_type = model_type
+            .unwrap_or(if v41 {
+                "deepseek_v41_text"
+            } else {
+                "qwen3_5_text"
+            })
+            .to_owned();
 
         let num_experts = get_usize(text, "num_experts", get_usize(text, "n_routed_experts", 0));
         let family = detect_family(&architecture, &model_type, num_experts);
@@ -365,7 +382,7 @@ impl ModelConfig {
             }
         }
 
-        let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text);
+        let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text, family);
 
         let bos_token_id = text
             .get("bos_token_id")
@@ -489,7 +506,7 @@ fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamil
     }
 }
 
-fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
+fn detect_quant_scheme(root: &Value, text: &Value, family: ModelFamily) -> (QuantScheme, f32) {
     let qc = root
         .get("quantization_config")
         .or_else(|| text.get("quantization_config"));
@@ -530,8 +547,19 @@ fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
     }
 
     let s = qc.to_string().to_ascii_lowercase();
-    if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
+    // A generic expert_dtype=fp4 is not evidence for an NVFP4 backbone.
+    // EXL3 itself is selected only after admission of the actual rank files.
+    if family == ModelFamily::DeepseekV41 && s.contains("nvfp4") {
+        (QuantScheme::Nvfp4, 4.5)
+    } else if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
         (QuantScheme::Mxfp4, 4.5)
+    } else if family == ModelFamily::DeepseekV41
+        && method == "fp8"
+        && qc["expert_dtype"]
+            .as_str()
+            .is_some_and(|d| d.eq_ignore_ascii_case("fp4"))
+    {
+        (QuantScheme::Fp8Block, 8.16)
     } else if s.contains("nvfp4") || s.contains("fp4") {
         (QuantScheme::Nvfp4, 4.5)
     } else if s.contains("fp8") || s.contains("float8") {

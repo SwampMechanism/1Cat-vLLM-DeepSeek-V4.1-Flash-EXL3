@@ -6,8 +6,12 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PipelineStageConfig};
+use super::stage_worker::timing::GraphProfiles;
+use anyhow::{Context, Result, ensure};
+use onecat_models::deepseek_v41::{
+    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, MlaPeers, PipelineStageConfig, PpForwardOptions,
+};
+use onecat_models::pp_timing::LayerTimer;
 use onecat_models::{DeepseekV41Rank, ModelRunner};
 use onecat_ops::{Comm, GraphCache, Session, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -15,7 +19,10 @@ use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
 use super::RankCacheEvictor;
-use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
+use super::adaptive_verify::{
+    B1_SHORT_K, SAMPLED_HORIZONS, add_b1_shape, sampled_verify_graph_key, stage_verify_shapes,
+    verify_graph_key,
+};
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
 
@@ -40,6 +47,41 @@ pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
 }
 
+struct TpInit<'a> {
+    barrier: &'a Barrier,
+    abort: &'a AtomicBool,
+}
+
+impl TpInit<'_> {
+    fn all(&self, ready: bool) -> bool {
+        if !ready {
+            self.abort.store(true, Ordering::Release);
+        }
+        self.barrier.wait();
+        let ok = !self.abort.load(Ordering::Acquire);
+        // Every rank must read this vote before a reset or the next phase's first write.
+        let leader = self.barrier.wait().is_leader();
+        if !ok {
+            if leader {
+                self.abort.store(false, Ordering::Release);
+            }
+            self.barrier.wait();
+        }
+        ok
+    }
+
+    fn staged(&self, broadcast: Option<bool>) -> bool {
+        self.all(broadcast == Some(true)) || self.all(broadcast == Some(false))
+    }
+
+    fn check<T>(&self, local: Result<T>) -> Result<T> {
+        let ok = self.all(local.is_ok());
+        let value = local?;
+        ensure!(ok, "peer TP rank failed during PP stage initialization");
+        Ok(value)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_rank_init(
     rank: usize,
@@ -51,10 +93,38 @@ pub(super) fn stage_rank_init(
     dspark_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
+    peers: &MlaPeers,
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
 ) -> Result<(DeepseekV41Rank, GraphCache, StageSamplerBufs, StageRankInit)> {
-    sess.bind_thread()?;
+    let tp = TpInit {
+        barrier: tp_barrier,
+        abort: graph_abort,
+    };
+    tp.check(sess.bind_thread().context("binding PP rank thread"))?;
+    let local_p2p = world_size == 1 || tp_comm.is_some_and(Comm::has_nvlink_p2p);
+    let have_p2p = tp.all(local_p2p);
+    ensure!(
+        have_p2p || tp.all(!local_p2p),
+        "inconsistent P2P connectivity across local TP ranks"
+    );
+    ensure!(
+        plan.exl3_partition.is_none() || (have_p2p && world_size == 4),
+        "TP4 striped MLA requires peer access on every rank, including eager mode"
+    );
+    let enable_graphs = plan.enable_cudagraph && have_p2p;
+    if plan.enable_cudagraph && !have_p2p {
+        ensure!(
+            !config.strict_plan,
+            "PP CUDA Graphs require full TP P2P connectivity"
+        );
+        if rank == 0 {
+            warn!(
+                pp_stage = config.pp_stage,
+                "TP P2P unavailable; using eager PP execution"
+            );
+        }
+    }
     let load_opts = LoadOptions {
         loader_threads: config.loader_threads,
         ring_slots: 4,
@@ -63,14 +133,15 @@ pub(super) fn stage_rank_init(
         strict_plan: config.strict_plan,
     };
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
-    let arena = WeightArena::load_rank(
+    let arena = tp.check(WeightArena::load_rank_coordinated(
         sess,
         tp_comm,
         &config.pack_dir,
         rank,
         world_size,
         &load_opts,
-    )?;
+        |vote| tp.staged(vote),
+    ))?;
     drop(_evictor);
     let timings = arena.timings.clone();
 
@@ -82,39 +153,146 @@ pub(super) fn stage_rank_init(
         pp_stage: config.pp_stage,
         pp_size: config.pp_size,
     };
-    let mut runner =
-        DeepseekV41Rank::new_with_pp(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
+    let mut runner = tp.check(DeepseekV41Rank::new_with_pp(
+        sess,
+        arena,
+        model_cfg,
+        plan,
+        rank,
+        Some(pp_cfg),
+    ))?;
     // External PP I/O: local stage forward executes inside CUDA Graphs while IB send/recv stays outside!
     runner.set_pp_external_io(true);
+    if let Some(partition) = &plan.exl3_partition {
+        // Bind once before draft setup, warmup or capture. Each check includes
+        // a host rendezvous; no rank consumes partially published addresses.
+        tp.check(runner.publish_mla(peers, tp_comm))?;
+        tp.check(runner.bind_mla(peers))?;
+        let expected = DeepseekV41Rank::exl3_boundary_bytes(partition.split);
+        let actual = if config.pp_stage == 0 {
+            runner.pp_send_nbytes(1)
+        } else {
+            runner.pp_recv_bytes_per_token()
+        };
+        ensure!(
+            tp.all(actual == expected),
+            "PP payload disagrees with EXL3 admission: rank {rank} has {actual} bytes/token, expected {expected}"
+        );
+    }
+
+    // Draft and verify must not mix P2P-LL top1x with the AllGather fallback across ranks.
+    if have_p2p {
+        let ready = tp.check(runner.ensure_lm_head_p2p_ll_ready(tp_comm))?;
+        ensure!(
+            tp.all(ready) || tp.all(!ready),
+            "inconsistent TP P2P-LL readiness"
+        );
+    }
 
     let stream = sess.compute_stream();
     let enable_dspark_cfg = config.mtp_steps > 0;
-    if let Some(dspark_dir) = dspark_dir
-        && runner.load_dspark(sess, tp_comm, dspark_dir, config.loader_threads)?
+    let bounded = cfg!(feature = "pp-verify-horizons")
+        && enable_graphs
+        && enable_dspark_cfg
+        && tp.all(runner.can_bound_sampled_verify())
+        && (!cfg!(feature = "pp-yield-b1")
+            || (plan.spec_dynamic
+                && plan
+                    .exl3_partition
+                    .as_ref()
+                    .is_some_and(|p| !p.ep && p.split == 20)
+                && plan.kv_codec == onecat_plan::KvCodecKind::Fp16
+                && tp.all(runner.can_capture_short_decode())));
+    if cfg!(feature = "pp-compact-verify") && config.pp_stage == 1 {
+        // Stage TP uses create_local_p2p, never an inter-stage NCCL comm.
+        // Freeze one vote for warmup, capture and optional profiling graphs.
+        let compact = runner.configure_compact_verify(|ready| tp.all(bounded && ready));
+        if rank == 0 {
+            info!(
+                pp_stage = config.pp_stage,
+                compact, "PP FP32 verify scoring"
+            );
+        }
+    }
+    if (cfg!(feature = "pp-owner-c1") && config.pp_stage == 1)
+        || (cfg!(feature = "pp-owner-c2") && config.pp_stage == 0)
     {
-        let draft_buckets = runner.capture_dspark_draft_graphs(
+        // Preflight the actual TP communicator and capture stream before any
+        // warmup. Even a local failure must reach the same stage-wide vote.
+        let owner = runner.configure_owner_verify(
+            tp_comm.filter(|_| bounded),
+            stream,
+            SAMPLED_HORIZONS,
+            |ready| tp.all(ready),
+        );
+        if rank == 0 {
+            info!(pp_stage = config.pp_stage, owner, "PP owner verify scoring");
+        }
+    }
+    let adaptive_b1 = cfg!(feature = "pp-adaptive-b1")
+        && bounded
+        && plan.spec_dynamic
+        && plan.exl3_partition.is_some()
+        && plan.mtp_steps == DSPARK_BLOCK_SIZE;
+    let mut verify_shapes =
+        stage_verify_shapes(plan.pp_size, plan.max_concurrency, plan.spec_dynamic);
+    let extra_b1 = add_b1_shape(&mut verify_shapes, adaptive_b1);
+    if let Some(dspark_dir) = dspark_dir {
+        let loaded = tp.check(runner.load_dspark_coordinated(
             sess,
             tp_comm,
-            &VERIFY_BATCH_BUCKETS,
-            Some(tp_barrier),
-            stream,
-        )?;
+            dspark_dir,
+            config.loader_threads,
+            |vote| tp.staged(vote),
+        ))?;
+        ensure!(
+            tp.all(loaded),
+            "DSpark not loaded on all final-stage TP ranks"
+        );
+        let mut ctx_buckets: Vec<_> = verify_shapes
+            .iter()
+            .filter(|(b, _)| *b <= plan.max_concurrency)
+            .map(|(b, k)| b * k)
+            .collect();
+        ctx_buckets.sort_unstable();
+        ctx_buckets.dedup();
+        let mut buckets: Vec<_> = VERIFY_BATCH_BUCKETS
+            .into_iter()
+            .filter(|&b| b <= plan.max_concurrency)
+            .collect();
+        if plan.pp_size == 2 && plan.max_concurrency >= 3 {
+            buckets.insert(2, 3);
+        }
+        let draft_buckets = if enable_graphs {
+            let result = tp.check(runner.capture_dspark_draft_graphs(
+                sess,
+                tp_comm,
+                &buckets,
+                &ctx_buckets,
+                |ok| tp.all(ok),
+                stream,
+            ));
+            // Never advertise a partial graph as successful. In particular a
+            // failed warmup is not recoverable just by retrying the same kernel.
+            result.context(
+                "DSpark CUDA graphs failed; restart both stages with --no-cudagraph for diagnosis",
+            )?
+        } else {
+            ctx_buckets.clear();
+            Vec::new()
+        };
         if rank == 0 {
             info!(
                 pp_stage = config.pp_stage,
                 dir = %dspark_dir.display(),
                 draft_buckets = ?draft_buckets,
+                context_buckets = ?ctx_buckets,
                 "DSpark5 speculative drafter ready on final PP stage"
             );
         }
     }
 
-    // Pre-warm Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture
-    // so both standard decode and verify graphs use the lock-free 1-hop broadcast path.
-    let _ = runner.ensure_lm_head_p2p_ll_ready(tp_comm)?;
-    tp_barrier.wait();
-
-    let graph_cache = GraphCache::new(sess)?;
+    let mut graph_cache = tp.check(GraphCache::new(sess).context("creating PP graph cache"))?;
     let max_batch = plan
         .graph_buckets
         .iter()
@@ -124,43 +302,99 @@ pub(super) fn stage_rank_init(
         .max(plan.max_concurrency)
         .max(1);
     let max_out_tokens = (max_batch * DSPARK_VERIFY_K).max(64);
-    let sampler_bufs = StageSamplerBufs {
-        d_out_tokens: sess.alloc_zeroed(max_out_tokens * 4, stream)?,
-        h_out_tokens: PinnedI32Buf::new_zeroed(max_out_tokens)?,
+    let mut sampler_bufs = StageSamplerBufs {
+        profiles: GraphProfiles::default(),
+        #[cfg(feature = "pp-sparse-q")]
+        group_draft: tp.check(super::group_draft::Scratch::new(sess, stream))?,
+        #[cfg(feature = "pp-proposal-shadow")]
+        proposals: super::proposal_shadow::Shadow::new(
+            rank == 0 && world_size == 4 && runner.is_last_stage() && runner.has_dspark(),
+        ),
+        sampled_horizons: &[],
+        sampled_k5_horizons: &[],
+        short_decode_ready: false,
+        d_out_tokens: tp.check(
+            sess.alloc_zeroed(max_out_tokens * 4, stream)
+                .context("allocating PP output tokens"),
+        )?,
+        h_out_tokens: tp.check(PinnedI32Buf::new_zeroed(max_out_tokens))?,
     };
 
-    // Capture local stage decode CUDA Graphs in lockstep across local TP4 GPUs.
+    // Never enter a TP warmup or start recording if a peer failed the preceding phase.
     let t_graph = Instant::now();
+    let capture = |runner: &mut DeepseekV41Rank,
+                   key: u64,
+                   prepared,
+                   horizon: Option<i32>,
+                   markers: Option<&mut LayerTimer>|
+     -> Result<bool> {
+        let mut dims: onecat_models::GraphCaptureDims =
+            tp.check(prepared).context("preparing PP graph capture")?;
+        if let Some(h) = horizon {
+            // Keep max_blocks_per_seq at the allocated graph stride.
+            dims.max_kv_len = h;
+        }
+        let forward = |runner: &mut DeepseekV41Rank, layers: Option<&mut LayerTimer>| {
+            let options = PpForwardOptions {
+                layers,
+                logits_only: horizon.is_some(),
+                short_decode: horizon.is_some_and(|h| key == super::decode_b1::key(h)),
+                ..Default::default()
+            };
+            runner
+                .forward_prepared_pp(sess, tp_comm, dims, None, None, stream, options)
+                .map(|_| ())
+        };
+        tp.check(forward(runner, None))
+            .context("warming up PP graph capture")?;
+        tp.check(stream_sync(stream).context("synchronizing PP graph warmup"))?;
+
+        let started = graph_cache.begin_capture(stream);
+        let all_started = tp.all(started.is_ok());
+        let result = match started {
+            Err(e) => Err(e.into()),
+            Ok(()) => {
+                let forward = if all_started {
+                    forward(runner, markers)
+                } else {
+                    Ok(())
+                };
+                // End even a failed or peer-aborted recording before propagating either error.
+                let end = graph_cache.end_capture(key, stream);
+                forward.and(end.context("ending PP graph capture"))
+            }
+        };
+        if let Err(e) = tp.check(result) {
+            if config.strict_plan {
+                return Err(e).with_context(|| format!("capturing PP graph {key} on rank {rank}"));
+            }
+            if let Some(h) = horizon {
+                // Optional keys never enter the base-key lookup. Only an
+                // all-rank successful prefix can be considered at replay.
+                tp.check(stream_sync(stream).context("draining failed optional capture"))?;
+                warn!(pp_stage = config.pp_stage, rank, horizon = h, error = %e,
+                    "PP sampled capture failed; retaining previously captured graphs");
+                return Ok(false);
+            }
+            warn!(
+                pp_stage = config.pp_stage,
+                rank,
+                key,
+                error = %e,
+                "PP graph capture failed; using eager decode and verify on all local ranks"
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    };
+
+    let mut capture_failed = false;
     let mut captured_buckets = Vec::new();
-    if plan.enable_cudagraph && !plan.graph_buckets.is_empty() {
+    if enable_graphs {
         for &bucket in &plan.graph_buckets {
-            let dims = runner.prepare_graph_capture(sess, bucket, stream)?;
-            runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-            stream_sync(stream)?;
-            tp_barrier.wait();
-
-            let cap_res = (|| -> Result<()> {
-                graph_cache.begin_capture(stream)?;
-                runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                graph_cache.end_capture(bucket as u64, stream)?;
-                Ok(())
-            })();
-            if cap_res.is_err() {
-                graph_abort.store(true, Ordering::Release);
-            }
-            tp_barrier.wait();
-
-            if let Err(e) = cap_res {
-                warn!(
-                    pp_stage = config.pp_stage,
-                    rank,
-                    bucket,
-                    error = %e,
-                    "CUDA Graph capture failed on PP stage; falling back to eager for remaining buckets"
-                );
-                break;
-            }
-            if graph_abort.load(Ordering::Acquire) {
+            let prepared = runner.prepare_graph_capture(sess, bucket, stream);
+            if !capture(&mut runner, bucket as u64, prepared, None, None)? {
+                capture_failed = true;
                 break;
             }
             captured_buckets.push(bucket);
@@ -171,43 +405,22 @@ pub(super) fn stage_rank_init(
     // adaptive shapes (`C=1,2,4,8,16`, micro-batch sizes `1,2,4,8`) in lockstep across all stages.
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
-    if plan.enable_cudagraph && enable_dspark_cfg {
-        graph_abort.store(false, Ordering::Release);
-        tp_barrier.wait();
-        for &(vb, vk) in &verify_capture_shapes(plan.spec_dynamic) {
-            if vb > runner.max_batch_cap() {
+    if enable_graphs && enable_dspark_cfg && !capture_failed {
+        for &(vb, vk) in &verify_shapes {
+            if !tp.all(vb <= runner.max_batch_cap()) {
                 continue;
             }
-            let dims = runner.prepare_verify_capture(sess, vb, vk, stream)?;
-            runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-            stream_sync(stream)?;
-            tp_barrier.wait();
-
-            let gkey = verify_graph_key(vb, vk);
-            let cap_res = (|| -> Result<()> {
-                graph_cache.begin_capture(stream)?;
-                runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                graph_cache.end_capture(gkey, stream)?;
-                Ok(())
-            })();
+            let prepared = runner.prepare_verify_capture(sess, vb, vk, stream);
+            let captured = capture(&mut runner, verify_graph_key(vb, vk), prepared, None, None);
             runner.end_verify_capture();
-            if cap_res.is_err() {
-                graph_abort.store(true, Ordering::Release);
-            }
-            tp_barrier.wait();
-
-            if let Err(e) = cap_res {
-                warn!(
-                    pp_stage = config.pp_stage,
-                    rank,
-                    verify_batch = vb,
-                    verify_k = vk,
-                    error = %e,
-                    "DSpark5 verify CUDA Graph capture failed; using eager verify"
-                );
-                break;
-            }
-            if graph_abort.load(Ordering::Acquire) {
+            if !captured? {
+                if extra_b1 && (vb, vk) == (1, B1_SHORT_K) {
+                    // Appended after all required graphs. Do not advertise a
+                    // partial extra key, or discard the ordinary K6 path.
+                    tp.check(stream_sync(stream).context("draining optional B1 capture"))?;
+                    break;
+                }
+                capture_failed = true;
                 break;
             }
             captured_verify_shapes.push((vb, vk));
@@ -216,6 +429,120 @@ pub(super) fn stage_rank_init(
             }
         }
     }
+    // Preserve the entire K6 prefix first. K5 is a subset of it, never a
+    // replacement. end_capture may leave a key on just one TP rank, so only
+    // publish voted prefixes. The wire still transfers exactly verify_k rows.
+    if bounded && !capture_failed && captured_verify_shapes.contains(&(1, DSPARK_VERIFY_K)) {
+        for verify_k in [DSPARK_VERIFY_K, B1_SHORT_K] {
+            let horizons = if verify_k == DSPARK_VERIFY_K {
+                SAMPLED_HORIZONS
+            } else if adaptive_b1 && captured_verify_shapes.contains(&(1, B1_SHORT_K)) {
+                super::adaptive_verify::k5_targets(sampler_bufs.sampled_horizons)
+            } else {
+                break;
+            };
+            let mut prefix = 0;
+            for &h in horizons {
+                let key = sampled_verify_graph_key(h, verify_k);
+                let prepared = runner.prepare_verify_capture(sess, 1, verify_k, stream);
+                let captured = capture(&mut runner, key, prepared, Some(h), None);
+                runner.end_verify_capture();
+                if !captured? {
+                    break;
+                }
+                ensure!(
+                    tp.all(graph_cache.has(key)),
+                    "missing sampled graph on PP peer"
+                );
+                prefix += 1;
+            }
+            if verify_k == DSPARK_VERIFY_K {
+                sampler_bufs.sampled_horizons = &horizons[..prefix];
+            } else {
+                sampler_bufs.sampled_k5_horizons = &horizons[..prefix];
+            }
+        }
+    }
+    // Instrumented replays never replace normal graphs. Record timestamps on
+    // rank zero only, and only install shadows for fully qualified shapes.
+    if cfg!(feature = "pp-graph-profile") && !capture_failed {
+        let (start, end) = runner.stage_layer_range();
+        for (vk, horizons) in [
+            (DSPARK_VERIFY_K, sampler_bufs.sampled_horizons),
+            (B1_SHORT_K, sampler_bufs.sampled_k5_horizons),
+        ] {
+            for &h in horizons {
+                let key = sampled_verify_graph_key(h, vk);
+                let shadow = GraphProfiles::key(key);
+                let markers = (rank == 0)
+                    .then(|| LayerTimer::new(sess, end - start))
+                    .transpose();
+                if !tp.all(markers.is_ok()) {
+                    warn!(rank, vk, h, "skipping optional graph timing: no event bank");
+                    break;
+                }
+                let mut markers = markers?;
+                let prepared = runner.prepare_verify_capture(sess, 1, vk, stream);
+                let captured = capture(&mut runner, shadow, prepared, Some(h), markers.as_mut());
+                runner.end_verify_capture();
+                if !captured? || !tp.all(graph_cache.has(shadow)) {
+                    break;
+                }
+                if let Some(bank) = markers {
+                    sampler_bufs.profiles.install(key, bank);
+                }
+            }
+        }
+    }
+    // Capture AFTER all pre-existing graphs, including the verify timer shadows.
+    // Each TP group can independently fall back to its original bucket-1 graph:
+    // the PP payload, peer transfer and sampler contract are unchanged.
+    if cfg!(feature = "pp-decode-b1")
+        && bounded
+        && !capture_failed
+        && captured_buckets.contains(&1)
+        && plan
+            .exl3_partition
+            .as_ref()
+            .is_some_and(|p| !p.ep && p.split == 20)
+        && plan.kv_codec == onecat_plan::KvCodecKind::Fp16
+        && tp.all(runner.can_capture_short_decode())
+    {
+        use super::decode_b1::{HORIZONS, key};
+        let mut ready = true;
+        for h in HORIZONS {
+            let prepared = runner.prepare_graph_capture(sess, 1, stream);
+            if !capture(&mut runner, key(h), prepared, Some(h), None)?
+                || !tp.all(graph_cache.has(key(h)))
+            {
+                ready = false;
+                break;
+            }
+        }
+        sampler_bufs.short_decode_ready = ready;
+        if rank == 0 {
+            info!(pp_stage=config.pp_stage, ready, horizons=?HORIZONS, "PP short ordinary decode graphs");
+        }
+    }
+    if rank == 0 && cfg!(feature = "pp-verify-horizons") {
+        info!(pp_stage = config.pp_stage, horizons = ?sampler_bufs.sampled_horizons,
+            k5_horizons = ?sampler_bufs.sampled_k5_horizons,
+            "PP sampled verify graphs (B1, logits only)");
+    }
+    if capture_failed {
+        // end_capture can install a partial graph even when forward failed. Rank workers
+        // query the cache directly, so clearing only the advertised lists is insufficient.
+        tp.check(stream_sync(stream).context("draining PP stream after capture failure"))?;
+        graph_cache = tp.check(GraphCache::new(sess).context("resetting PP graph cache"))?;
+        captured_buckets.clear();
+        captured_verify_buckets.clear();
+        captured_verify_shapes.clear();
+    }
+    let cache_ready = captured_buckets.iter().all(|&b| graph_cache.has(b as u64))
+        && captured_verify_shapes
+            .iter()
+            .all(|&(b, k)| graph_cache.has(verify_graph_key(b, k)));
+    ensure!(tp.all(cache_ready), "missing captured graph on a PP rank");
     let graph_s = t_graph.elapsed().as_secs_f64();
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
@@ -237,6 +564,8 @@ pub(super) fn stage_rank_init(
         captured_buckets,
         captured_verify_buckets,
         captured_verify_shapes,
+        #[cfg(feature = "pp-adaptive-b1")]
+        paired_horizons: sampler_bufs.sampled_k5_horizons,
         has_dspark: runner.has_dspark(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
@@ -244,4 +573,23 @@ pub(super) fn stage_rank_init(
         recv_ring_info,
     };
     Ok((runner, graph_cache, sampler_bufs, report))
+}
+
+#[test]
+fn owner_preflight_one_rank_declines_without_poisoning_next_phase() {
+    let tp = TpInit {
+        barrier: &Barrier::new(4),
+        abort: &AtomicBool::new(false),
+    };
+    std::thread::scope(|scope| {
+        let tp = &tp;
+        for rank in 0..4 {
+            scope.spawn(move || {
+                let owner = tp.all(rank != 2);
+                let next_phase = tp.all(true);
+                assert!(!owner);
+                assert!(next_phase);
+            });
+        }
+    });
 }

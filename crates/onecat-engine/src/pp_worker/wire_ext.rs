@@ -4,20 +4,98 @@
 use anyhow::{Result, bail};
 
 use crate::request::TokenLogprobInfo;
+use crate::scheduler::PenaltyHistoryCsr;
+use std::sync::Arc;
 
-use super::wire_codec::{PpStepWire, WireReader, WireWriter};
+use super::wire_codec::{PpStepWire, StageStepReply, WireReader, WireWriter};
+
+impl PartialEq for StageStepReply {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (
+                Self::Standard {
+                    tokens: t1,
+                    logprobs: l1,
+                },
+                Self::Standard {
+                    tokens: t2,
+                    logprobs: l2,
+                },
+            ) => t1 == t2 && logprobs_bits_eq(l1, l2),
+            (
+                Self::PrefillDspark {
+                    tokens: t1,
+                    drafts: d1,
+                    logprobs: l1,
+                },
+                Self::PrefillDspark {
+                    tokens: t2,
+                    drafts: d2,
+                    logprobs: l2,
+                },
+            ) => t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2),
+            (
+                Self::Verify6Dspark {
+                    groups: g1,
+                    paired_horizon: p1,
+                    accepted_counts: c1,
+                    accepted_tokens: t1,
+                    new_drafts: d1,
+                    logprobs: l1,
+                },
+                Self::Verify6Dspark {
+                    groups: g2,
+                    paired_horizon: p2,
+                    accepted_counts: c2,
+                    accepted_tokens: t2,
+                    new_drafts: d2,
+                    logprobs: l2,
+                },
+            ) => {
+                g1 == g2 && p1 == p2 && c1 == c2 && t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn read_proposal(r: &mut WireReader<'_>, last: bool, id: u32) -> Result<Vec<u32>> {
+    if !cfg!(feature = "pp-sparse-q") || !last || id != super::wire::B1_TRIAL_ID {
+        bail!("unexpected PP proposal");
+    }
+    let q = r.vec_u32()?;
+    if q.len() != 5 * 16 * 2 {
+        bail!("invalid PP proposal size");
+    }
+    Ok(q)
+}
+
+pub(super) fn read_groups(r: &mut WireReader<'_>, present: bool) -> Result<Vec<u32>> {
+    if !present {
+        return Ok(Vec::new());
+    }
+    let groups = r.vec_u32()?;
+    if !cfg!(feature = "pp-sparse-q") || groups.len() != 2 + 5 * 16 * 2 {
+        bail!("unexpected PP proposal response");
+    }
+    Ok(groups)
+}
 
 const EXT_LOGIT_BIAS: u8 = 1 << 0;
 const EXT_TOKEN_MASK: u8 = 1 << 1;
 const EXT_LOGPROBS: u8 = 1 << 2;
-const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS;
+const EXT_PENALTY_CSR: u8 = 1 << 3;
+const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS | EXT_PENALTY_CSR;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
 pub(crate) struct PpStepResult {
     pub accepted_per_seq: Vec<Vec<i32>>,
     pub logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
-    pub is_dspark_round: bool,
+    /// Per-row verified draft width (K-1); zero for ordinary rows. May be
+    /// empty for an entirely regular step. Not part of the network protocol.
+    pub draft_widths: Vec<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -26,6 +104,7 @@ pub(super) struct StepWireExtensions {
     pub(super) token_mask_bitmasks: Vec<Option<Vec<u32>>>,
     pub(super) want_logprobs: Vec<bool>,
     pub(super) top_logprobs: Vec<usize>,
+    pub(super) penalty_csr: Option<Arc<PenaltyHistoryCsr>>,
 }
 
 pub(super) fn step_extensions_wire_capacity(s: &PpStepWire) -> usize {
@@ -43,11 +122,14 @@ pub(super) fn step_extensions_wire_capacity(s: &PpStepWire) -> usize {
     if !s.want_logprobs.is_empty() || !s.top_logprobs.is_empty() {
         cap += 8 + s.want_logprobs.len() + s.top_logprobs.len() * 4;
     }
+    if let Some(csr) = &s.penalty_csr {
+        cap += 12 + 4 * (csr.offsets.len() + csr.ids.len() + csr.counts.len());
+    }
     if cap > 0 { cap + 1 } else { 0 }
 }
 
 /// Appends optional trailing `PpStepWire` extension sections (`logit_bias`, `token_mask_bitmasks`,
-/// `want_logprobs`/`top_logprobs`). Writes 0 extra bytes when all extension vectors are empty.
+/// `want_logprobs`/`top_logprobs`, `penalty_csr`). Writes 0 extra bytes when absent.
 pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
     let mut flags = 0u8;
     if !s.logit_bias.is_empty() {
@@ -58,6 +140,9 @@ pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
     }
     if !s.want_logprobs.is_empty() || !s.top_logprobs.is_empty() {
         flags |= EXT_LOGPROBS;
+    }
+    if s.penalty_csr.is_some() && s.has_penalties() {
+        flags |= EXT_PENALTY_CSR;
     }
     if flags == 0 {
         return;
@@ -95,11 +180,55 @@ pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
             w.u32(top_k as u32);
         }
     }
+    if flags & EXT_PENALTY_CSR != 0
+        && let Some(csr) = &s.penalty_csr
+    {
+        w.vec_i32(&csr.offsets);
+        w.vec_i32(&csr.ids);
+        w.vec_i32(&csr.counts);
+    }
+}
+
+fn decode_penalty_csr(r: &mut WireReader<'_>, num_seqs: usize) -> Result<PenaltyHistoryCsr> {
+    // Check both the declared extent and the remaining bytes before allocating each vector.
+    let mut read_vec = |expected: usize| -> Result<Vec<i32>> {
+        let len = r.u32()? as usize;
+        if len != expected || len > r.remaining() / 4 {
+            bail!("invalid PP penalty CSR length {len}, expected {expected}");
+        }
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            let value = r.i32()?;
+            if value < 0 {
+                bail!("negative PP penalty CSR value");
+            }
+            values.push(value);
+        }
+        Ok(values)
+    };
+    let offsets = read_vec(num_seqs + 1)?;
+    if offsets[0] != 0 || offsets.windows(2).any(|w| w[0] > w[1]) {
+        bail!("invalid PP penalty CSR offsets");
+    }
+    let entries = offsets[num_seqs] as usize;
+    let ids = read_vec(entries)?;
+    let counts = read_vec(entries)?;
+    if r.remaining() != 0 {
+        bail!("trailing bytes after PP penalty CSR");
+    }
+    Ok(PenaltyHistoryCsr {
+        offsets,
+        ids,
+        counts,
+    })
 }
 
 /// Decodes optional trailing `PpStepWire` extensions. Backwards-clean: returns empty vectors
 /// when the frame ends immediately after `prefix_deltas` (`remaining == 0`).
-pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireExtensions> {
+pub(super) fn decode_step_extensions(
+    r: &mut WireReader<'_>,
+    num_seqs: usize,
+) -> Result<StepWireExtensions> {
     if r.remaining() == 0 {
         return Ok(StepWireExtensions::default());
     }
@@ -181,6 +310,9 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
         }
         ext.want_logprobs = want;
         ext.top_logprobs = top;
+    }
+    if flags & EXT_PENALTY_CSR != 0 {
+        ext.penalty_csr = Some(Arc::new(decode_penalty_csr(r, num_seqs)?));
     }
 
     Ok(ext)

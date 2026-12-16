@@ -23,6 +23,11 @@ impl PagedKvPool {
         }
     }
 
+    /// L1 publication must be enabled independently of any L2 backing store.
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.enable_prefix_cache
+    }
+
     #[inline]
     pub fn has_hicache(&self) -> bool {
         self.hicache.is_some()

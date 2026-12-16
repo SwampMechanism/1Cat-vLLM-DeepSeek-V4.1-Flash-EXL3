@@ -103,7 +103,8 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                         &sess,
                         Some(&comm),
                         &[1, 2, 4, 8],
-                        Some(&barrier),
+                        &[6, 12, 24, 48],
+                        |ok| { barrier.wait(); ok },
                         stream,
                     )?;
                     assert_eq!(draft_buckets, vec![1, 2, 4, 8]);
@@ -258,6 +259,28 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
         }
         Ok(())
     })
+}
+
+#[test]
+fn verify_qpn8_workspace_is_bounded_and_only_for_cooperative_k16() {
+    use super::types::qpn8_pack_bytes;
+    for (n, k) in [
+        (1280, 5120),
+        (8192, 1280),
+        (1024, 4096),
+        (6400, 6144),
+        (5120, 15360),
+    ] {
+        for m in [9, 10, 12, 15, 16, 18, 20, 24, 32, 40] {
+            let bytes = (m * k * 2) as usize;
+            assert_eq!(qpn8_pack_bytes(m, n, k, bytes), bytes);
+            assert_eq!(qpn8_pack_bytes(m, n, k, bytes - 1), 0);
+        }
+    }
+    for m in [1, 8, 41, 48, 64, 80] {
+        assert_eq!(qpn8_pack_bytes(m, 1280, 5120, 16 << 20), 0);
+    }
+    assert_eq!(qpn8_pack_bytes(24, 5120, 576, 16 << 20), 0);
 }
 
 #[test]

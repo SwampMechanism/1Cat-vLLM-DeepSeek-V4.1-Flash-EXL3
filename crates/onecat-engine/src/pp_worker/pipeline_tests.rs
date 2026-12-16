@@ -20,6 +20,12 @@ use super::wire::{
     StageReadyReport, StageStepReply, pack_verify_accepts,
 };
 
+#[path = "window_wire_tests.rs"]
+mod window_wire_tests;
+
+#[path = "pipeline_b1_tests.rs"]
+mod pipeline_b1_tests;
+
 #[allow(clippy::too_many_arguments)]
 fn make_test_step(
     is_pure_decode: bool,
@@ -36,6 +42,8 @@ fn make_test_step(
     let num_tokens = positions.len() as i32;
     let max_kv_len = seq_lens.iter().copied().max().unwrap_or(0);
     PpStepWire {
+        restore_gdn_copies: Vec::new(),
+        save_gdn_copies: Vec::new(),
         input: StepInput {
             lora_adapter_ids: Vec::new(),
             token_ids: vec![42; num_tokens as usize],
@@ -73,6 +81,7 @@ fn make_test_step(
         repetition_penalties: Vec::new(),
         presence_penalties: Vec::new(),
         frequency_penalties: Vec::new(),
+        penalty_csr: None,
         logit_bias: Vec::new(),
         token_mask_bitmasks: Vec::new(),
         want_logprobs: Vec::new(),
@@ -204,6 +213,7 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         Vec::new(),
     );
     let frame = PpWireFrame {
+        proposal_q: Vec::new(),
         step,
         mode: STEP_MODE_VERIFY6_DSPARK,
         micro_batch_id: 3,
@@ -217,6 +227,8 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
     assert_eq!(decoded.mode, STEP_MODE_VERIFY6_DSPARK);
     assert_eq!(decoded.micro_batch_id, 3);
     assert_eq!(decoded.prefix_deltas, deltas);
+    assert!(decoded.step.restore_gdn_copies.is_empty());
+    assert!(decoded.step.save_gdn_copies.is_empty());
 
     // Tagged StageStepReply round-trips for Standard, PrefillDspark, and Verify6Dspark.
     let replies = [
@@ -238,6 +250,8 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         (
             3u32,
             StageStepReply::Verify6Dspark {
+                groups: Vec::new(),
+                paired_horizon: false,
                 accepted_counts: vec![3, 1],
                 accepted_tokens: vec![11, 12, 13, 21],
                 new_drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
@@ -266,6 +280,7 @@ fn four_stage_cluster_multi_turn_prefix_hit_and_eviction_consistency() {
      -> Vec<PrefixControlDelta> {
         let deltas = tracker.observe_step(&step);
         let frame = PpWireFrame {
+            proposal_q: Vec::new(),
             step,
             mode: STEP_MODE_STANDARD,
             micro_batch_id: mb_id,
@@ -534,6 +549,30 @@ fn pp_ring_slot_tracker_rotates_double_buffered_slots_independently() {
 }
 
 #[test]
+fn pp2_verification_covers_the_split_and_all_partial_batches() {
+    for dynamic in [false, true] {
+        for cap in 1..=16 {
+            let shapes = super::adaptive_verify::stage_verify_shapes(2, cap, dynamic);
+            assert!(shapes.iter().all(|&(b, k)| b <= cap && b * k <= 48));
+            for c in 1..=cap {
+                let k = resolve_dspark_verify_k(c, dynamic);
+                for eligible in 1..=c {
+                    let indices = (0..eligible).collect::<Vec<_>>();
+                    for mb in plan_micro_batches(&indices, 2) {
+                        let needed = mb.seq_indices.len();
+                        assert!(shapes.iter().any(|&(b, vk)| vk == k && b >= needed));
+                    }
+                }
+            }
+        }
+    }
+    let shapes = super::adaptive_verify::stage_verify_shapes(2, 16, true);
+    for shape in [(1, 6), (2, 5), (3, 5), (4, 5), (8, 4), (8, 3)] {
+        assert!(shapes.contains(&shape));
+    }
+}
+
+#[test]
 fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
     // Track A (`--no-spec-dynamic`, spec_dynamic=false): exact Fixed-K draft=5, verify_k=6 for C=1..16.
     for b in 1..=DSPARK_MAX_CONCURRENCY {
@@ -595,6 +634,7 @@ fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
                 step.input.max_q_len = vk as i32;
                 step.graph_bucket = Some(cap_vb);
                 let frame = PpWireFrame {
+                    proposal_q: Vec::new(),
                     step,
                     mode: STEP_MODE_VERIFY6_DSPARK,
                     micro_batch_id: s.micro_batch_id,

@@ -7,7 +7,7 @@ use onecat_sys::ffi::{
     OnecatMlaPrepDesc, OnecatMlaTopkCausalDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc,
     OnecatStream,
 };
-use onecat_sys::{Session, check, ffi};
+use onecat_sys::{Comm, DeviceBuffer, OnecatStatus, Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
@@ -18,6 +18,39 @@ pub fn mla_index_score(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_mla_index_score(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub use onecat_sys::ffi::ONECAT_MLA_ROPE_STEP;
+
+/// Generate exact FP32 window[N,64] and compressed[2,N,64] tables on the
+/// same stream as their consumers. The second plane is for C2 offset -1.
+#[inline]
+pub fn rope_init_step(
+    window: &onecat_sys::DeviceBuffer,
+    compressed: &onecat_sys::DeviceBuffer,
+    positions: &onecat_sys::DeviceBuffer,
+    num_tokens: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let n = usize::try_from(num_tokens)?;
+    anyhow::ensure!(
+        n > 0
+            && n <= window.len() / 256
+            && n <= compressed.len() / 512
+            && n <= positions.len() / 4
+            && window.as_ptr() != compressed.as_ptr(),
+        "invalid MLA step RoPE buffers"
+    );
+    check(unsafe {
+        ffi::onecat_rope_init_step(
+            DeviceMutPtr::from_buf(window).as_typed_mut_ptr(),
+            DeviceMutPtr::from_buf(compressed).as_typed_mut_ptr(),
+            DevicePtr::from_buf(positions).as_typed_ptr(),
+            num_tokens,
+            stream,
+        )
+    })?;
     Ok(())
 }
 
@@ -121,6 +154,244 @@ pub fn attn_mla_index_topk_causal(
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_index_topk_causal(desc, stream) })?;
     Ok(())
+}
+
+/// The source list is live after selection. Only the score arena's unused
+/// tail can be borrowed; the preceding owner exchange has finished on stream.
+pub fn try_mla_index_topk_parallel_fp32(
+    d: &OnecatMlaTopkCausalDesc,
+    blocks: Option<&DeviceBuffer>,
+    workspace: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<bool> {
+    const SCRATCH: usize = 512 << 10;
+    if !matches!(d.num_rows, 5 | 6)
+        || !matches!(d.ratio, 1 | 2)
+        || !matches!(
+            d.max_comp_len.checked_mul(d.ratio),
+            Some(65536 | 67584 | 98304 | 131072 | 163840 | 196608 | 229376 | 262144)
+        )
+        || d.topk != 512
+        || d.max_pages_cap < d.max_comp_len
+    {
+        return Ok(false);
+    }
+    let rows = d.num_rows as usize;
+    let offset = rows * d.max_comp_len as usize * size_of::<f32>();
+    if d.scores != workspace.as_ptr() || offset + SCRATCH > workspace.len() {
+        return Ok(false);
+    }
+    let list = match (d.ratio, blocks) {
+        (1, Some(buf)) if buf.len() >= rows * 2048 * size_of::<i32>() => {
+            DeviceMutPtr::from_buf(buf).as_typed_mut_ptr()
+        }
+        (2, _) => std::ptr::null_mut(),
+        _ => return Ok(false),
+    };
+    check(unsafe {
+        ffi::onecat_attn_mla_index_topk_parallel_fp32(
+            d,
+            list,
+            DeviceMutPtr::from_buf_offset(workspace, offset).as_mut_ptr(),
+            SCRATCH,
+            stream,
+        )
+    })?;
+    Ok(true)
+}
+
+/// Source and subsequent indexers share one [rows,2048] candidate list.
+#[inline]
+pub fn attn_mla_index_topk_candidates(
+    desc: &OnecatMlaTopkCausalDesc,
+    blocks: DeviceMutPtr,
+    source: bool,
+    fp16: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_index_topk_candidates(
+            desc,
+            blocks.as_typed_mut_ptr::<i32>(),
+            source,
+            fp16,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+// Reuse the FP32 score arena, not the candidate list. The selector reads
+// only the dense prefix. The tail holds the Q exchange, a quarter-width
+// local FP32 stripe, and a whole FP32 matrix in rank-major order.
+fn owner_extents(rows: usize, width: usize) -> Option<(usize, usize)> {
+    let n = rows.checked_mul(width)?;
+    let dense = n.checked_mul(size_of::<f32>())?;
+    let scratch = (64usize << 10).checked_add(n.checked_mul(5)?)?;
+    Some((dense, dense.checked_add(scratch)?))
+}
+
+/// Host-only capability check. Vote once per TP group, not during replay.
+pub fn mla_index_owner_available(rows: usize, width: usize, capacity: usize) -> bool {
+    owner_extents(rows, width).is_some_and(|(_, end)| end <= capacity)
+        && unsafe { ffi::onecat_attn_mla_index_owner_available() == 1 }
+}
+
+// The scratch base moves with both K and the compressed graph width.
+fn owner_scratch(
+    score: &OnecatMlaIndexPartialDesc,
+    workspace: &DeviceBuffer,
+) -> Result<(DeviceMutPtr, usize)> {
+    let rows = usize::try_from(score.num_rows)?;
+    let width = usize::try_from(score.max_comp_len)?;
+    let (offset, end) = owner_extents(rows, width)
+        .ok_or_else(|| anyhow::anyhow!("MLA owner workspace overflow"))?;
+    anyhow::ensure!(
+        matches!(rows, 5 | 6)
+            && width > 0
+            && offset.is_multiple_of(16)
+            && end <= workspace.len()
+            && score.out_scores == workspace.as_mut_ptr(),
+        "invalid MLA owner tile or workspace"
+    );
+    let scratch = DeviceMutPtr::from_buf_offset(workspace, offset);
+    Ok((scratch, end - offset))
+}
+
+/// Validate the exact launch arguments without enqueuing work. Include this
+/// result in the stage's TP vote before any owner warmup.
+pub fn mla_index_owner_check(
+    comm: &Comm,
+    score: &OnecatMlaIndexPartialDesc,
+    workspace: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (scratch, bytes) = owner_scratch(score, workspace)?;
+    check(unsafe {
+        ffi::onecat_attn_mla_index_owner_check(
+            comm.raw(),
+            score,
+            scratch.as_mut_ptr(),
+            bytes,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// All ranks have committed to the owner path. Never retry a failed
+/// collective as a local score + AllReduce. Selection remains separate.
+pub fn mla_index_score_owner_fp32(
+    comm: &Comm,
+    score: &OnecatMlaIndexPartialDesc,
+    workspace: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (scratch, bytes) = owner_scratch(score, workspace)?;
+    check(unsafe {
+        ffi::onecat_attn_mla_index_score_owner_fp32(
+            comm.raw(),
+            score,
+            scratch.as_mut_ptr(),
+            bytes,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[test]
+fn owner_workspace_is_disjoint_and_checked() {
+    for rows in [5, 6] {
+        for ratio in [1, 2] {
+            for h in [131_072, 163_840, 196_608, 229_376, 262_144] {
+                let n = rows * (h / ratio);
+                let (off, end) = owner_extents(rows, h / ratio).unwrap();
+                assert_eq!(off, 4 * n);
+                assert_eq!(off % 16, 0);
+                assert_eq!(end - off, 65_536 + 4 * n + n);
+                assert!(end <= 64 << 20);
+            }
+        }
+    }
+    assert!(owner_extents(6, usize::MAX).is_none());
+    assert!(owner_extents(1, usize::MAX / 8).is_none());
+}
+
+/// Score and reduce the selected FP32 columns of a whole verify tile.
+/// All TP ranks commit to this path before warmup. A local decline is fatal.
+pub fn mla_index_verify_candidates_fp32(
+    comm: &Comm,
+    score: &OnecatMlaIndexPartialDesc,
+    select: &OnecatMlaTopkCausalDesc,
+    blocks: &DeviceBuffer,
+    workspace: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    let rows = usize::try_from(score.num_rows)?;
+    let width = usize::try_from(score.max_comp_len)?;
+    anyhow::ensure!(
+        select.scores == workspace.as_ptr()
+            && score.out_scores == workspace.as_mut_ptr()
+            && rows.saturating_mul(width) <= workspace.len() / size_of::<f32>()
+            && rows <= blocks.len() / (2048 * size_of::<i32>()),
+        "invalid MLA verify score or candidate extent"
+    );
+    let status = unsafe {
+        ffi::onecat_attn_mla_index_verify_candidates_fp32(
+            comm.raw(),
+            score,
+            select,
+            DevicePtr::from_buf(blocks).as_typed_ptr(),
+            stream,
+        )
+    };
+    check(status)?;
+    Ok(())
+}
+
+/// Consume an agreed list, reducing only its FP16 scores. `false` means no
+/// collective was issued; the caller must run the original dense route.
+#[inline]
+pub fn try_mla_index_reduce_candidates_fp16(
+    comm: &Comm,
+    desc: &OnecatMlaTopkCausalDesc,
+    blocks: &DeviceBuffer,
+    row_start: usize,
+    workspace: &DeviceBuffer,
+    score_bytes: usize,
+    stream: OnecatStream,
+) -> Result<bool> {
+    const BLOCK_ROW: usize = 2048 * size_of::<i32>();
+    let rows = usize::try_from(desc.num_rows)?;
+    let width = usize::try_from(desc.max_comp_len)?;
+    anyhow::ensure!(
+        desc.scores == workspace.as_ptr()
+            && rows.saturating_mul(width) <= score_bytes / 2
+            && row_start.saturating_add(rows) <= blocks.len() / BLOCK_ROW,
+        "invalid MLA dense score or candidate extent"
+    );
+    let Some(offset) = score_bytes.checked_next_multiple_of(16) else {
+        return Ok(false);
+    };
+    if offset >= workspace.len() {
+        return Ok(false);
+    }
+    let status = unsafe {
+        ffi::onecat_attn_mla_index_reduce_candidates_fp16(
+            comm.raw(),
+            desc,
+            DevicePtr::from_buf_offset(blocks, row_start * BLOCK_ROW).as_typed_ptr(),
+            DeviceMutPtr::from_buf_offset(workspace, offset).as_mut_ptr(),
+            workspace.len() - offset,
+            stream,
+        )
+    };
+    if status == OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
 }
 
 #[inline]

@@ -1,5 +1,7 @@
 <!-- markdownlint-disable MD033 MD041 -->
 
+> **本分支是独立的 DeepSeek V4.1 Flash 1214 EXL3 版本。** 8 张 V100、PP2 × TP4、动态 DSpark5 的[实测结果与运行指南](README.md)和[模型权重](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw)请参见链接。以下为保留的上游项目说明，不适用于本分支的构建和部署。
+
 <p align="center">
   <img src="./assets/1cat-llm-logo.png" alt="1Cat-LLM 标志" width="960">
 </p>

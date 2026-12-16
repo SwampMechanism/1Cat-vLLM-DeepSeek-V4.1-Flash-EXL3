@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -100,6 +100,37 @@ struct IndexJson {
     weight_map: HashMap<String, String>,
 }
 
+/// For plans and banks, never let a later JSON entry silently replace an earlier one.
+pub(crate) struct UniqueMap<T>(pub(crate) HashMap<String, T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueMap<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = UniqueMap<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with unique keys")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut out = HashMap::<String, T>::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate key '{key}'")));
+                    }
+                    out.insert(key, map.next_value()?);
+                }
+                Ok(UniqueMap(out))
+            }
+        }
+        de.deserialize_map(Visitor::<T>(std::marker::PhantomData))
+    }
+}
+
 /// Safe, thread-safe, bounded-FD Safetensors reader supporting `F8_E8M0` and huge sharded checkpoints.
 pub(crate) struct RawSafetensorsStore {
     shard_paths: Vec<PathBuf>,
@@ -110,6 +141,16 @@ pub(crate) struct RawSafetensorsStore {
 
 impl RawSafetensorsStore {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_impl(path, false)
+    }
+
+    pub(crate) fn open_exl3(path: &Path) -> Result<Self> {
+        Self::open_impl(path, true)
+    }
+
+    fn open_impl(path: &Path, strict: bool) -> Result<Self> {
+        let mut owners = HashMap::new();
+        let mut resolve = |idx: &Path| resolve_index_shards(idx, strict.then_some(&mut owners));
         if !path.exists() {
             bail!("safetensors path '{}' does not exist", path.display());
         }
@@ -120,7 +161,7 @@ impl RawSafetensorsStore {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if low.ends_with(".safetensors.index.json") {
-                resolve_index_shards(path)?
+                resolve(path)?
             } else if low.ends_with(".safetensors") {
                 vec![path.to_path_buf()]
             } else {
@@ -132,7 +173,7 @@ impl RawSafetensorsStore {
         } else {
             let def_idx = path.join("model.safetensors.index.json");
             if def_idx.is_file() {
-                resolve_index_shards(&def_idx)?
+                resolve(&def_idx)?
             } else {
                 let mut indices = Vec::new();
                 let mut shards = Vec::new();
@@ -156,7 +197,7 @@ impl RawSafetensorsStore {
                 }
                 indices.sort();
                 if let Some(idx) = indices.first() {
-                    resolve_index_shards(idx)?
+                    resolve(idx)?
                 } else {
                     shards.sort();
                     if shards.is_empty() {
@@ -172,7 +213,17 @@ impl RawSafetensorsStore {
             let file = File::open(sp)
                 .with_context(|| format!("failed to open shard '{}'", sp.display()))?;
             let flen = file.metadata()?.len();
-            parse_header(&file, flen, sp, shard_idx, &mut entries)?;
+            parse_header(
+                &file,
+                flen,
+                sp,
+                shard_idx,
+                &mut entries,
+                strict.then_some(&owners),
+            )?;
+        }
+        if let Some(missing) = owners.keys().find(|k| !entries.contains_key(*k)) {
+            bail!("missing indexed tensor '{missing}' in its declared shard");
         }
         let mut keys: Vec<String> = entries.keys().cloned().collect();
         keys.sort();
@@ -293,13 +344,50 @@ impl RawSafetensorsStore {
     }
 }
 
-fn resolve_index_shards(index_path: &Path) -> Result<Vec<PathBuf>> {
+fn resolve_index_shards(
+    index_path: &Path,
+    owners: Option<&mut HashMap<String, String>>,
+) -> Result<Vec<PathBuf>> {
     let base_dir = index_path.parent().unwrap_or_else(|| Path::new("."));
     let raw = std::fs::read_to_string(index_path)
         .with_context(|| format!("failed to read '{}'", index_path.display()))?;
-    let idx: IndexJson = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse '{}'", index_path.display()))?;
-    let unique: BTreeSet<String> = idx.weight_map.values().cloned().collect();
+    let unique: BTreeSet<String> = if let Some(owners) = owners {
+        #[derive(Deserialize)]
+        struct Exl3Index {
+            weight_map: UniqueMap<String>,
+            #[serde(default)]
+            metadata: Value,
+        }
+        let idx: Exl3Index = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse '{}'", index_path.display()))?;
+        // Never silently combine another declared Flash revision with 1214
+        // Engram sidecars. Untagged banks still require full geometry validation.
+        if let Some(source) = idx.metadata.get("assembled_from") {
+            ensure!(
+                source
+                    == "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522",
+                "incompatible EXL3 assembly source: {source}"
+            );
+        }
+        if let Some(name) = idx.metadata.get("exl3_plan") {
+            ensure!(
+                name == crate::pack_dsv41_exl3::PLAN_FILE
+                    && base_dir.join(crate::pack_dsv41_exl3::PLAN_FILE).is_file(),
+                "missing or wrong indexed EXL3 plan"
+            );
+        }
+        *owners = idx.weight_map.0;
+        ensure!(
+            owners.values().all(|name| name.ends_with(".safetensors")
+                && Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name.as_str())),
+            "invalid EXL3 index shard filename"
+        );
+        owners.values().cloned().collect()
+    } else {
+        let idx: IndexJson = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse '{}'", index_path.display()))?;
+        idx.weight_map.into_values().collect()
+    };
     if unique.is_empty() {
         bail!("empty weight_map in '{}'", index_path.display());
     }
@@ -312,6 +400,7 @@ fn parse_header(
     path: &Path,
     shard_idx: usize,
     entries: &mut HashMap<String, RawStEntry>,
+    strict: Option<&HashMap<String, String>>,
 ) -> Result<()> {
     if file_len < 8 {
         bail!("truncated safetensors '{}'", path.display());
@@ -334,12 +423,36 @@ fn parse_header(
     }
     let mut hdr_bytes = vec![0u8; hdr_len as usize];
     file.read_exact_at(&mut hdr_bytes, 8)?;
-    let root: Value = serde_json::from_slice(&hdr_bytes)
-        .with_context(|| format!("invalid JSON header in '{}'", path.display()))?;
+    let root: Value = if strict.is_some() {
+        let header: UniqueMap<UniqueMap<Value>> = serde_json::from_slice(&hdr_bytes)
+            .with_context(|| format!("invalid JSON header in '{}'", path.display()))?;
+        Value::Object(
+            header
+                .0
+                .into_iter()
+                .map(|(key, fields)| (key, Value::Object(fields.0.into_iter().collect())))
+                .collect(),
+        )
+    } else {
+        serde_json::from_slice(&hdr_bytes)
+            .with_context(|| format!("invalid JSON header in '{}'", path.display()))?
+    };
     let obj = root
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("safetensors header is not a JSON object"))?;
 
+    let mut spans = Vec::new();
+    if strict.is_some() && obj.keys().any(|name| is_routed(name)) {
+        for (key, expected) in [("codebook", "mul1"), ("tile_layout", "stock")] {
+            if let Some(value) = root.get("__metadata__").and_then(|m| m.get(key)) {
+                ensure!(
+                    value == expected,
+                    "invalid EXL3 {key} in '{}'",
+                    path.display()
+                );
+            }
+        }
+    }
     for (name, val) in obj {
         if name == "__metadata__" {
             continue;
@@ -393,6 +506,21 @@ fn parse_header(
         if byte_len != expected {
             bail!("tensor '{name}' byte_len {byte_len} != expected {expected}");
         }
+        if let Some(owners) = strict {
+            spans.push((start, end));
+            // The two linked Engram shards can also contain projections already
+            // owned by a dense shard. Only the index-selected copy is live.
+            if !owners.is_empty()
+                && owners.get(name).map(String::as_str) != path.file_name().and_then(|n| n.to_str())
+            {
+                ensure!(
+                    !is_routed(name),
+                    "unindexed or misowned EXL3 tensor '{name}'"
+                );
+                continue;
+            }
+            ensure!(!entries.contains_key(name), "duplicate tensor '{name}'");
+        }
         entries.insert(
             name.clone(),
             RawStEntry {
@@ -406,7 +534,28 @@ fn parse_header(
             },
         );
     }
+    if strict.is_some() {
+        spans.sort_unstable();
+        let mut cursor = 0;
+        for (start, end) in spans {
+            ensure!(
+                start == cursor,
+                "non-contiguous or overlapping tensors in '{}'",
+                path.display()
+            );
+            cursor = end;
+        }
+        ensure!(
+            cursor == file_len - data_base,
+            "trailing data in '{}'",
+            path.display()
+        );
+    }
     Ok(())
+}
+
+pub(crate) fn is_routed(key: &str) -> bool {
+    key.starts_with("layers.") && key.contains(".ffn.experts.")
 }
 
 #[cfg(test)]

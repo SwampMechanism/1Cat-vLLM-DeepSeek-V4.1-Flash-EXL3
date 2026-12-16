@@ -343,6 +343,14 @@ typedef struct OnecatSpecRejectionTopkDesc {
 OnecatStatus onecat_spec_rejection_sample_topk(
     const OnecatSpecRejectionTopkDesc* desc, OnecatStream stream);
 
+// Sparse stochastic proposals for one sequence, TP4 and verify width 5 or 6.
+// proposal_u32 is device-resident [5][16][2]: (global ID, unsigned mass).
+// Each row sums to 2^23. The producing sampler must draw from exactly this
+// distribution, independently of the target stream. No scalar draft_probs.
+OnecatStatus onecat_spec_rejection_sample_sparse(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream);
+
 // 1-CTA device-side decode token-ring advance for Zero-Bubble OverlapScheduler v2:
 // advances token_ids, positions (+1), seq_lens (+1), and optional paged KV slot_mapping
 // directly on compute_stream (safe for in-place aliasing of positions/seq_lens).

@@ -839,6 +839,9 @@ __global__ __launch_bounds__(128, 4) void p2p_allgather_ll_kernel(
                 p2p_ll_poll(my_ag + static_cast<size_t>(p) * kAgLlChanU4 + i, gen), recv_a8);
     }
   }
+  // Every warp must have read this CTA's old generation before lane zero
+  // publishes the new one. The first-use path has p2p_block_barrier instead.
+  __syncthreads();
   if (threadIdx.x == 0) *ag_ptr = gen;
 }
 

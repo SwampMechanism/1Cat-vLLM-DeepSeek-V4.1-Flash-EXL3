@@ -1481,6 +1481,48 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("eps"),
         offset_of!(ffi::OnecatC2PoolNormDesc, eps),
     ),
+    ("OnecatMlaHistory", None, size_of::<ffi::OnecatMlaHistory>()),
+    (
+        "OnecatMlaHistory",
+        Some("peers"),
+        offset_of!(ffi::OnecatMlaHistory, peers),
+    ),
+    (
+        "OnecatMlaHistory",
+        Some("shards"),
+        offset_of!(ffi::OnecatMlaHistory, shards),
+    ),
+    (
+        "OnecatMlaHistory",
+        Some("rank"),
+        offset_of!(ffi::OnecatMlaHistory, rank),
+    ),
+    (
+        "OnecatMlaHistory",
+        Some("packed"),
+        offset_of!(ffi::OnecatMlaHistory, packed),
+    ),
+    (
+        "OnecatMlaHistory",
+        Some("blocks"),
+        offset_of!(ffi::OnecatMlaHistory, blocks),
+    ),
+    ("OnecatMlaWindow", None, size_of::<ffi::OnecatMlaWindow>()),
+    (
+        "OnecatMlaWindow",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatMlaWindow, state_slots),
+    ),
+    (
+        "OnecatMlaWindow",
+        Some("stride"),
+        offset_of!(ffi::OnecatMlaWindow, stride),
+    ),
+    (
+        "OnecatMlaWindow",
+        Some("slots"),
+        offset_of!(ffi::OnecatMlaWindow, slots),
+    ),
     (
         "OnecatPagedLatentWriteDesc",
         None,
@@ -1535,6 +1577,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatPagedLatentWriteDesc",
         Some("dim"),
         offset_of!(ffi::OnecatPagedLatentWriteDesc, dim),
+    ),
+    (
+        "OnecatPagedLatentWriteDesc",
+        Some("history"),
+        offset_of!(ffi::OnecatPagedLatentWriteDesc, history),
     ),
     (
         "OnecatMlaIndexPartialDesc",
@@ -1605,6 +1652,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMlaIndexPartialDesc",
         Some("max_comp_len"),
         offset_of!(ffi::OnecatMlaIndexPartialDesc, max_comp_len),
+    ),
+    (
+        "OnecatMlaIndexPartialDesc",
+        Some("history"),
+        offset_of!(ffi::OnecatMlaIndexPartialDesc, history),
     ),
     (
         "OnecatMlaTopkCausalDesc",
@@ -1767,6 +1819,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaAttnDesc, softmax_scale),
     ),
     (
+        "OnecatMlaAttnDesc",
+        Some("history"),
+        offset_of!(ffi::OnecatMlaAttnDesc, history),
+    ),
+    (
+        "OnecatMlaAttnDesc",
+        Some("window"),
+        offset_of!(ffi::OnecatMlaAttnDesc, window),
+    ),
+    (
         "OnecatMlaPrepDesc",
         None,
         size_of::<ffi::OnecatMlaPrepDesc>(),
@@ -1845,6 +1907,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMlaPrepDesc",
         Some("norm_eps"),
         offset_of!(ffi::OnecatMlaPrepDesc, norm_eps),
+    ),
+    (
+        "OnecatMlaPrepDesc",
+        Some("window"),
+        offset_of!(ffi::OnecatMlaPrepDesc, window),
     ),
     (
         "OnecatSpecDraftPrepDesc",
@@ -3975,6 +4042,111 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeMxfp4ForwardDesc",
         Some("swiglu_limit"),
         offset_of!(ffi::OnecatMoeMxfp4ForwardDesc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3ForwardDesc>(),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("hidden_states"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, hidden_states),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("codes"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, codes),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("scales"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, scales),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("meta"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, meta),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("expert_ids"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, expert_ids),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("expert_weights"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, expert_weights),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("shared_out_fp16"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, shared_out_fp16),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("shared_done_event"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, shared_done_event),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("output_fp32"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, output_fp32),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, workspace),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, workspace_bytes),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("codes_bytes"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, codes_bytes),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, num_tokens),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, num_experts),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, top_k),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("intermediate_size"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, intermediate_size),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("local_experts"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, local_experts),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeExl3ForwardDesc",
+        Some("tuning"),
+        offset_of!(ffi::OnecatMoeExl3ForwardDesc, tuning),
     ),
     (
         "OnecatMoeRouterSqrtSpDesc",

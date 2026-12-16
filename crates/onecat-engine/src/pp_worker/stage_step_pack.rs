@@ -201,6 +201,8 @@ mod tests {
 
     fn dummy_step_for_pack(num_seqs: usize) -> PpStepWire {
         PpStepWire {
+            restore_gdn_copies: Vec::new(),
+            save_gdn_copies: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: Vec::new(),
                 token_ids: vec![1; num_seqs],
@@ -234,6 +236,7 @@ mod tests {
             repetition_penalties: Vec::new(),
             presence_penalties: Vec::new(),
             frequency_penalties: Vec::new(),
+            penalty_csr: None,
             logit_bias: Vec::new(),
             token_mask_bitmasks: Vec::new(),
             want_logprobs: Vec::new(),

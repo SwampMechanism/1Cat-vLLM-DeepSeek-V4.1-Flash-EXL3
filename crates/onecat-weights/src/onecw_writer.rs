@@ -538,6 +538,8 @@ impl OnecwFile {
                 );
             }
         }
+        crate::exl3::validate_manifest(&file, &header, &manifest)
+            .with_context(|| format!("validating EXL3 in '{}'", path.display()))?;
         Ok((file, header, manifest))
     }
 

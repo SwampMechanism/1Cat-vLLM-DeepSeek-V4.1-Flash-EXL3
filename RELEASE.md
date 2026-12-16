@@ -1,4 +1,6 @@
-# 1Cat-vLLM 2.3.0 Release Notes
+# 1Cat-vLLM 2.3.0 Release Notes (upstream)
+
+> These notes describe the original OneCat release, **not** the `v100-exl3` branch. For this fork use the [build flags](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile), [launch guide](docs/1214-inputs.md) and [test and benchmark report](docs/1214-results.md). Do not pair upstream binaries with this fork’s packs.
 
 **1Cat-vLLM 2.3.0** is the Pure-Rust 2024 + zero-PyTorch AOT CUDA 12.8 inference engine engineered specifically for **NVIDIA Tesla V100 (SM70)**. It pairs a single native executable (`onecat`) with a precompiled SM70 kernel library (`lib1cat_sm70.so`, C ABI `20300`) — eliminating Python runtime startup overhead, PyTorch/libtorch bloat, and runtime Triton/NVCC JIT compilation.
 
@@ -111,4 +113,4 @@ bash onecat-v2-2.3.0-linux-x86_64-sm70-thin/install.sh /opt/onecat-2.3.0
 ## License & Third-Party Notices
 
 - Project license: [Apache-2.0](LICENSE)
-- Third-party attributions (GGML/llama.cpp MIT lookup tables and optional NVIDIA CUDA Toolkit EULA notice): [NOTICE](NOTICE)
+- [Third-party notices](NOTICE) include GGML/llama.cpp, optional NVIDIA runtime redistribution terms and the fork’s EXL3 and DeepSeek metadata credits.

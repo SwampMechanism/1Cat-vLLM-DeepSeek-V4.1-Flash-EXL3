@@ -1,14 +1,17 @@
-# 1Cat-vLLM 2.3.0 Documentation
+# DeepSeek V4.1 Flash EXL3 · 8× V100
 
-**1Cat-vLLM V2** is a pure-Rust 2024 + zero-PyTorch AOT CUDA 12.8 inference engine engineered specifically for **NVIDIA Tesla V100 (SM70)**. It pairs a single native executable (`onecat`) with an AOT-compiled SM70 kernel library (`lib1cat_sm70.so`, ABI `20300`).
+Start with the [fork overview](../README.md). This branch uses `onecat` and `lib1cat_sm70.so` from the **same** build (ABI 20313). It is not interchangeable with upstream binaries.
 
-> Legacy Python/PyTorch V1 (`v1.6.1`) is archived read-only on branch `release/v1.6` and tag `v1.6.1`.
+1. [Architecture, feature flags and build](deepseek-v41-1214-sm70.md)
+2. [Weights, Engram, packing and two-stage launch](1214-inputs.md)
+3. [Optional still images and matched text checks](1214-vision.md)
+4. [Benchmarks and test scope](1214-results.md) · [Saved counters and recalculation](1214-data/)
 
-## Documentation Map
+## Inherited OneCat V2 documentation
 
-### Users & Operators
-- **[README (English)](../README.md)** · **[中文 README](../README.zh-CN.md)** — Quick start, capabilities, verification status matrix, and packaging.
-- **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — Production serving with `onecat`, Docker, multi-node `PP4×TP4`, Engram/DSpark sidecars, and 1Cat Studio integration.
+These documents describe the upstream baseline, not the 1214 run. In particular, do not apply its PP4 startup recipe to this PP2 profile.
+
+- **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — General deployment, Docker, multi-node PP4×TP4 and 1Cat Studio.
 - **[Release Notes (2.3.0)](../RELEASE.md)** — What's new in 2.3.0, migration from V1 (`v1.6.1`), upgrade, and rollback procedures.
 - **[Security Policy](../SECURITY.md)** — Private vulnerability reporting, V2 threat model, and API/media hardening.
 

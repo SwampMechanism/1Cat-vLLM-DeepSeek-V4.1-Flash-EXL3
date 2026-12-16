@@ -9,8 +9,9 @@ use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
-use crate::scheduler::{ContinuousScheduler, ScheduledWork};
+use crate::scheduler::{ContinuousScheduler, ScheduledStep, ScheduledWork};
 
+use super::single_node_control::CoordinatorExitGuard;
 use super::{SharedState, update_stats};
 
 pub(super) fn pp_coordinator_loop(
@@ -22,6 +23,8 @@ pub(super) fn pp_coordinator_loop(
     graph_max_kv_len: i32,
     mtp_steps: usize,
 ) {
+    let exit_guard = CoordinatorExitGuard::new(&shared);
+    let mut failed = false;
     let vocab_size = pp_coord.vocab_size();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
@@ -43,6 +46,10 @@ pub(super) fn pp_coordinator_loop(
                     break;
                 }
             }
+            // Match submit::enqueue_if_accepting under the same lock. Otherwise
+            // the last arrival stays charged after the PP scheduler admits it.
+            shared.has_incoming.store(false, Ordering::Release);
+            shared.incoming_reqs.store(0, Ordering::Release);
             for req in inc.drain(..) {
                 scheduler.enqueue(req);
             }
@@ -74,159 +81,221 @@ pub(super) fn pp_coordinator_loop(
 
         let ScheduledWork::Standard(scheduled) = work else {
             error!("MTP round scheduled unexpectedly on PP coordinator");
+            failed = true;
             break;
         };
 
-        let graph_bucket =
-            if scheduled.input.is_pure_decode && scheduled.input.max_kv_len <= graph_max_kv_len {
+        let make_wire = |scheduled: &ScheduledStep| {
+            let graph_bucket = if scheduled.input.is_pure_decode
+                && scheduled.input.max_kv_len <= graph_max_kv_len
+            {
                 let b = scheduled.input.num_seqs as usize;
                 captured_buckets.iter().copied().find(|&cap| cap >= b)
             } else {
                 None
             };
 
-        let temperatures: Vec<f32> = scheduled
-            .seqs
-            .iter()
-            .map(|s| s.sampling.temperature)
-            .collect();
-        let top_ps: Vec<f32> = scheduled.seqs.iter().map(|s| s.sampling.top_p).collect();
-        let top_ks: Vec<i32> = scheduled.seqs.iter().map(|s| s.sampling.top_k).collect();
-        let min_ps: Vec<f32> = scheduled.seqs.iter().map(|s| s.sampling.min_p).collect();
-        let repetition_penalties: Vec<f32> = scheduled
-            .seqs
-            .iter()
-            .map(|s| s.sampling.repetition_penalty)
-            .collect();
-        let presence_penalties: Vec<f32> = scheduled
-            .seqs
-            .iter()
-            .map(|s| s.sampling.presence_penalty)
-            .collect();
-        let frequency_penalties: Vec<f32> = scheduled
-            .seqs
-            .iter()
-            .map(|s| s.sampling.frequency_penalty)
-            .collect();
-        let all_greedy = scheduled.seqs.iter().all(|s| s.sampling.is_greedy());
-        let seeds = scheduled.seqs.iter().map(|s| s.seed).collect();
-
-        let any_logit_bias = scheduled
-            .seqs
-            .iter()
-            .any(|s| s.produces_output && !s.sampling.logit_bias.is_empty());
-        let logit_bias = if any_logit_bias {
-            scheduled
+            let temperatures: Vec<f32> = scheduled
                 .seqs
                 .iter()
-                .map(|s| {
-                    if s.produces_output {
-                        s.sampling.logit_bias.clone()
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                .map(|s| s.sampling.temperature)
+                .collect();
+            let top_ps: Vec<f32> = scheduled.seqs.iter().map(|s| s.sampling.top_p).collect();
+            let top_ks: Vec<i32> = scheduled.seqs.iter().map(|s| s.sampling.top_k).collect();
+            let min_ps: Vec<f32> = scheduled.seqs.iter().map(|s| s.sampling.min_p).collect();
+            let repetition_penalties: Vec<f32> = scheduled
+                .seqs
+                .iter()
+                .map(|s| s.sampling.repetition_penalty)
+                .collect();
+            let presence_penalties: Vec<f32> = scheduled
+                .seqs
+                .iter()
+                .map(|s| s.sampling.presence_penalty)
+                .collect();
+            let frequency_penalties: Vec<f32> = scheduled
+                .seqs
+                .iter()
+                .map(|s| s.sampling.frequency_penalty)
+                .collect();
+            let all_greedy = scheduled.seqs.iter().all(|s| s.sampling.is_greedy());
+            let seeds = scheduled.seqs.iter().map(|s| s.seed).collect();
 
-        let any_token_mask_provider = scheduled.seqs.iter().any(|s| s.token_mask.is_some());
-        let token_mask_bitmasks = if any_token_mask_provider {
-            let mut any_active = false;
-            let mut masks = Vec::with_capacity(scheduled.seqs.len());
-            for s in &scheduled.seqs {
-                if s.produces_output
-                    && let Some(ref provider) = s.token_mask
-                    && let Some(bits) =
-                        provider.allowed_token_bitmask(&s.generated_prefix, vocab_size)
-                {
-                    any_active = true;
-                    masks.push(Some(bits));
-                } else {
-                    masks.push(None);
+            let any_logit_bias = scheduled
+                .seqs
+                .iter()
+                .any(|s| s.produces_output && !s.sampling.logit_bias.is_empty());
+            let logit_bias = if any_logit_bias {
+                scheduled
+                    .seqs
+                    .iter()
+                    .map(|s| {
+                        if s.produces_output {
+                            s.sampling.logit_bias.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let any_token_mask_provider = scheduled.seqs.iter().any(|s| s.token_mask.is_some());
+            let token_mask_bitmasks = if any_token_mask_provider {
+                let mut any_active = false;
+                let mut masks = Vec::with_capacity(scheduled.seqs.len());
+                for s in &scheduled.seqs {
+                    if s.produces_output
+                        && let Some(ref provider) = s.token_mask
+                        && let Some(bits) =
+                            provider.allowed_token_bitmask(&s.generated_prefix, vocab_size)
+                    {
+                        any_active = true;
+                        masks.push(Some(bits));
+                    } else {
+                        masks.push(None);
+                    }
                 }
+                if any_active { masks } else { Vec::new() }
+            } else {
+                Vec::new()
+            };
+
+            let any_logprobs = scheduled
+                .seqs
+                .iter()
+                .any(|s| s.produces_output && (s.sampling.logprobs || s.sampling.top_logprobs > 0));
+            let (want_logprobs, top_logprobs) = if any_logprobs {
+                let want = scheduled
+                    .seqs
+                    .iter()
+                    .map(|s| {
+                        s.produces_output && (s.sampling.logprobs || s.sampling.top_logprobs > 0)
+                    })
+                    .collect();
+                let tops = scheduled
+                    .seqs
+                    .iter()
+                    .map(|s| {
+                        if s.produces_output {
+                            s.sampling.top_logprobs
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                (want, tops)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let allow_dspark = !any_token_mask_provider && !any_logprobs;
+
+            let wire = PpStepWire {
+                input: scheduled.input.clone(),
+                restore_gdn_copies: scheduled.restore_gdn_copies.clone(),
+                save_gdn_copies: scheduled.save_gdn_copies.clone(),
+                graph_bucket,
+                temperatures,
+                top_ps,
+                top_ks,
+                min_ps,
+                repetition_penalties,
+                presence_penalties,
+                frequency_penalties,
+                penalty_csr: scheduled.penalty_csr.clone(),
+                logit_bias,
+                token_mask_bitmasks,
+                want_logprobs,
+                top_logprobs,
+                all_greedy,
+                seeds,
+                step_offset: 0,
             }
-            if any_active { masks } else { Vec::new() }
-        } else {
-            Vec::new()
+            .for_output_rows(scheduled.seqs.iter().map(|s| s.produces_output));
+            (wire, allow_dspark)
         };
 
-        let any_logprobs = scheduled
-            .seqs
-            .iter()
-            .any(|s| s.produces_output && (s.sampling.logprobs || s.sampling.top_logprobs > 0));
-        let (want_logprobs, top_logprobs) = if any_logprobs {
-            let want = scheduled
-                .seqs
-                .iter()
-                .map(|s| s.produces_output && (s.sampling.logprobs || s.sampling.top_logprobs > 0))
-                .collect();
-            let tops = scheduled
-                .seqs
-                .iter()
-                .map(|s| {
-                    if s.produces_output {
-                        s.sampling.top_logprobs
-                    } else {
-                        0
+        if pp_coord.can_stream_prompt() && scheduler.pp_can_look_ahead(&scheduled) {
+            let result = pp_coord.stream_prefill(
+                scheduled,
+                &mut scheduler,
+                |step| make_wire(step).0,
+                || {
+                    shared.shutdown.load(Ordering::Acquire)
+                        || shared.has_incoming.load(Ordering::Acquire)
+                },
+                |sched, tokens, seconds| {
+                    total_prompt_tokens += tokens as u64;
+                    if seconds > 0.0 {
+                        last_prefill_tps = tokens as f64 / seconds;
                     }
-                })
-                .collect();
-            (want, tops)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+                    update_stats(
+                        &shared,
+                        sched,
+                        total_prompt_tokens,
+                        total_completion_tokens,
+                        last_prefill_tps,
+                        last_decode_tps,
+                        mtp_steps,
+                        mtp_rounds,
+                        mtp_accepted_tokens,
+                        &spec_telemetry,
+                        true,
+                    );
+                },
+            );
+            if let Err(e) = result {
+                error!(error = %e, "PP streaming prefill failed");
+                failed = true;
+                break;
+            }
+            continue;
+        }
 
-        let allow_dspark = !any_token_mask_provider && !any_logprobs;
-
-        let wire = Arc::new(PpStepWire {
-            input: scheduled.input.clone(),
-            graph_bucket,
-            temperatures,
-            top_ps,
-            top_ks,
-            min_ps,
-            repetition_penalties,
-            presence_penalties,
-            frequency_penalties,
-            logit_bias,
-            token_mask_bitmasks,
-            want_logprobs,
-            top_logprobs,
-            all_greedy,
-            seeds,
-            step_offset: 0,
-        });
-
+        let (wire, allow_dspark) = make_wire(&scheduled);
         let t_step = Instant::now();
         let PpStepResult {
             accepted_per_seq,
             logprobs,
-            is_dspark_round,
-        } = match pp_coord.execute_step_multi(wire, allow_dspark) {
+            draft_widths,
+        } = match pp_coord.execute_step_multi(wire, allow_dspark, &scheduled, &scheduler) {
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
+                failed = true;
                 break;
             }
         };
         let step_s = t_step.elapsed().as_secs_f64();
 
+        let is_dspark_round = draft_widths.iter().any(|&width| width > 0);
         let has_multi_token = is_dspark_round || accepted_per_seq.iter().any(|v| v.len() > 1);
         let commit_stats = if scheduled.input.is_pure_decode && has_multi_token {
             let cs = scheduler.commit_pp_spec_step(
                 &scheduled,
                 &accepted_per_seq,
-                is_dspark_round,
+                &draft_widths,
+                logprobs.as_deref(),
                 &tokenizer,
             );
             if is_dspark_round {
                 mtp_rounds += cs.mtp_rounds as u64;
                 mtp_accepted_tokens += cs.mtp_accepted_tokens as u64;
+                // A physical PP batch may contain multiple producing K values.
+                // Count its wall time once; don't invent a uniform batch width.
+                let mut widths = draft_widths.iter().copied().filter(|&k| k > 0);
+                let first = widths.next().unwrap_or(0);
+                let uniform = widths.all(|k| k == first);
+                if !uniform {
+                    for &k in draft_widths.iter().filter(|&&k| k > 0) {
+                        spec_telemetry.rounds_by_k[k - 1] += 1;
+                    }
+                }
                 spec_telemetry.record_spec_batch(
-                    scheduled.seqs.len(),
-                    mtp_steps,
+                    cs.mtp_rounds,
+                    if uniform { first } else { 0 },
                     cs.mtp_rounds,
                     cs.mtp_draft_proposed,
                     cs.mtp_draft_accepted,
@@ -301,5 +370,26 @@ pub(super) fn pp_coordinator_loop(
         );
     }
 
-    pp_coord.shutdown();
+    // Withdraw readiness and close all request channels *before* joining
+    // workers. A failed step is not a clean Stop or a drainable verify queue.
+    exit_guard.mark_exited_and_drain();
+    scheduler.abort_all_requests();
+    update_stats(
+        &shared,
+        &scheduler,
+        total_prompt_tokens,
+        total_completion_tokens,
+        last_prefill_tps,
+        last_decode_tps,
+        mtp_steps,
+        mtp_rounds,
+        mtp_accepted_tokens,
+        &spec_telemetry,
+        true,
+    );
+    if failed {
+        pp_coord.abort();
+    } else {
+        pp_coord.shutdown();
+    }
 }

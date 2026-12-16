@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Safe wrappers for MoE routers, fused/skinny FP8 MoE, and MXFP4 QPN MoE ops.
+// 1Cat-vLLM 2.0.0 — Safe wrappers for MoE routers and routed expert kernels.
 
 use anyhow::Result;
 use onecat_sys::ffi::{
@@ -13,9 +13,9 @@ use onecat_sys::{Session, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeNvfp4GroupedDesc,
-    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeSkinnyNvfp4W2Desc,
-    OnecatMoeSkinnyNvfp4W13Desc,
+    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeExl3ForwardDesc,
+    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
+    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
 };
 
 // ============================================================================
@@ -291,6 +291,13 @@ pub fn moe_mxfp4_qpn_forward_overlap_fp32(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_mxfp4_qpn_forward_overlap_fp32(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// The kernel joins the optional shared stream before reducing into `output_fp32`.
+#[inline]
+pub fn moe_exl3_forward_fp32(desc: &OnecatMoeExl3ForwardDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_forward_fp32(desc, stream) })?;
     Ok(())
 }
 

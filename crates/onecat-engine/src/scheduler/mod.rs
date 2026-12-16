@@ -12,6 +12,7 @@ pub(crate) mod hybrid_checkpoint;
 mod lane;
 mod lane_demote;
 mod policy;
+mod pp_lookahead;
 mod prefix;
 mod spec_cost;
 mod vision_prefix;
@@ -225,6 +226,10 @@ pub struct ContinuousScheduler {
     pub(super) uses_physical_kv_positions: bool,
     pub(super) supports_dynamic_k: bool,
     pub(super) uses_ngram_prefix_seed: bool,
+    /// Uncached tail needed to reconstruct a drafter context not in Radix KV.
+    pub(super) prefix_replay_tokens: usize,
+    /// Active MLA rings and prefix snapshots have separate slot namespaces.
+    pub(super) pp_mla_windows: bool,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
@@ -290,6 +295,8 @@ impl ContinuousScheduler {
             uses_physical_kv_positions: false,
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
+            prefix_replay_tokens: 1,
+            pp_mla_windows: false,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
@@ -330,6 +337,20 @@ impl ContinuousScheduler {
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
         self
+    }
+
+    pub(crate) fn with_prefix_replay(mut self, tokens: usize) -> Self {
+        self.prefix_replay_tokens = tokens.max(1);
+        self
+    }
+
+    /// The KV lookup and sparse checkpoint APIs already reserve one token for logits.
+    pub(super) fn prefix_search_len(&self, len: usize) -> usize {
+        len.saturating_sub(self.prefix_replay_tokens - 1)
+    }
+
+    pub(super) fn reusable_prompt_blocks(&self, len: usize) -> usize {
+        self.prefix_search_len(len).saturating_sub(1) / self.kv_pool.block_size().max(1)
     }
 
     /// Enables cached prompt-history seeding for model-free N-gram lookup drafters on prefix hits.
@@ -481,6 +502,42 @@ impl ContinuousScheduler {
             .iter()
             .find(|s| s.req.id == seq_id)
             .map(|s| s.generated_tokens.len())
+    }
+
+    /// Called after building a prefill step but before commit. The last window
+    /// is measured from the *end* of this chunk, not prompt_processed alone.
+    pub(crate) fn pp_prompt_tail_visible(&self, meta: &ScheduledSeqMeta) -> bool {
+        const WINDOW: usize = onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
+        self.running
+            .iter()
+            .find(|s| s.req.id == meta.seq_id)
+            .is_none_or(|s| {
+                s.req
+                    .prompt_tokens
+                    .len()
+                    .saturating_sub(s.prompt_processed + meta.chunk_tokens)
+                    < WINDOW
+            })
+    }
+
+    /// Cross-round speculation cannot run detokenization ahead of the scheduler.
+    /// Keep ordinary verification enabled even when prelaunch would be unsafe.
+    pub(crate) fn pp_may_continue(&self, meta: &ScheduledSeqMeta, accepted: &[i32]) -> bool {
+        if meta.cancel.is_cancelled()
+            || !meta.sampling.stop_strings.is_empty()
+            || accepted
+                .iter()
+                .any(|t| self.eos_token_ids.contains(t) || meta.sampling.stop_token_ids.contains(t))
+        {
+            return false;
+        }
+        self.running
+            .iter()
+            .find(|s| s.req.id == meta.seq_id)
+            .is_some_and(|seq| {
+                seq.generated_tokens.len() + accepted.len() < meta.sampling.max_tokens
+                    && seq.all_tokens.len() + accepted.len() < self.max_context
+            })
     }
 
     #[inline]
@@ -700,3 +757,6 @@ mod ngram_seed_tests;
 #[cfg(test)]
 #[path = "hybrid_checkpoint_tests.rs"]
 mod hybrid_checkpoint_tests;
+
+#[cfg(test)]
+mod pp_window_tests;

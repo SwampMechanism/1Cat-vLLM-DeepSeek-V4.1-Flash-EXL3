@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use onecat_engine::EngineStats;
+use onecat_engine::{EngineStats, RollingThroughput};
 
 /// Endpoint category for per-route request counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,22 +469,22 @@ pub fn render_prometheus_with_serve(
          # HELP onecat_generation_tokens_total Cumulative post-first-token decode-phase tokens executed in engine decode/MTP steps (excludes the prefill-emitted first token per choice; matches decode TPS numerator and counts committed GPU decode steps before cancel or timeout).\n\
          # TYPE onecat_generation_tokens_total counter\n\
          onecat_generation_tokens_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_prefill_tokens_per_second Last measured prefill throughput.\n\
+         # HELP onecat_prefill_tokens_per_second Uncached engine tokens/s during the last nonempty prefill step or lane chunk; held while idle, not a rolling wall rate.\n\
          # TYPE onecat_prefill_tokens_per_second gauge\n\
          onecat_prefill_tokens_per_second{{model=\"{escaped}\"}} {:.2}\n\
-         # HELP onecat_decode_tokens_per_second Last measured decode throughput.\n\
+         # HELP onecat_decode_tokens_per_second Engine tokens/s during the last nonempty decode or speculative step; excludes prefill first tokens, held while idle, not a rolling wall rate.\n\
          # TYPE onecat_decode_tokens_per_second gauge\n\
          onecat_decode_tokens_per_second{{model=\"{escaped}\"}} {:.2}\n\
          # HELP onecat_spec_decode_mtp_steps Configured speculative draft steps.\n\
          # TYPE onecat_spec_decode_mtp_steps gauge\n\
          onecat_spec_decode_mtp_steps{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_spec_decode_rounds_total Cumulative speculative verification rounds.\n\
+         # HELP onecat_spec_decode_rounds_total Cumulative speculative sequence-rounds, not physical batch rounds.\n\
          # TYPE onecat_spec_decode_rounds_total counter\n\
          onecat_spec_decode_rounds_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_spec_decode_accepted_tokens_total Cumulative accepted speculative tokens.\n\
+         # HELP onecat_spec_decode_accepted_tokens_total Cumulative speculative output tokens delivered after trimming, including bonus or correction tokens.\n\
          # TYPE onecat_spec_decode_accepted_tokens_total counter\n\
          onecat_spec_decode_accepted_tokens_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_spec_decode_avg_accept_length Mean accepted tokens per speculative round.\n\
+         # HELP onecat_spec_decode_avg_accept_length Lifetime mean delivered tokens per speculative sequence-round.\n\
          # TYPE onecat_spec_decode_avg_accept_length gauge\n\
          onecat_spec_decode_avg_accept_length{{model=\"{escaped}\"}} {:.4}\n\
          # HELP onecat_prefix_cache_hit_ratio Engine KV+GDN prefix cache token hit ratio [0..1].\n\
@@ -519,6 +519,47 @@ pub fn render_prometheus_with_serve(
         stats.prefix_cache_hit_tokens,
         stats.prefix_cache_hits,
         stats.prefix_cache_lookups,
+    );
+
+    let r = &stats.rolling;
+    let _ = writeln!(
+        out,
+        "# HELP onecat_rolling_window_seconds Target wall window for rolling engine gauges.\n\
+         # TYPE onecat_rolling_window_seconds gauge\n\
+         onecat_rolling_window_seconds{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_rolling_coverage_seconds Wall seconds since engine readiness capped at the rolling window, including idle time.\n\
+         # TYPE onecat_rolling_coverage_seconds gauge\n\
+         onecat_rolling_coverage_seconds{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_prefill_tokens_per_second Committed uncached engine prefill tokens per wall second over rolling coverage, including idle time.\n\
+         # TYPE onecat_rolling_prefill_tokens_per_second gauge\n\
+         onecat_rolling_prefill_tokens_per_second{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_decode_tokens_per_second Committed engine decode tokens (regular and speculative, excluding prefill first tokens) per wall second over rolling coverage, including idle time.\n\
+         # TYPE onecat_rolling_decode_tokens_per_second gauge\n\
+         onecat_rolling_decode_tokens_per_second{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_spec_batch_rounds Physical speculative batch rounds in the rolling window.\n\
+         # TYPE onecat_rolling_spec_batch_rounds gauge\n\
+         onecat_rolling_spec_batch_rounds{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_rolling_spec_seq_rounds Speculative sequence-rounds in the rolling window.\n\
+         # TYPE onecat_rolling_spec_seq_rounds gauge\n\
+         onecat_rolling_spec_seq_rounds{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_rolling_spec_ms_per_batch_round Rolling mean coordinator wall milliseconds per speculative batch round, excluding idle and prefill; zero without rounds.\n\
+         # TYPE onecat_rolling_spec_ms_per_batch_round gauge\n\
+         onecat_rolling_spec_ms_per_batch_round{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_spec_tokens_per_batch_round Rolling mean speculative output tokens delivered after trimming across all sequences per batch round; zero without rounds.\n\
+         # TYPE onecat_rolling_spec_tokens_per_batch_round gauge\n\
+         onecat_rolling_spec_tokens_per_batch_round{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_spec_tokens_per_seq_round Rolling mean speculative output tokens delivered after trimming per sequence-round; zero without rounds.\n\
+         # TYPE onecat_rolling_spec_tokens_per_seq_round gauge\n\
+         onecat_rolling_spec_tokens_per_seq_round{{model=\"{escaped}\"}} {:.6}",
+        RollingThroughput::WINDOW_SECONDS,
+        r.coverage_seconds,
+        r.prefill_tps,
+        r.decode_tps,
+        r.spec_batch_rounds,
+        r.spec_seq_rounds,
+        r.spec_ms_per_batch_round,
+        r.spec_tokens_per_batch_round,
+        r.spec_tokens_per_seq_round,
     );
 
     let (serve_l2_hits, serve_l2_evicts, hicache_l2_bytes) = serve.map_or((0, 0, 0), |m| {

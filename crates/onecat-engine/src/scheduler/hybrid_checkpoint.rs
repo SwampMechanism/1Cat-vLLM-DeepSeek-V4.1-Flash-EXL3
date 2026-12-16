@@ -197,6 +197,19 @@ pub(crate) fn touch_resident_ancestors(
 }
 
 impl ContinuousScheduler {
+    /// Each PP rank owns a separate snapshot bank, not an extension of its active rings.
+    /// Reuse the hybrid cache's reservations, pin lifetimes and post-forward publication.
+    pub(crate) fn with_pp_mla_windows(mut self, slots: usize) -> Self {
+        self.pp_mla_windows = true;
+        self.prefill_chunk = self.prefill_chunk.max(2);
+        self.allow_prefix_reuse &= slots > 0;
+        self.with_hybrid_prefix_cache(0, slots)
+            .with_sparse_checkpoint_policy(
+                SparseCheckpointPolicy::sparse_default()
+                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+            )
+    }
+
     pub(super) fn plan_hybrid_checkpoints(
         &self,
         prompt_len: usize,
@@ -220,8 +233,9 @@ impl ContinuousScheduler {
         } else {
             observed_docs.clamp(1, cap.max(1))
         };
+        // Plan *all* tiers against the usable prefix, including the terminal endpoint.
         plan_multiscale_boundaries_with_tiers(
-            prompt_len,
+            self.prefix_search_len(prompt_len),
             bs,
             cached_tokens,
             split_boundaries,
@@ -237,16 +251,21 @@ impl ContinuousScheduler {
     pub(super) fn choose_prefill_chunk(
         &self,
         seq_idx: usize,
+        start: usize,
         left: usize,
         remaining_budget: usize,
     ) -> usize {
         let mut chunk = left.min(remaining_budget);
+        // Only the final prompt tail may leave a partial C2 pair for decode. A prior
+        // odd-length row can leave a single token of budget; defer this row then.
+        if self.pp_mla_windows && chunk < left {
+            chunk -= chunk % 2;
+        }
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
         let bs = self.kv_pool.block_size();
         let seq = &self.running[seq_idx];
-        let start = seq.prompt_processed;
         let planned_end = start + chunk;
 
         for &target in &seq.checkpoint_targets {

@@ -254,16 +254,66 @@ fn opt_usize(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
+// A 1214 backbone advertises its embedded DSpark configuration in text_config.
+// This is not a standalone DSpark checkpoint, even when no EXL3 plan is present.
+fn is_v41_backbone(root: &Value) -> bool {
+    let text = root.get("text_config").unwrap_or(root);
+    let arch = root["architectures"]
+        .get(0)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mt = text
+        .get("model_type")
+        .or_else(|| root.get("model_type"))
+        .and_then(Value::as_str);
+    !arch.to_ascii_lowercase().contains("dspark")
+        && (arch.eq_ignore_ascii_case("DeepseekV41ForCausalLM")
+            || matches!(mt, Some("deepseek_v41" | "deepseek_v41_text")))
+        && (root.get("text_config").is_some() || text.get("n_routed_experts").is_some())
+}
+
+pub(super) fn v41_cache_source(dir: &Path) -> Result<bool> {
+    let cfg = dir.join("config.json");
+    if !cfg.is_file() {
+        return Ok(false);
+    }
+    Ok(is_v41_backbone(&serde_json::from_slice(&fs::read(cfg)?)?))
+}
+
+// Cache lookup checks the stage ranks, not a nested draft. Never accept a
+// sibling as evidence: it may belong to another checkpoint or generation.
+pub(super) fn v41_draft_current(dir: &Path, tp: usize) -> bool {
+    if !dir.join("stage_info.json").is_file() {
+        return false;
+    }
+    match crate::is_exl3_stage(dir) {
+        Ok(true) => crate::paired_dspark_dir(dir, None, tp).is_ok_and(|draft| {
+            draft.join("config.json").is_file()
+                && crate::WeightArena::validate_pack(&draft, tp, 1, 0).is_ok()
+        }),
+        Ok(false) => true, // Stock MXFP4 retains its legacy path.
+        Err(_) => false,
+    }
+}
+
 pub(super) fn dispatch_specialized_family(
     cfg_dir: &Path,
     out_dir: &Path,
     opts: &HfPackOptions,
 ) -> Result<Option<PackSummary>> {
     let cfg_path = cfg_dir.join("config.json");
+    let has_plan = crate::pack_dsv41_exl3::plan_bytes(cfg_dir)?.is_some();
     if !cfg_path.is_file() {
+        if has_plan {
+            bail!("EXL3 requires a DeepSeek-V4.1 config.json");
+        }
         return Ok(None);
     }
     let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+    let backbone = is_v41_backbone(&root);
+    if has_plan && !backbone {
+        bail!("exl3_moe_plan.json requires a DeepSeek-V4.1 backbone config");
+    }
     let text = root.get("text_config").unwrap_or(&root);
     let arch = root
         .get("architectures")
@@ -281,9 +331,10 @@ pub(super) fn dispatch_specialized_family(
     let num_experts = opt_usize(text, "num_experts")
         .or_else(|| opt_usize(text, "n_routed_experts"))
         .unwrap_or(0);
-    if root.get("dspark_n_routed_experts").is_some()
-        || text.get("dspark_n_routed_experts").is_some()
-        || arch.contains("dspark")
+    if !backbone
+        && (root.get("dspark_n_routed_experts").is_some()
+            || text.get("dspark_n_routed_experts").is_some()
+            || arch.contains("dspark"))
     {
         let ds_opts = DsparkPackOptions {
             tp_size: opts.tp_size,

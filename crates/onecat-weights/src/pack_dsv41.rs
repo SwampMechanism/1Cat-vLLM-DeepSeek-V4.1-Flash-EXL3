@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Pure-Rust parallel streaming per-PP-stage `.1cw` v1 packer for DeepSeek-V4.1
-// (FP8 block-32 UE8M0->FP32 MLA + 4-stream mHC + compressor/indexer + 384 MXFP4 experts +
+// (FP8 block-32 UE8M0->FP32 MLA + 4-stream mHC + compressor/indexer + MXFP4 or EXL3 experts +
 // optional DSpark5 3-layer speculative drafter with BF16 Markov transition head).
 
 use std::fs;
@@ -13,6 +13,8 @@ use tracing::info;
 
 use crate::auto_pack::PackSummary;
 pub use crate::pack_dsv41_dspark::pack_deepseek_v41_dspark;
+use crate::pack_dsv41_dspark::{SIDECAR, StageDraft};
+use crate::pack_dsv41_exl3::Plan as Exl3Plan;
 use crate::pack_dsv41_layers::{
     Fp8Mode, PreparedRepEntry, PreparedShardedEntry, emit_mxfp4_experts_streaming, emit_rep_bytes,
     emit_rep_fp16, finalize_and_verify, prepare_rep_fp8_linear_entries, prepare_rep_fp16_entry,
@@ -104,7 +106,10 @@ pub fn resolve_pp_partition(
                 counts.len()
             );
         }
-        let total: usize = counts.iter().sum();
+        let total = counts
+            .iter()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n))
+            .context("--layer-split total overflow")?;
         if total != num_layers {
             bail!("--layer-split '{raw}' sums to {total}, expected num_layers={num_layers}");
         }
@@ -326,6 +331,28 @@ pub fn pack_deepseek_v41_stage(
     out_dir: &Path,
     opts: &Dsv41PackOptions,
 ) -> Result<PackSummary> {
+    pack_stage(model_dir, out_dir, opts, false)
+}
+
+/// Explicit A/B pack only. Select whole routed experts without rewriting the
+/// checkpoint's precision plan or invalidating the normal TP auto-pack cache.
+pub fn pack_deepseek_v41_exl3_ep(
+    model_dir: &Path,
+    out_dir: &Path,
+    opts: &Dsv41PackOptions,
+) -> Result<PackSummary> {
+    if opts.tp_size < 2 {
+        bail!("EXL3 expert placement requires at least two ranks");
+    }
+    pack_stage(model_dir, out_dir, opts, true)
+}
+
+fn pack_stage(
+    model_dir: &Path,
+    out_dir: &Path,
+    opts: &Dsv41PackOptions,
+    force_ep: bool,
+) -> Result<PackSummary> {
     let t0 = Instant::now();
     fs::create_dir_all(out_dir)?;
     let cfg_raw = fs::read_to_string(model_dir.join("config.json"))
@@ -374,7 +401,35 @@ pub fn pack_deepseek_v41_stage(
         "packing DeepSeek-V4.1 PP stage to .1cw in parallel pure Rust"
     );
 
-    let store = RawSafetensorsStore::open(model_dir)?;
+    let (store, mut exl3) = Exl3Plan::open(model_dir, text, start_layer..end_layer)?;
+    let mut draft = None;
+    let _output = if let Some(plan) = &mut exl3 {
+        plan.ep |= force_ep;
+        if num_layers == 40 && pp == 2 && pp_counts[0] > 20 {
+            bail!("EXL3 PP2 must keep layer 20 and all candidate consumers on the same stage");
+        }
+        if is_last && !is_first {
+            // Plan::open has already checked the full 1214 schedule and backbone headers.
+            let flash = num_layers == 40 && text["hidden_size"] == 5120;
+            draft = StageDraft::prepare(model_dir, &cfg_root, &store, opts, flash)?;
+        }
+        let stage_bytes = plan
+            .disk_budget(&store, opts, start_layer..end_layer)?
+            .saturating_add(draft.as_ref().map_or(0, |d| d.disk_bytes));
+        let guard = crate::pack_dsv41_exl3::reserve_output(out_dir, stage_bytes)?;
+        info!(
+            stage_bytes,
+            ep = plan.ep,
+            "packing EXL3 MUL1 routed experts; shared experts remain FP8"
+        );
+        Some(guard)
+    } else {
+        if force_ep {
+            bail!("--exl3-ep requires routed EXL3 MUL1 banks, not a stock checkpoint");
+        }
+        crate::PackCache::new(out_dir).check_disk_space(model_dir)?;
+        None
+    };
     let mut writers: Vec<StreamingOnecwWriter> = (0..tp)
         .map(|r| {
             StreamingOnecwWriter::create(
@@ -458,12 +513,17 @@ pub fn pack_deepseek_v41_stage(
         w.finish_replicated_phase()?;
     }
 
-    // Phase 2: TP-sharded tensors (parallel attention/shared-expert prep + pipelined MXFP4 batches)
+    // Phase 2: TP-sharded attention/shared experts + pipelined routed experts.
     for l in start_layer..end_layer {
         let lp = format!("layers.{l}");
         let entries = prepare_v41_non_expert_sharded_layer(&store, &lp, tp)?;
         write_sharded_entries_parallel(&mut writers, &entries, opts.checksum)?;
-        emit_mxfp4_experts_streaming(&mut writers, &store, &lp, &lp, num_experts)?;
+        drop(entries);
+        if let Some(plan) = &exl3 {
+            plan.emit(&mut writers, &store, l, opts.checksum)?;
+        } else {
+            emit_mxfp4_experts_streaming(&mut writers, &store, &lp, &lp, num_experts)?;
+        }
         store.release_shard(&format!("{lp}.attn.wq_b.weight"));
         write_ranks_parallel(&mut writers, |_r, w| w.flush_data())?;
     }
@@ -475,6 +535,9 @@ pub fn pack_deepseek_v41_stage(
         let hm = store
             .meta(&hk)
             .ok_or_else(|| anyhow::anyhow!("missing head/lm_head metadata '{hk}'"))?;
+        if hm.shape.len() != 2 {
+            bail!("invalid DeepSeek-V4.1 '{hk}' shape: {:?}", hm.shape);
+        }
         if !hm.shape[0].is_multiple_of(tp) {
             bail!(
                 "DeepSeek-V4.1 '{hk}' vocab rows={} is not divisible by tp={tp}",
@@ -514,14 +577,26 @@ pub fn pack_deepseek_v41_stage(
         store.release_shard(&hk);
     }
 
+    // Finish the nested sidecar under the same reservation, before publishing stage_info.
+    let draft_summary = if let Some(draft) = draft {
+        use std::hash::{BuildHasher, RandomState};
+        let generation = RandomState::new().hash_one(std::time::SystemTime::now());
+        for writer in &mut writers {
+            writer.dspark_generation = Some(generation);
+        }
+        Some(draft.pack(out_dir, generation)?)
+    } else {
+        None
+    };
     let stats = finalize_and_verify(writers, opts.skip_verify)?;
     let copied = copy_support_files_with_compat(model_dir, out_dir)?;
     let total_disk: u64 = stats.iter().map(|s| s.file_bytes).sum();
-    let arena_bytes = stats.first().map_or(0, |s| s.arena_bytes);
+    // Rotating H128 splits and byte-balanced EP need not produce equal arenas.
+    let arena_bytes = stats.iter().map(|s| s.arena_bytes).max().unwrap_or(0);
     let replicated_bytes = stats.first().map_or(0, |s| s.replicated_bytes);
     let elapsed_s = t0.elapsed().as_secs_f64();
 
-    let stage_meta = json!({
+    let mut stage_meta = json!({
         "model_arch": arch,
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,
@@ -537,18 +612,32 @@ pub fn pack_deepseek_v41_stage(
         "pack_elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
         "copied_files": copied,
     });
+    if draft_summary.is_some() {
+        stage_meta["dspark_manifest_hashes"] = json!(crate::pack_dsv41_dspark::pair_hashes(
+            out_dir,
+            &out_dir.join(SIDECAR),
+            tp
+        )?);
+    }
+    if let Some(plan) = &exl3 {
+        stage_meta["widths_fnv64"] = json!(plan.width_hashes(&pp_counts)?);
+        stage_meta["routed_layout"] = json!(crate::EXL3_MUL1_LAYOUT);
+        stage_meta["onecat_placement"] = json!(if plan.ep { "ep" } else { "tp" });
+    }
     fs::write(
         out_dir.join("stage_info.json"),
         serde_json::to_vec_pretty(&stage_meta)?,
     )?;
 
-    // Optional paired DSpark5 sidecar packing (placed in sibling `dsv41_dspark` directory).
-    let mut has_dspark = false;
-    if let Some(ref dspark_src) = opts.dspark_dir {
+    // Only stock MXFP4 packs retain the legacy sibling convention.
+    let mut has_dspark = draft_summary.is_some();
+    if exl3.is_none()
+        && let Some(ref dspark_src) = opts.dspark_dir
+    {
         let dspark_out = out_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| out_dir.join("dsv41_dspark"), |p| p.join("dsv41_dspark"));
+            .map_or_else(|| out_dir.join(SIDECAR), |p| p.join(SIDECAR));
         pack_deepseek_v41_dspark(
             dspark_src,
             &dspark_out,
@@ -568,7 +657,8 @@ pub fn pack_deepseek_v41_stage(
         model_arch: arch,
         tp_size: tp,
         pp_size: pp,
-        total_disk_bytes: total_disk,
+        total_disk_bytes: total_disk
+            .saturating_add(draft_summary.map_or(0, |d| d.total_disk_bytes)),
         arena_bytes,
         replicated_bytes,
         elapsed_s,

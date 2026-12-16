@@ -1,27 +1,179 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 per-stage layer weight binding and SM70 QPN / QPN8 prepacking.
 
-use anyhow::Result;
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
-    OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatMoeMxfp4PrepackDesc,
+    OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_weights::WeightArena;
+use onecat_vision::deepseek_vit::DeepseekV41VisionTower;
+use onecat_weights::{SafetensorsSource, WeightArena, WeightSource, pack_ops::bytes_to_f32};
 
 use crate::LinearWeight;
 
 use super::EngramChannel;
 use super::engram::load_engram_gpu_weights;
 use super::types::{
-    CompressorWeights, DeepseekV41Layer, MhcWeights, MlaIndexerWeights, MoeWeights,
+    CompressorWeights, DSV41_IMAGE_TOKEN_ID, DeepseekV41Layer, Exl3Experts, MhcWeights,
+    MlaIndexerWeights, MoeGeometry, MoeWeights, Mxfp4Experts, QpnScales, RoutedExperts,
     dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source, dsv41_kv_source_of,
     prepack_fp8_qpn8_in_place,
 };
 
+// Never infer the sidecar width from a target layer, which may have a rotating
+// EXL3 slice. Legacy flat MXFP4 W13 has 2*I rows of H/2 bytes per expert.
+fn w13_width(
+    shape: &[i64],
+    bytes: u64,
+    layout: OnecatQuantLayout,
+    experts: i32,
+    hidden: i32,
+) -> Result<i32> {
+    let stride = u64::try_from(experts)? * u64::try_from(hidden)?;
+    let inter = if let [e, rows, ..] = *shape {
+        ensure!(
+            e == i64::from(experts) && rows > 0 && rows % 2 == 0,
+            "invalid W13 shape {shape:?} for {experts} experts"
+        );
+        i32::try_from(rows)? / 2
+    } else {
+        let width = bytes.checked_div(stride).context("invalid W13 stride")?;
+        i32::try_from(width)?
+    };
+    ensure!((1..=i32::MAX / 2).contains(&inter), "invalid W13 width");
+    if layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41 {
+        ensure!(
+            stride.checked_mul(inter as u64) == Some(bytes),
+            "invalid MXFP4 W13 byte count"
+        );
+    }
+    Ok(inter)
+}
+
+impl Mxfp4Experts {
+    pub(super) fn bind(
+        arena: &WeightArena,
+        lp: &str,
+        num_experts: i32,
+        hidden_size: i32,
+    ) -> Result<Self> {
+        let prefix = format!("{lp}.ffn.experts");
+        let (w13, ptr) = arena.get(&format!("{prefix}.w13.weight"))?;
+        let intermediate_size =
+            w13_width(&w13.shape, w13.nbytes, w13.layout, num_experts, hidden_size)
+                .with_context(|| format!("invalid {prefix}.w13.weight"))?;
+        Ok(Self {
+            w13_codes: DevicePtr::from_raw(ptr),
+            w13_scales: DevicePtr::from_raw(arena.get(&format!("{prefix}.w13.scale"))?.1),
+            w2_codes: DevicePtr::from_raw(arena.get(&format!("{prefix}.w2.weight"))?.1),
+            w2_scales: DevicePtr::from_raw(arena.get(&format!("{prefix}.w2.scale"))?.1),
+            layout: w13.layout,
+            intermediate_size,
+            qpn: None,
+        })
+    }
+
+    pub(super) fn prepack(
+        &mut self,
+        sess: &Session,
+        workspace: &DeviceBuffer,
+        num_experts: i32,
+        hidden_size: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let inter = self.intermediate_size;
+        if self.layout != OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
+            || hidden_size % 64 != 0
+            || inter % 64 != 0
+        {
+            return Ok(());
+        }
+        let bytes = usize::try_from(num_experts)? * std::mem::size_of::<f32>();
+        let qpn = QpnScales {
+            w13: sess.alloc_buffer(bytes)?,
+            w2: sess.alloc_buffer(bytes)?,
+        };
+        for (codes, scales, global, n_rows, k_cols) in [
+            (
+                self.w13_codes,
+                self.w13_scales,
+                &qpn.w13,
+                2 * inter,
+                hidden_size,
+            ),
+            (self.w2_codes, self.w2_scales, &qpn.w2, hidden_size, inter),
+        ] {
+            ops_moe::moe_mxfp4_qpn_prepack(
+                sess,
+                &OnecatMoeMxfp4PrepackDesc {
+                    codes_inout: DeviceMutPtr::from_raw_u64(codes.as_u64()).as_mut_ptr(),
+                    scales_inout: DeviceMutPtr::from_raw_u64(scales.as_u64()).as_mut_ptr(),
+                    gscales_out: DeviceMutPtr::from_buf(global).as_typed_mut_ptr::<f32>(),
+                    workspace: workspace.as_mut_ptr(),
+                    workspace_bytes: workspace.len(),
+                    num_experts,
+                    n_rows,
+                    k_cols,
+                },
+                stream,
+            )?;
+        }
+        self.qpn = Some(qpn);
+        Ok(())
+    }
+}
+
+const REQUIRE_VISION: &str = ".require-dsv41-vision";
+
+// A packed bias is replicated like the text gate. Older EXL3 arenas need a
+// rank-owned FP32 copy from the same safetensors source as the native ViT.
+fn bind_bias_vl(
+    sess: &Session,
+    arena: &WeightArena,
+    source: Option<&SafetensorsSource>,
+    name: &str,
+    experts: i32,
+    owned: &mut Vec<DeviceBuffer>,
+    stream: OnecatStream,
+) -> Result<Option<DevicePtr>> {
+    if let Some((meta, ptr)) = arena.get_opt(name) {
+        ensure!(
+            meta.dtype == OnecatDtype::ONECAT_DTYPE_FP32
+                && meta.shape == [i64::from(experts)]
+                && meta.nbytes == experts as u64 * 4,
+            "invalid packed {name}: expected FP32 [{experts}]"
+        );
+        return Ok(Some(DevicePtr::from_raw(ptr)));
+    }
+    let Some(sf) = source else {
+        return Ok(None);
+    };
+    let Some(meta) = sf.meta(name) else {
+        return Ok(None);
+    };
+    ensure!(
+        meta.shape == [experts as usize],
+        "invalid {name}: expected [{experts}], got {:?}",
+        meta.shape
+    );
+    let bytes = bytes_to_f32(meta.dtype, &sf.read_tensor_vec(name)?)
+        .with_context(|| format!("cannot convert {name} to FP32"))?;
+    ensure!(bytes.len() == experts as usize * 4, "invalid {name} size");
+    let buf = sess.alloc_buffer(bytes.len())?;
+    buf.copy_from_host_slice(&bytes, stream)?;
+    let ptr = DevicePtr::from_buf(&buf);
+    owned.push(buf);
+    Ok(Some(ptr))
+}
+
 pub(super) struct BoundStageLayers {
     pub(super) layers: Vec<DeepseekV41Layer>,
+    pub(super) owned_bias_vl: Vec<DeviceBuffer>,
+    pub(super) dsv41_vision: Option<Box<DeepseekV41VisionTower>>,
     pub(super) num_c2_states: usize,
     pub(super) local_idx_heads: i32,
     pub(super) idx_dim: i32,
@@ -31,18 +183,46 @@ pub(super) struct BoundStageLayers {
 pub(super) fn bind_stage_layers(
     sess: &Session,
     arena: &WeightArena,
+    model_dir: &Path,
+    pp_stage: usize,
     start_layer: usize,
     end_layer: usize,
     rank: usize,
     tp_size: usize,
-    hidden_size: i32,
-    num_experts: i32,
-    moe_inter_local: i32,
+    geometry: MoeGeometry,
     engram_channels: &[EngramChannel],
     comp_cache_ratios: &mut Vec<i32>,
     kv_source_to_slot: &mut Vec<(usize, usize)>,
     stream: OnecatStream,
 ) -> Result<BoundStageLayers> {
+    let hidden_size = geometry.hidden_size;
+    let num_experts = geometry.num_experts;
+    let require_vision = !model_dir.as_os_str().is_empty()
+        && model_dir
+            .join(REQUIRE_VISION)
+            .try_exists()
+            .with_context(|| format!("cannot check {REQUIRE_VISION} in {}", model_dir.display()))?;
+    ensure!(
+        !require_vision
+            || ((pp_stage == 0) == (start_layer == 0)
+                && (start_layer == 0) == arena.has("embed_tokens.weight")),
+        "{REQUIRE_VISION}: PP0 must own layer 0 and embed_tokens.weight (stage {pp_stage})"
+    );
+    let mut owned_bias_vl = Vec::new();
+    let source = if model_dir.is_dir()
+        && (start_layer..end_layer).any(|l| !arena.has(&format!("layers.{l}.ffn.gate.bias_vl")))
+    {
+        match SafetensorsSource::open(model_dir) {
+            Ok(sf) => Some(sf),
+            Err(e) if require_vision => anyhow::bail!(
+                "{REQUIRE_VISION}: PP{pp_stage} cannot load gate.bias_vl from {}: {e:#}",
+                model_dir.display()
+            ),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let mut layers = Vec::with_capacity(end_layer - start_layer);
     let mut num_c2_states = 0usize;
     let mut local_idx_heads: i32 = 8;
@@ -152,38 +332,41 @@ pub(super) fn bind_stage_layers(
             None
         };
 
-        let gate_weight = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.weight"))?.1);
-        let gate_bias = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.bias"))?.1);
-        let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
-        let w13_codes = DevicePtr::from_raw(w13_codes_raw);
-        let w13_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
-        let w2_codes = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
-        let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
-        let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
-            && (hidden_size % 64) == 0
-            && (moe_inter_local % 64) == 0;
-        let w13_gscales = if can_qpn {
-            sess.alloc_buffer((num_experts as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
+        let (gate, gate_ptr) = arena.get(&format!("{lp}.ffn.gate.weight"))?;
+        let (bias, bias_ptr) = arena.get(&format!("{lp}.ffn.gate.bias"))?;
+        ensure!(
+            gate.dtype == OnecatDtype::ONECAT_DTYPE_FP16
+                && gate.shape == [i64::from(num_experts), i64::from(hidden_size)]
+                && gate.nbytes == num_experts as u64 * hidden_size as u64 * 2
+                && bias.dtype == OnecatDtype::ONECAT_DTYPE_FP32
+                && bias.shape == [i64::from(num_experts)]
+                && bias.nbytes == num_experts as u64 * 4,
+            "{lp}: expected FP16 gate [{num_experts}, {hidden_size}], FP32 bias [{num_experts}]"
+        );
+        let bias_vl_name = format!("{lp}.ffn.gate.bias_vl");
+        let gate_bias_vl = bind_bias_vl(
+            sess,
+            arena,
+            source.as_ref(),
+            &bias_vl_name,
+            num_experts,
+            &mut owned_bias_vl,
+            stream,
+        )?;
+        ensure!(
+            !require_vision || gate_bias_vl.is_some(),
+            "{REQUIRE_VISION}: PP{pp_stage} missing required {bias_vl_name} in arena and {}",
+            model_dir.display()
+        );
+        let routed = match Exl3Experts::bind(arena, &lp, l, rank, tp_size, geometry)? {
+            Some(experts) => RoutedExperts::Exl3(experts),
+            None => RoutedExperts::Mxfp4(Mxfp4Experts::bind(arena, &lp, num_experts, hidden_size)?),
         };
-        let w2_gscales = if can_qpn {
-            sess.alloc_buffer((num_experts as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-
         let moe = MoeWeights {
-            gate_weight,
-            gate_bias,
-            w13_codes,
-            w13_scales,
-            w13_gscales,
-            w2_codes,
-            w2_scales,
-            w2_gscales,
-            qpn_prepacked: can_qpn,
-            moe_layout: w13_meta.layout,
+            gate_weight: DevicePtr::from_raw(gate_ptr),
+            gate_bias: DevicePtr::from_raw(bias_ptr),
+            gate_bias_vl,
+            routed,
             shared_gate_up: LinearWeight::resolve(
                 arena,
                 &format!("{lp}.ffn.shared_experts.gate_up_proj"),
@@ -193,6 +376,14 @@ pub(super) fn bind_stage_layers(
                 &format!("{lp}.ffn.shared_experts.down_proj"),
             )?,
         };
+
+        ensure!(
+            moe.shared_gate_up.in_features() == hidden_size
+                && moe.shared_gate_up.out_features() == 2 * geometry.shared_inter_local
+                && moe.shared_down.in_features() == geometry.shared_inter_local
+                && moe.shared_down.out_features() == hidden_size,
+            "{lp}: inconsistent shared expert dimensions"
+        );
 
         layers.push(DeepseekV41Layer {
             global_id: l,
@@ -218,26 +409,53 @@ pub(super) fn bind_stage_layers(
         });
     }
 
+    // Release shard handles before the tower opens its source. All persistent
+    // vision allocations must precede the per-rank free-VRAM probe for KV.
+    drop(source);
+    let dsv41_vision = if start_layer == 0 {
+        let tower =
+            DeepseekV41VisionTower::try_load_from_model_dir(sess, model_dir, hidden_size, stream)
+                .with_context(|| {
+                format!(
+                    "loading native DeepSeek-V4.1 ViT from {}",
+                    model_dir.display()
+                )
+            })?;
+        ensure!(
+            !require_vision || tower.is_some(),
+            "{REQUIRE_VISION}: PP0 requires native DeepSeek-V4.1 ViT in {}; check config.json \
+             (vision_config) and vision.*, aligner.*, image_* safetensors",
+            model_dir.display()
+        );
+        if let Some(tower) = &tower {
+            ensure!(
+                tower.cfg.image_token_id == DSV41_IMAGE_TOKEN_ID,
+                "native ViT image_token_id {} != PP/Engram marker {DSV41_IMAGE_TOKEN_ID}",
+                tower.cfg.image_token_id
+            );
+        }
+        tower.map(Box::new)
+    } else {
+        None
+    };
     Ok(BoundStageLayers {
         layers,
+        owned_bias_vl,
+        dsv41_vision,
         num_c2_states,
         local_idx_heads,
         idx_dim,
     })
 }
 
-/// In-place GPU MXFP4 -> QPN + Dense FP8_BLOCK32 -> QPN8 Volta TensorCore prepack
-/// (zero extra persistent VRAM; ~3x faster HMMA884 for decode/verify M<=48).
-#[allow(clippy::too_many_arguments)]
+/// Prepack FP8 projections and eligible MXFP4 experts in place. EXL3 is ready as packed.
 pub(super) fn prepack_stage_weights(
     sess: &Session,
     layers: &mut [DeepseekV41Layer],
     d_workspace: &DeviceBuffer,
     local_o_groups: i32,
     o_lora_rank: i32,
-    num_experts: i32,
-    hidden_size: i32,
-    moe_inter_local: i32,
+    geometry: MoeGeometry,
     stream: OnecatStream,
 ) -> Result<usize> {
     let can_qpn8_wo_a = local_o_groups <= 1 || (o_lora_rank % 32) == 0;
@@ -296,43 +514,33 @@ pub(super) fn prepack_stage_weights(
                 qpn8_prepacked_count += 1;
             }
         }
-        if layer.moe.qpn_prepacked {
-            ops_moe::moe_mxfp4_qpn_prepack(
+        if let RoutedExperts::Mxfp4(experts) = &mut layer.moe.routed {
+            experts.prepack(
                 sess,
-                &OnecatMoeMxfp4PrepackDesc {
-                    codes_inout: DeviceMutPtr::from_raw_u64(layer.moe.w13_codes.as_u64())
-                        .as_mut_ptr(),
-                    scales_inout: DeviceMutPtr::from_raw_u64(layer.moe.w13_scales.as_u64())
-                        .as_mut_ptr(),
-                    gscales_out: DeviceMutPtr::from_buf(&layer.moe.w13_gscales)
-                        .as_typed_mut_ptr::<f32>(),
-                    workspace: d_workspace.as_mut_ptr(),
-                    workspace_bytes: d_workspace.len(),
-                    num_experts,
-                    n_rows: 2 * moe_inter_local,
-                    k_cols: hidden_size,
-                },
-                stream,
-            )?;
-            ops_moe::moe_mxfp4_qpn_prepack(
-                sess,
-                &OnecatMoeMxfp4PrepackDesc {
-                    codes_inout: DeviceMutPtr::from_raw_u64(layer.moe.w2_codes.as_u64())
-                        .as_mut_ptr(),
-                    scales_inout: DeviceMutPtr::from_raw_u64(layer.moe.w2_scales.as_u64())
-                        .as_mut_ptr(),
-                    gscales_out: DeviceMutPtr::from_buf(&layer.moe.w2_gscales)
-                        .as_typed_mut_ptr::<f32>(),
-                    workspace: d_workspace.as_mut_ptr(),
-                    workspace_bytes: d_workspace.len(),
-                    num_experts,
-                    n_rows: hidden_size,
-                    k_cols: moe_inter_local,
-                },
+                d_workspace,
+                geometry.num_experts,
+                geometry.hidden_size,
                 stream,
             )?;
         }
     }
 
     Ok(qpn8_prepacked_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mxfp4_sidecar_uses_its_own_w13_width() -> Result<()> {
+        let bytes = 128 * 576 * 5120;
+        let shape = [128, 1152, 2560];
+        let mx = OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41;
+        assert_eq!(w13_width(&shape, bytes, mx, 128, 5120)?, 576);
+        assert_eq!(w13_width(&[bytes as i64], bytes, mx, 128, 5120)?, 576);
+        assert!(w13_width(&shape, bytes - 1, mx, 128, 5120).is_err());
+        assert!(w13_width(&[128, 1280, 2560], bytes, mx, 128, 5120).is_err());
+        Ok(())
+    }
 }

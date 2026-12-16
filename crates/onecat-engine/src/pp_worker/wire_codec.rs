@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Binary Wire Codec (WireWriter/WireReader & PP Frame/Reply Serialization).
 
+use std::sync::Arc;
+
 use anyhow::{Result, bail};
 use onecat_models::StepInput;
 
 use crate::request::{MAX_TOP_LOGPROBS, TokenLogprobInfo};
+use crate::scheduler::PenaltyHistoryCsr;
 
 use super::wire::{
-    REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK, REPLY_STATUS_VERIFY6_DSPARK,
+    B1_TRIAL_ID, REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK,
+    REPLY_STATUS_VERIFY_B1_PAIR, REPLY_STATUS_VERIFY6_DSPARK, STEP_MODE_PREFILL_DSPARK,
+    STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, TAG_STEP,
 };
 use super::wire_ext::{
     decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
-    logprobs_bits_eq, logprobs_wire_capacity, step_extensions_wire_capacity,
+    logprobs_wire_capacity, step_extensions_wire_capacity,
 };
 
 pub(super) struct WireWriter {
@@ -53,6 +58,14 @@ impl WireWriter {
         self.u32(xs.len() as u32);
         for &x in xs {
             self.i32(x);
+        }
+    }
+
+    fn slot_pairs(&mut self, pairs: &[(i32, i32)]) {
+        self.u32(pairs.len() as u32);
+        for &(src, dst) in pairs {
+            self.i32(src);
+            self.i32(dst);
         }
     }
 
@@ -141,6 +154,22 @@ impl<'a> WireReader<'a> {
         Ok(out)
     }
 
+    fn slot_pairs(&mut self, rows: usize) -> Result<Vec<(i32, i32)>> {
+        let count = self.u32()? as usize;
+        if count > rows || count > self.remaining() / 8 {
+            bail!("invalid PP window copy count {count} for {rows} rows");
+        }
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (src, dst) = (self.i32()?, self.i32()?);
+            if src < 0 || dst < 0 {
+                bail!("negative PP window copy slot");
+            }
+            pairs.push((src, dst));
+        }
+        Ok(pairs)
+    }
+
     pub(super) fn vec_u32(&mut self) -> Result<Vec<u32>> {
         let n = self.u32()? as usize;
         if n > self.remaining() / 4 {
@@ -174,6 +203,10 @@ impl<'a> WireReader<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct PpStepWire {
     pub input: StepInput,
+    /// (snapshot, active) before forward; IDs refer to different local buffers.
+    pub restore_gdn_copies: Vec<(i32, i32)>,
+    /// (active, snapshot) after forward, including on prompt-only chunks.
+    pub save_gdn_copies: Vec<(i32, i32)>,
     pub graph_bucket: Option<usize>,
     pub temperatures: Vec<f32>,
     pub top_ps: Vec<f32>,
@@ -182,6 +215,8 @@ pub(crate) struct PpStepWire {
     pub repetition_penalties: Vec<f32>,
     pub presence_penalties: Vec<f32>,
     pub frequency_penalties: Vec<f32>,
+    /// One committed history per sequence, not per verify token or padded graph row.
+    pub penalty_csr: Option<Arc<PenaltyHistoryCsr>>,
     pub logit_bias: Vec<Vec<(i32, f32)>>,
     pub token_mask_bitmasks: Vec<Option<Vec<u32>>>,
     pub want_logprobs: Vec<bool>,
@@ -241,6 +276,12 @@ const PREFIX_DELTA_ALLOC: u8 = 0;
 const PREFIX_DELTA_PIN: u8 = 1;
 const PREFIX_DELTA_EVICT: u8 = 2;
 const PREFIX_DELTA_RELEASE_SEQ: u8 = 3;
+// Optional final record in the counted prefix section. Unlike replica deltas, these
+// commands go to every rank. No extra bytes on legacy steps; old readers reject the tag.
+const PREFIX_WINDOW_COPIES: u8 = 4;
+// Never append q as an ignorable trailer: legacy decoders must reject it.
+const PREFIX_PROPOSAL_Q: u8 = 5;
+const REPLY_PAIRED_GROUPS: u8 = 5;
 
 /// Compact prefix-cache control delta piggybacked inside `PpWireFrame` (zero extra network RTT)
 /// so PP Stages 1..P-1 maintain exact lockstep KV/MLA block state with Stage 0's `RadixCache`.
@@ -297,8 +338,8 @@ impl PrefixControlDelta {
         }
     }
 
-    fn decode_from(r: &mut WireReader<'_>) -> Result<Self> {
-        match r.u8()? {
+    fn decode_from(tag: u8, r: &mut WireReader<'_>) -> Result<Self> {
+        match tag {
             PREFIX_DELTA_ALLOC => {
                 let seq_id = r.u64()?;
                 let block_ids = r.vec_i32()?;
@@ -339,20 +380,71 @@ pub(super) struct PpWireFrame {
     pub(super) kv_copy_src: Vec<i32>,
     pub(super) kv_copy_dst: Vec<i32>,
     pub(super) prefix_deltas: Vec<PrefixControlDelta>,
+    pub(super) proposal_q: Vec<u32>,
+}
+
+pub(super) enum VerifySend {
+    Payload(Vec<u8>),
+    B1Frame(Vec<u8>),
 }
 
 impl PpWireFrame {
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(super) fn payload_capacity(&self) -> usize {
         let s = &self.step;
-        let mut w = WireWriter::with_capacity(
-            112 + (s.input.token_ids.len() * 3
+        let copies = s.restore_gdn_copies.len() + s.save_gdn_copies.len();
+        // Sampled B1 with sparse Q exceeds the base estimate by 56 bytes at
+        // K5 and 52 at K6. Also cover variable reset and prefix block lists.
+        let mut b1_slack = 0;
+        if self.micro_batch_id == B1_TRIAL_ID {
+            b1_slack = 64 + 4 * s.input.reset_state_slots.len();
+            for delta in &self.prefix_deltas {
+                let blocks = match delta {
+                    PrefixControlDelta::AllocateBlocks { block_ids, .. }
+                    | PrefixControlDelta::EvictBlocks { block_ids } => block_ids.len(),
+                    PrefixControlDelta::PinPrefixHit {
+                        cached_block_ids, ..
+                    } => cached_block_ids.len(),
+                    PrefixControlDelta::ReleaseSeq { .. } => 0,
+                };
+                b1_slack += 4 * blocks;
+            }
+        }
+        112 + b1_slack
+            + self.proposal_q.len() * 4
+            + (s.input.token_ids.len() * 3
                 + s.input.block_table.len()
                 + self.commit_slots.len() * 2
                 + self.kv_copy_src.len() * 2
                 + self.prefix_deltas.len() * 8)
                 * 4
-                + step_extensions_wire_capacity(s),
-        );
+            + step_extensions_wire_capacity(s)
+            + if copies > 0 { 9 + 8 * copies } else { 0 }
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::with_capacity(self.payload_capacity());
+        self.encode_into(&mut w);
+        w.buf
+    }
+
+    pub(super) fn encode_verify_send(&self) -> Result<VerifySend> {
+        if !self.b1_trial() {
+            return Ok(VerifySend::Payload(self.encode()));
+        }
+        // Same envelope as write_frame, without copying the encoded block table.
+        const HEADER: usize = 5;
+        let mut w = WireWriter::with_capacity(HEADER + self.payload_capacity());
+        w.u8(TAG_STEP);
+        w.u32(0);
+        self.encode_into(&mut w);
+        let len = u32::try_from(w.buf.len() - HEADER)?;
+        w.buf[1..HEADER].copy_from_slice(&len.to_le_bytes());
+        Ok(VerifySend::B1Frame(w.buf))
+    }
+
+    fn encode_into(&self, w: &mut WireWriter) {
+        let s = &self.step;
+        let copies = s.restore_gdn_copies.len() + s.save_gdn_copies.len();
         w.u8(self.mode);
         w.u32(self.micro_batch_id);
         w.vec_i32(&self.commit_slots);
@@ -400,12 +492,21 @@ impl PpWireFrame {
             w.vec_f32(&s.presence_penalties);
             w.vec_f32(&s.frequency_penalties);
         }
-        w.u32(self.prefix_deltas.len() as u32);
+        let q = !self.proposal_q.is_empty();
+        w.u32(self.prefix_deltas.len() as u32 + u32::from(copies > 0) + u32::from(q));
         for delta in &self.prefix_deltas {
-            delta.encode_into(&mut w);
+            delta.encode_into(w);
         }
-        encode_step_extensions(&mut w, s);
-        w.buf
+        if copies > 0 {
+            w.u8(PREFIX_WINDOW_COPIES);
+            w.slot_pairs(&s.restore_gdn_copies);
+            w.slot_pairs(&s.save_gdn_copies);
+        }
+        if q {
+            w.u8(PREFIX_PROPOSAL_Q);
+            w.vec_u32(&self.proposal_q);
+        }
+        encode_step_extensions(w, s);
     }
 
     pub(super) fn decode(buf: &[u8]) -> Result<Self> {
@@ -458,13 +559,39 @@ impl PpWireFrame {
         let presence_penalties = r.vec_f32()?;
         let frequency_penalties = r.vec_f32()?;
         let n_deltas = r.u32()? as usize;
-        let mut prefix_deltas = Vec::with_capacity(n_deltas);
-        for _ in 0..n_deltas {
-            prefix_deltas.push(PrefixControlDelta::decode_from(&mut r)?);
+        if n_deltas > r.remaining() / 5 {
+            bail!("invalid PP prefix record count");
         }
-        let ext = decode_step_extensions(&mut r)?;
+        let mut prefix_deltas = Vec::with_capacity(n_deltas);
+        let mut restore_gdn_copies = Vec::new();
+        let mut save_gdn_copies = Vec::new();
+        let mut proposal_q = Vec::new();
+        for i in 0..n_deltas {
+            let tag = r.u8()?;
+            if tag == PREFIX_PROPOSAL_Q {
+                proposal_q =
+                    super::wire_ext::read_proposal(&mut r, i + 1 == n_deltas, micro_batch_id)?;
+                continue;
+            }
+            if tag != PREFIX_WINDOW_COPIES {
+                prefix_deltas.push(PrefixControlDelta::decode_from(tag, &mut r)?);
+                continue;
+            }
+            let prefill = matches!(
+                mode,
+                STEP_MODE_STANDARD | STEP_MODE_PREFILL_DSPARK | STEP_MODE_PREFILL_DSPARK_CTX_ONLY
+            );
+            if i + 1 != n_deltas || is_pure_decode || !prefill {
+                bail!("unexpected PP window copy record");
+            }
+            restore_gdn_copies = r.slot_pairs(num_seqs as usize)?;
+            save_gdn_copies = r.slot_pairs(num_seqs as usize)?;
+        }
+        let ext = decode_step_extensions(&mut r, num_seqs as usize)?;
         Ok(Self {
             step: PpStepWire {
+                restore_gdn_copies,
+                save_gdn_copies,
                 input: StepInput {
                     lora_adapter_ids: Vec::new(),
                     token_ids,
@@ -498,6 +625,7 @@ impl PpWireFrame {
                 repetition_penalties,
                 presence_penalties,
                 frequency_penalties,
+                penalty_csr: ext.penalty_csr,
                 logit_bias: ext.logit_bias,
                 token_mask_bitmasks: ext.token_mask_bitmasks,
                 want_logprobs: ext.want_logprobs,
@@ -513,6 +641,7 @@ impl PpWireFrame {
             kv_copy_src,
             kv_copy_dst,
             prefix_deltas,
+            proposal_q,
         })
     }
 }
@@ -530,56 +659,13 @@ pub(super) enum StageStepReply {
         logprobs: Vec<Option<TokenLogprobInfo>>,
     },
     Verify6Dspark {
+        groups: Vec<u32>,
+        paired_horizon: bool,
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         new_drafts: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
     },
-}
-
-impl PartialEq for StageStepReply {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Empty, Self::Empty) => true,
-            (
-                Self::Standard {
-                    tokens: t1,
-                    logprobs: l1,
-                },
-                Self::Standard {
-                    tokens: t2,
-                    logprobs: l2,
-                },
-            ) => t1 == t2 && logprobs_bits_eq(l1, l2),
-            (
-                Self::PrefillDspark {
-                    tokens: t1,
-                    drafts: d1,
-                    logprobs: l1,
-                },
-                Self::PrefillDspark {
-                    tokens: t2,
-                    drafts: d2,
-                    logprobs: l2,
-                },
-            ) => t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2),
-            (
-                Self::Verify6Dspark {
-                    accepted_counts: c1,
-                    accepted_tokens: t1,
-                    new_drafts: d1,
-                    logprobs: l1,
-                },
-                Self::Verify6Dspark {
-                    accepted_counts: c2,
-                    accepted_tokens: t2,
-                    new_drafts: d2,
-                    logprobs: l2,
-                },
-            ) => c1 == c2 && t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2),
-            _ => false,
-        }
-    }
 }
 
 impl StageStepReply {
@@ -623,20 +709,35 @@ impl StageStepReply {
                 w.buf
             }
             Self::Verify6Dspark {
+                groups,
+                paired_horizon,
                 accepted_counts,
                 accepted_tokens,
                 new_drafts,
                 logprobs,
             } => {
                 let mut w = WireWriter::with_capacity(
-                    28 + (accepted_counts.len() + accepted_tokens.len() + new_drafts.len()) * 4
+                    32 + (groups.len()
+                        + accepted_counts.len()
+                        + accepted_tokens.len()
+                        + new_drafts.len())
+                        * 4
                         + logprobs_wire_capacity(logprobs),
                 );
-                w.u8(REPLY_STATUS_VERIFY6_DSPARK);
+                w.u8(if !groups.is_empty() {
+                    REPLY_PAIRED_GROUPS
+                } else if *paired_horizon {
+                    REPLY_STATUS_VERIFY_B1_PAIR
+                } else {
+                    REPLY_STATUS_VERIFY6_DSPARK
+                });
                 w.u32(micro_batch_id);
                 w.vec_i32(accepted_counts);
                 w.vec_i32(accepted_tokens);
                 w.vec_i32(new_drafts);
+                if !groups.is_empty() {
+                    w.vec_u32(groups);
+                }
                 encode_logprobs(&mut w, logprobs);
                 w.buf
             }
@@ -673,12 +774,19 @@ impl StageStepReply {
                     logprobs,
                 }
             }
-            REPLY_STATUS_VERIFY6_DSPARK => {
+            REPLY_STATUS_VERIFY6_DSPARK | REPLY_STATUS_VERIFY_B1_PAIR | REPLY_PAIRED_GROUPS => {
+                let paired_horizon = status != REPLY_STATUS_VERIFY6_DSPARK;
+                if paired_horizon && micro_batch_id != B1_TRIAL_ID {
+                    bail!("unexpected PP sampled graph vote on a non-B1 reply");
+                }
                 let accepted_counts = r.vec_i32()?;
                 let accepted_tokens = r.vec_i32()?;
                 let new_drafts = r.vec_i32()?;
+                let groups = super::wire_ext::read_groups(&mut r, status == REPLY_PAIRED_GROUPS)?;
                 let logprobs = decode_logprobs(&mut r)?;
                 Self::Verify6Dspark {
+                    groups,
+                    paired_horizon,
                     accepted_counts,
                     accepted_tokens,
                     new_drafts,

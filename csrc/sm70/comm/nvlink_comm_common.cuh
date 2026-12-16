@@ -68,10 +68,16 @@ struct CpuBarrier {
   std::condition_variable cv;
   int32_t arrived = 0;
   uint64_t generation = 0;
+  // The next phase can start before the last waiter reads this phase's result.
+  cudaError_t errors[2] = {cudaSuccess, cudaSuccess};
 
-  uint64_t arrive_and_wait(int32_t world_size) {
+  uint64_t arrive_and_wait(int32_t world_size, cudaError_t* status = nullptr) {
     std::unique_lock<std::mutex> lk(mu);
     const uint64_t my_gen = generation;
+    if (status) {
+      auto& first = errors[my_gen & 1u];
+      if (!arrived || first == cudaSuccess) first = *status;
+    }
     if (++arrived == world_size) {
       arrived = 0;
       ++generation;
@@ -79,6 +85,7 @@ struct CpuBarrier {
     } else {
       cv.wait(lk, [&]() { return generation != my_gen; });
     }
+    if (status) *status = errors[my_gen & 1u];
     return my_gen;
   }
 };
@@ -130,6 +137,7 @@ struct P2PGroup {
 
   // Broadcast coordination (parallel P2P cudaMemcpyPeerAsync over NVLink).
   CpuBarrier bcast_barrier;
+  int bcast_slot = 0;
   void* bcast_root_buf = nullptr;
   int32_t bcast_root_dev = -1;
   size_t bcast_nbytes = 0;

@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
@@ -20,12 +20,13 @@ use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
-    TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
-    TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    TAG_CLUSTER_READY, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS,
+    WireReader, WireWriter, master_endpoint, read_frame, write_frame,
 };
 
 #[derive(Debug, Clone)]
 pub(super) struct InFlightSeq {
+    pub(super) retired: bool,
     pub(super) slot: i32,
     pub(super) pos: i32,
     pub(super) tok: i32,
@@ -41,6 +42,17 @@ pub(super) struct InFlightMb {
 #[inline]
 pub(super) fn is_dsv41_eos(tok: i32) -> bool {
     tok == 1 || tok == 128805
+}
+
+/// Staging pages are private to speculative verification, not extra context.
+fn window_graph_limit(
+    reported: i32,
+    usable_blocks: usize,
+    block_size: usize,
+    context: usize,
+) -> i32 {
+    let tokens = usable_blocks.saturating_mul(block_size).min(context);
+    reported.min(i32::try_from(tokens).unwrap_or(i32::MAX))
 }
 
 pub(crate) struct PpCoordinator {
@@ -86,8 +98,10 @@ impl PpCoordinator {
             );
         }
 
-        let bind_port = parse_master_port(config.pp_master.as_deref())?;
-        let bind_addr = format!("0.0.0.0:{bind_port}");
+        let contract = super::admission::Admission::local(config, model_cfg, plan)?;
+        // Honor a private address on a single-host 4+4 deployment. Never fall
+        // back to a wildcard if an explicitly requested host cannot be bound.
+        let bind_addr = master_endpoint(config.pp_master.as_deref().unwrap_or("0.0.0.0:29500"))?;
         let listener = TcpListener::bind(&bind_addr)
             .with_context(|| format!("Stage 0 failed to bind PP master TCP socket {bind_addr}"))?;
         info!(
@@ -113,8 +127,10 @@ impl PpCoordinator {
             let (mut sock, addr) = listener.accept()?;
             let _ = sock.set_nodelay(true);
             let (tag, payload) = read_frame(&mut sock)?;
-            if tag != TAG_HELLO {
-                bail!("unexpected handshake tag {tag} from {addr}");
+            if tag != contract.tag() {
+                bail!(
+                    "unexpected handshake tag {tag} from {addr}; use the same PP build and routed layout"
+                );
             }
             let mut r = WireReader::new(&payload);
             let peer_stage = r.u32()? as usize;
@@ -133,6 +149,9 @@ impl PpCoordinator {
                     config.tp_size
                 );
             }
+            contract
+                .check(&mut r)
+                .with_context(|| format!("PP stage {peer_stage} admission"))?;
             if peers[peer_stage].is_some() {
                 bail!("duplicate connection for PP stage {peer_stage} from {addr}");
             }
@@ -208,8 +227,51 @@ impl PpCoordinator {
 
         let dspark_enabled =
             config.mtp_steps > 0 && all_reports.last().is_some_and(|r| r.has_dspark);
-        let num_spec_slots = usable_gdn_slots.max(plan.max_concurrency).max(16) + 2;
-        let (staging_per_slot, staging_reserve) = if dspark_enabled {
+        let num_spec_slots = if plan.exl3_partition.is_some() {
+            // Real scheduler state slots are in [0, usable_gdn_slots). Dummy
+            // graph rows are never dispatched as independent requests.
+            usable_gdn_slots.max(plan.max_concurrency)
+        } else {
+            usable_gdn_slots.max(plan.max_concurrency).max(16) + 2
+        };
+        let (staging_per_slot, staging_reserve) = if let Some(part) = &plan.exl3_partition {
+            ensure!(
+                dspark_enabled == (plan.mtp_steps == DSPARK_BLOCK_SIZE),
+                "EXL3 DSpark5 was requested but PP1 did not load the drafter on all ranks"
+            );
+            if plan.enable_cudagraph && config.strict_plan && dspark_enabled {
+                let needed = super::adaptive_verify::stage_verify_shapes(
+                    pp_size,
+                    plan.max_concurrency,
+                    plan.spec_dynamic,
+                );
+                ensure!(
+                    needed
+                        .iter()
+                        .all(|shape| captured_verify_shapes.contains(shape)),
+                    "incomplete PP2 Verify graph coverage: expected {needed:?}, got {captured_verify_shapes:?}"
+                );
+            }
+            let pages = onecat_plan::exl3::staging_blocks(num_spec_slots, plan.mtp_steps);
+            ensure!(
+                pages == part.staging_blocks && raw_usable_kv_blocks > pages,
+                "EXL3 insufficient or inconsistent DSpark KV staging: {raw_usable_kv_blocks} usable, {pages} required"
+            );
+            ensure!(
+                !config.strict_plan
+                    || config.max_context
+                        <= (raw_usable_kv_blocks - pages).saturating_mul(plan.block_size),
+                "PP cluster cannot satisfy requested EXL3 context after reserving DSpark KV staging"
+            );
+            (
+                if dspark_enabled {
+                    STAGING_BLOCKS_PER_SLOT
+                } else {
+                    0
+                },
+                pages,
+            )
+        } else if dspark_enabled {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
             let fallback = num_spec_slots * 2;
             if raw_usable_kv_blocks > ideal + 16 {
@@ -223,6 +285,17 @@ impl PpCoordinator {
             (0, 0)
         };
         let usable_kv_blocks = raw_usable_kv_blocks.saturating_sub(staging_reserve);
+        // Apply the same limit to regular replay, verify selection and cross-round prelaunch.
+        let graph_max_kv_len = if plan.exl3_partition.is_some() {
+            window_graph_limit(
+                graph_max_kv_len,
+                usable_kv_blocks,
+                plan.block_size,
+                plan.max_context,
+            )
+        } else {
+            graph_max_kv_len
+        };
         let staging_base = usable_kv_blocks as i32;
         let dspark_enabled = dspark_enabled && staging_per_slot >= 2;
 
@@ -352,6 +425,9 @@ impl PpCoordinator {
     /// Queues a `ReleaseSeq` delta for a finished PP sequence slot so `StageRadixReplica`
     /// across Stages `0..P-1` promptly evicts finished sequence metadata (zero unbounded growth).
     pub fn release_finished_slot(&mut self, slot: i32) {
+        if self.dspark_enabled {
+            self.retire_spec_slot(slot);
+        }
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.pending_prefix_deltas.push(delta);
         }
@@ -389,6 +465,20 @@ impl PpCoordinator {
         StageStepReply::decode(&reply)
     }
 
+    /// A failed step can leave a pending reply for a send that was never
+    /// enqueued. Do not block reading it or tell the worker EOF was normal.
+    pub(crate) fn abort(&mut self) {
+        if self.shutdown_sent {
+            return;
+        }
+        self.shutdown_sent = true;
+        for sock in &self.peer_streams {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+        self.in_flight.clear();
+        self.stage0_pool.shutdown();
+    }
+
     pub(crate) fn shutdown(&mut self) {
         if self.shutdown_sent {
             return;
@@ -416,5 +506,19 @@ impl PpCoordinator {
 impl Drop for PpCoordinator {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_graph_limit;
+
+    #[test]
+    fn window_graph_limit_respects_all_three_ceilings() {
+        let usable = 128 - 4 * 4;
+        assert_eq!(window_graph_limit(4096, usable, 16, 2048), 1792);
+        assert_eq!(window_graph_limit(4096, usable, 16, 1701), 1701);
+        assert_eq!(window_graph_limit(1536, usable, 16, 2048), 1536);
+        assert_eq!(window_graph_limit(0, usable, 16, 2048), 0);
     }
 }

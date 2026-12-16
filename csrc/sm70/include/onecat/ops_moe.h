@@ -220,6 +220,39 @@ OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream);
 
+// Routed EXL3 MUL1 v1. Expert IDs are global even for expert-parallel shards.
+// Chunk in the supplied workspace; wait on shared_done_event (if non-NULL)
+// before the first reduction and include shared_out_fp16 exactly once.
+typedef struct OnecatMoeExl3ForwardDesc {
+  const void* hidden_states;  // [num_tokens, hidden_size] FP16
+  const void* codes;          // W1, W3, W2, [N/32,K/16,2,4*twice_bits] u32 per matrix.
+                              // Expert offsets are multiples of 4 words. Tuning 14 also
+                              // requires a 16-byte aligned base (standard .1cw: 256).
+  const void* scales;         // FP16 [local_experts, 3*(hidden_size+intermediate_size)]
+  const uint32_t* meta;       // [num_experts, 4]: word offset, scale row, 2*bits, 0
+                              // 2*bits = 4/5/6/8/10, or 0 for an unowned expert
+  const int32_t* expert_ids;
+  const float* expert_weights;
+  const void* shared_out_fp16;
+  OnecatEvent shared_done_event;
+  float* output_fp32;
+  void* workspace;
+  size_t workspace_bytes;
+  size_t codes_bytes;
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;
+  int32_t intermediate_size;  // Local to this layer and rank
+  int32_t local_experts;
+  float swiglu_limit;
+  int32_t tuning;  // 0 = default; 1..14 experiments (11/12: inline IDs; 13: generic
+                   // indexing; 14: Volta cooperative strip reads with policy 0 splits).
+} OnecatMoeExl3ForwardDesc;
+
+OnecatStatus onecat_moe_exl3_forward_fp32(
+    const OnecatMoeExl3ForwardDesc* desc, OnecatStream stream);
+
 typedef struct OnecatMoeRouterSqrtSpDesc {
   const float* logits_fp32;   // Top-K variant (NULL for GEMV variant)
   const void* x_fp16;         // GEMV variant (NULL for Top-K variant)

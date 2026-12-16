@@ -4,6 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Separate opt-ins for matched qualification against the full-graph / drained paths.
+pp-verify-horizons = []
+pp-prefill-handoff = []
+# Keep adaptive verify and sampled graph instrumentation independently selectable.
+pp-adaptive-b1 = ["pp-verify-horizons"]
+# Standard, sampled one-token decode only. Does not select a verifier policy.
+pp-decode-b1 = ["pp-verify-horizons"]
+# Exact sampled B1: compact verify horizons and feedback from accepted lengths.
+pp-yield-b1 = ["pp-adaptive-b1", "pp-decode-b1"]
+pp-sparse-q = ["pp-yield-b1"]
+# Long B1 qualification: measure K6 graph savings before changing proposals.
+pp-long-verify = ["pp-sparse-q"]
+pp-long-paired = ["pp-long-verify"]
+# Isolate sparse FP32 consumer scoring from changing the K5/K6 policy.
+pp-compact-verify = ["pp-long-verify"]
+# Independently measure local-owner scoring on the two pipeline stages.
+pp-owner-c1 = ["pp-long-verify"]
+pp-owner-c2 = ["pp-long-verify"]
+pp-owner-verify = ["pp-owner-c1", "pp-owner-c2"]
+pp-graph-profile = ["pp-verify-horizons"]
+# Only aggregate synthetic calibration requests. This does not sample from q.
+pp-proposal-shadow = ["onecat-models/dspark-proposal-shadow"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

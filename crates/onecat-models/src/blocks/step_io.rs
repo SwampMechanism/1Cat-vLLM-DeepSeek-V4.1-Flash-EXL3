@@ -15,6 +15,18 @@ pub use crate::blocks::step_io_ring::{
     advance_active_decode_ring, clear_active_decode_ring, has_active_decode_ring,
 };
 
+// This watermark describes the device row, not either host staging bank.
+// On shrink, explicitly upload -1 up to the old end once. Never shorten the
+// destination stride for padded or multi-sequence batches.
+fn replay_table_span(last: &mut usize, bucket: usize, src: usize, cap: usize) -> usize {
+    if bucket == 1 && (1..=cap).contains(&src) {
+        std::mem::replace(last, src).max(src).min(cap)
+    } else {
+        *last = cap;
+        cap
+    }
+}
+
 fn alloc_pinned_bank(cfg: &StepStagingConfig, d: [usize; 4]) -> Result<[PinnedBuf<i32>; 8]> {
     let [toks, mb, mpad, mbt] = d;
     let pin = |on: bool, n: usize, v: i32| PinnedBuf::filled(if on { n } else { 0 }, v);
@@ -382,6 +394,7 @@ impl StepDeviceStaging {
             self.opt_flags(),
             (q_len as i32).min(pad.1.max(1)),
         );
+        self.last_b1_bt_len = stride;
         let spec = (0..batch_size, q_len, stride, batch_size * stride, pad_sl);
         self.finish_padded_rows(spec, pad, flags, stream)?;
         Ok(GraphCaptureDims {
@@ -424,7 +437,13 @@ impl StepDeviceStaging {
         F: FnMut(i32) -> i32,
     {
         let actual_b = input.num_seqs as usize;
-        if bucket_size == 0 || bucket_size > self.max_batch || actual_b > bucket_size {
+        let stride = input.max_blocks_per_seq as usize;
+        if bucket_size == 0
+            || bucket_size > self.max_batch
+            || actual_b > bucket_size
+            || stride > self.max_blocks_per_seq_cap
+            || actual_b.checked_mul(stride) != Some(input.block_table.len())
+        {
             bail!(
                 "invalid graph replay: {actual_b}/{bucket_size} (max {})",
                 self.max_batch
@@ -436,6 +455,12 @@ impl StepDeviceStaging {
             input.max_blocks_per_seq.max(0) as usize,
         );
         let flags = self.opt_flags();
+        let span = replay_table_span(
+            &mut self.last_b1_bt_len,
+            bucket_size,
+            if actual_b == 1 { src_stride } else { 0 },
+            dst_stride,
+        );
         for i in 0..actual_b {
             self.h_pad_tokens[i] = input.token_ids[i];
             self.h_pad_positions[i] = input.positions[i];
@@ -455,17 +480,9 @@ impl StepDeviceStaging {
                     .unwrap_or(dummy_state_slot);
                 self.h_pad_state_slots[i] = translate_state_slot(raw);
             }
-            self.copy_bt_row(i, &input.block_table, src_stride, dst_stride);
+            self.copy_bt_row(i, &input.block_table, src_stride, span);
         }
-        let bt_len = if bucket_size == 1 && actual_b == 1 && src_stride > 0 {
-            let cur = src_stride.min(dst_stride);
-            let upload = cur.max(self.last_b1_bt_len).min(dst_stride);
-            self.last_b1_bt_len = cur;
-            upload
-        } else {
-            self.last_b1_bt_len = dst_stride;
-            bucket_size * dst_stride
-        };
+        let bt_len = bucket_size * span;
         let pad = (dummy_kv_block, block_size, dummy_state_slot);
         let spec = (actual_b..bucket_size, 1, dst_stride, bt_len, 1);
         self.finish_padded_rows(spec, pad, flags, stream)?;
@@ -502,6 +519,25 @@ impl StepDeviceStaging {
         stream: OnecatStream,
     ) -> Result<()> {
         let actual_b = input.num_seqs as usize;
+        let padded = batch_bucket.saturating_mul(verify_k);
+        let real = actual_b.saturating_mul(verify_k);
+        if actual_b == 0
+            || verify_k == 0
+            || actual_b > batch_bucket
+            || batch_bucket > self.max_batch
+            || padded > self.max_pad_tokens
+            || padded > self.max_step_tokens
+            || input.num_tokens as usize != real
+            || input.token_ids.len() != real
+            || input.positions.len() != real
+            || input.seq_lens.len() != actual_b
+            || input.max_blocks_per_seq as usize > self.max_blocks_per_seq_cap
+            || input.block_table.len() != actual_b.saturating_mul(input.max_blocks_per_seq as usize)
+        {
+            bail!(
+                "verify replay exceeds staging or disagrees with input: {actual_b}/{batch_bucket} x {verify_k}"
+            );
+        }
         self.begin_padded_prep(true)?;
         let (dst_stride, src_stride) = (
             self.max_blocks_per_seq_cap,
@@ -512,6 +548,12 @@ impl StepDeviceStaging {
             !self.d_token_to_seq.is_empty(),
             !self.d_state_slots.is_empty(),
         ];
+        let span = replay_table_span(
+            &mut self.last_b1_bt_len,
+            batch_bucket,
+            src_stride,
+            dst_stride,
+        );
         for s in 0..actual_b {
             self.h_pad_seq_lens[s] = input.seq_lens[s];
             self.h_pad_q_start[s] = (s * verify_k) as i32;
@@ -522,7 +564,7 @@ impl StepDeviceStaging {
                     .copied()
                     .unwrap_or(dummy_state_slot);
             }
-            self.copy_bt_row(s, &input.block_table, src_stride, dst_stride);
+            self.copy_bt_row(s, &input.block_table, src_stride, span);
             for j in 0..verify_k {
                 let idx = s * verify_k + j;
                 self.h_pad_tokens[idx] = input.token_ids[idx];
@@ -532,7 +574,9 @@ impl StepDeviceStaging {
                 }
             }
         }
-        let bt_len = batch_bucket * dst_stride;
+        // Keep the graph stride and all addresses fixed. Only the B1 host
+        // fill and H2D prefix shrink; the live row is rewritten on every step.
+        let bt_len = batch_bucket * span;
         let spec = (
             actual_b..batch_bucket,
             verify_k,
@@ -604,6 +648,7 @@ impl StepDeviceStaging {
                 }
             }
         }
+        self.last_b1_bt_len = self.max_blocks_per_seq_cap;
         let pad_sl = (k1 as i32).min(block_size.max(1));
         let spec = (actual_b..eff_b, k1, dst_stride, eff_b * dst_stride, pad_sl);
         let pad = (dummy_kv_block, block_size, dummy_state_slot);
@@ -616,5 +661,37 @@ impl StepDeviceStaging {
                 round.max_kv_len
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::replay_table_span;
+
+    #[test]
+    fn graph_table_tracks_device_across_verify_decode_shrink_and_padding() {
+        let cap = 16_385;
+        let mut last = cap;
+        let mut device = vec![99; cap];
+        for (step, (bucket, live, want)) in [
+            (1, 3000, cap),
+            (1, 3001, 3001),
+            (1, 3001, 3001),
+            (1, 1, 3001),
+            (1, 2, 2),
+            (2, 3, cap),
+            (1, 4, cap),
+            (1, cap, cap),
+            (1, 0, cap),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = replay_table_span(&mut last, bucket, live, cap);
+            assert_eq!(n, want);
+            device[..live].fill(step as i32);
+            device[live..n].fill(-1);
+            assert!(device[live..].iter().all(|&page| page == -1));
+        }
     }
 }

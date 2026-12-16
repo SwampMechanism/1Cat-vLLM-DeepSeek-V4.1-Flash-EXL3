@@ -263,10 +263,9 @@ impl DistributedRadixTracker {
     pub(super) fn observe_step(&mut self, step: &PpStepWire) -> Vec<PrefixControlDelta> {
         let mut deltas = Vec::new();
         for &slot in &step.input.reset_state_slots {
-            if let Some(old_seq_id) = self.slot_seq_id.remove(&slot) {
-                deltas.push(PrefixControlDelta::ReleaseSeq { seq_id: old_seq_id });
+            if let Some(release) = self.release_slot(slot) {
+                deltas.push(release);
             }
-            self.slot_blocks.remove(&slot);
         }
 
         let b = step.input.num_seqs.max(0) as usize;
@@ -289,11 +288,19 @@ impl DistributedRadixTracker {
             if row_beg >= row_end {
                 continue;
             }
-            let cur_blocks: Vec<i32> = step.input.block_table[row_beg..row_end]
-                .iter()
-                .copied()
-                .filter(|&blk| blk >= 0)
-                .collect();
+            let row = &step.input.block_table[row_beg..row_end];
+            // After resets, an existing decode owner emits only on growth.
+            // Filtering negative IDs can only shorten this row. Never skip the
+            // actual verify table: staging can change IDs at the same length.
+            if b == 1
+                && step.input.is_pure_decode
+                && self.slot_seq_id.contains_key(&slot)
+                && let Some(previous) = self.slot_blocks.get(&slot)
+                && previous.len() >= row.len()
+            {
+                continue;
+            }
+            let cur_blocks: Vec<i32> = row.iter().copied().filter(|&blk| blk >= 0).collect();
             if cur_blocks.is_empty() {
                 continue;
             }

@@ -8,6 +8,10 @@
 #include "onecat/ops_spec_decode.h"
 #include "runtime/internal.hpp"
 
+#if defined(ONECAT_PROPOSAL_TILE4)
+#include "v41_markov_tile4.cuh"
+#endif
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -33,7 +37,34 @@ struct Tp4Top1BufsPod {
   uint32_t* top1_seq;
 };
 
+#if defined(ONECAT_PROPOSAL_SHADOW)
+// Internal optional scratch extension for TP4 B1. The normal minimum size,
+// ABI and all outputs are unchanged. Mirror: dspark_read_proposal_sample.
+constexpr size_t kShadowOffset = 12u * 1024u;
+constexpr size_t kShadowPairs = 1u + 5u * 4u;
+static_assert(kShadowOffset >= kMkStateMinBytes);
+static_assert(kShadowOffset + kShadowPairs * sizeof(uint2) <= 16u * 1024u);
+#endif
+
+#if defined(ONECAT_PROPOSAL_GROUPS)
+// Independent of the shadow: one uint2 header, then [step][rank][group].
+constexpr int kGroupsPerRank = 4;
+constexpr int kGroupSlots = 4 * kGroupsPerRank;
+constexpr size_t kGroupOffset = 13u * 1024u;
+constexpr size_t kGroupWorkspaceBytes = 16u * 1024u;
+constexpr size_t kGroupPairs = 1u + 5u * kGroupSlots;
+static_assert(kGroupsPerRank < kMkMaxR && kGroupsPerRank < kTop1MaxRows);
+static_assert(kGroupOffset >= kMkStateMinBytes && kGroupOffset % alignof(uint2) == 0);
+static_assert(kGroupOffset + kGroupPairs * sizeof(uint2) <= kGroupWorkspaceBytes);
+#if defined(ONECAT_PROPOSAL_SHADOW)
+static_assert(kShadowOffset + kShadowPairs * sizeof(uint2) <= kGroupOffset);
+#endif
+#endif
+
 struct MkTop1Peers {
+#if defined(ONECAT_PROPOSAL_SHADOW)
+  uint2* observation;
+#endif
   uint4* buf_self;
   uint4* buf_p0;
   uint4* buf_p1;
@@ -41,6 +72,9 @@ struct MkTop1Peers {
   uint32_t* seq_ptr;
   int32_t rank;
   int32_t has_p2p;
+#if defined(ONECAT_PROPOSAL_GROUPS)
+  uint2* group_observation;
+#endif
 };
 
 __device__ __forceinline__ int32_t mk_ld_vol_i32(const int32_t* p) {
@@ -216,7 +250,18 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
     const __half* step_logits =
         base_logits_fp16 + static_cast<int64_t>(step) * local_vocab;
 
-    for (int32_t v = v0 + warp; v < v1; v += 8) {
+    int32_t scalar_begin = v0;
+#if defined(ONECAT_PROPOSAL_TILE4)
+    if constexpr (R_FIXED == 1) {
+      if (block_size == 5) {
+        // Seed the same warp top-1, then finish any incomplete tile below.
+        scalar_begin = onecat::sm70::markov_tile4::scan(
+            markov_head_bf16, step_logits, &s_emb.f[0][emb_base], vocab_start,
+            v0, v1, warp, lane, bv0, bi0);
+      }
+    }
+#endif
+    for (int32_t v = scalar_begin + warp; v < v1; v += 8) {
       const uint4 wraw = __ldcs(
           reinterpret_cast<const uint4*>(
               markov_head_bf16 + static_cast<int64_t>(v) * 256) +
@@ -401,6 +446,24 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
             bv = ov;
             bi = oi;
           }
+#if defined(ONECAT_PROPOSAL_GROUPS)
+          if constexpr (R_FIXED == 1) {
+            // Stride 32 and XOR 16,8,4 preserve cta % 4. Lanes 0..3 now
+            // hold the four maxima; XOR 2,1 still produce the original winner.
+            if (off == kGroupsPerRank && block_size == 5 &&
+                peers.has_p2p != 0 && lane < kGroupsPerRank) {
+              const int row = 1 + lane;  // B1 reserves row 0 for top-1.
+              const size_t idx = slot_off + peers.rank * kTop1MaxRows + row;
+              const uint4 pkt = make_uint4(__float_as_uint(bv), tag,
+                                           static_cast<uint32_t>(bi), tag);
+              mk_st_vol_u4(peers.buf_p0 + idx, pkt);
+              mk_st_vol_u4(peers.buf_p1 + idx, pkt);
+              mk_st_vol_u4(peers.buf_p2 + idx, pkt);
+              s_own_v[row] = bv;
+              s_own_i[row] = bi;
+            }
+          }
+#endif
         }
         if (lane == 0) {
           if (peers.has_p2p != 0) {
@@ -426,6 +489,24 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
       __syncthreads();
 
       if (peers.has_p2p != 0) {
+#if defined(ONECAT_PROPOSAL_GROUPS)
+        if constexpr (R_FIXED == 1) {
+          // Warp 1 drains every peer row on EVERY rank before the existing
+          // tag-commit barrier. Only the local store depends on scratch space.
+          if (block_size == 5 && warp == 1 && lane < kGroupSlots) {
+            const int src = lane / kGroupsPerRank;
+            const int row = 1 + lane % kGroupsPerRank;
+            const uint2 pair = (src == peers.rank)
+                ? make_uint2(__float_as_uint(s_own_v[row]),
+                             static_cast<uint32_t>(s_own_i[row]))
+                : mk_poll_top1_peer(peers.buf_self + slot_off +
+                                        src * kTop1MaxRows + row, tag);
+            if (peers.group_observation != nullptr) {
+              peers.group_observation[1 + step * kGroupSlots + lane] = pair;
+            }
+          }
+        }
+#endif
         if (tid < num_seqs) {
           const int r = tid;
           const int rk = peers.rank;
@@ -445,6 +526,22 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
               (rk == 3) ? own_pk
                         : mk_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
 
+#if defined(ONECAT_PROPOSAL_SHADOW)
+          if constexpr (R_FIXED == 1) {
+            if (peers.observation != nullptr) {
+              // One last-CTA writer. Finish the packet on the final transition;
+              // the observer reads it on this stream before any later draft.
+              uint2* dst = peers.observation + 1 + 4 * step;
+              dst[0] = r0;
+              dst[1] = r1;
+              dst[2] = r2;
+              dst[3] = r3;
+              if (step == 4) {
+                peers.observation[0] = make_uint2(0x57423401u, __ldg(anchor_tokens));
+              }
+            }
+          }
+#endif
           float gv = __uint_as_float(r0.x);
           int32_t gi = static_cast<int32_t>(r0.y);
           const float v1r = __uint_as_float(r1.x);
@@ -473,6 +570,13 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
         }
         __syncthreads();
         if (tid == 0) {
+#if defined(ONECAT_PROPOSAL_GROUPS)
+          if constexpr (R_FIXED == 1) {
+            if (step == 4 && peers.group_observation != nullptr) {
+              peers.group_observation[0] = make_uint2(0x57473136u, __ldg(anchor_tokens));
+            }
+          }
+#endif
           mk_st_vol_u32(peers.seq_ptr, tag);
         }
       }
@@ -547,6 +651,24 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     peers.seq_ptr = pod.top1_seq;
     peers.rank = rk;
     peers.has_p2p = 1;
+#if defined(ONECAT_PROPOSAL_SHADOW)
+    if (rk == 0 && num_seqs == 1 && desc->block_size == 5 &&
+        desc->workspace_bytes >= kShadowOffset + kShadowPairs * sizeof(uint2) &&
+        (reinterpret_cast<uintptr_t>(desc->workspace) % alignof(uint2)) == 0) {
+      peers.observation = reinterpret_cast<uint2*>(
+          static_cast<char*>(desc->workspace) + kShadowOffset);
+    }
+#endif
+#if defined(ONECAT_PROPOSAL_GROUPS)
+    // The TP4 handle selects the exchange. Like the shadow, only rank zero
+    // needs a destination, and a smaller valid state still participates.
+    if (rk == 0 && num_seqs == 1 && desc->block_size == 5 &&
+        desc->workspace_bytes >= kGroupWorkspaceBytes &&
+        (reinterpret_cast<uintptr_t>(desc->workspace) % alignof(uint2)) == 0) {
+      peers.group_observation = reinterpret_cast<uint2*>(
+          static_cast<char*>(desc->workspace) + kGroupOffset);
+    }
+#endif
   }
 
   int32_t* base_i32 = static_cast<int32_t*>(desc->workspace);

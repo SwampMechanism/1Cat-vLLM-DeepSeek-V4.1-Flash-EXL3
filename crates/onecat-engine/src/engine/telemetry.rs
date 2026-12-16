@@ -97,8 +97,8 @@ impl ResidentKvSummary {
         prefix_gdn_slots: usize,
     ) -> Self {
         let usable_kv_capacity_tokens = usable_kv_blocks.saturating_mul(plan.block_size);
-        let kv_full_ctx_slots = usable_kv_capacity_tokens
-            .checked_div(plan.max_context)
+        let kv_full_ctx_slots = usable_kv_blocks
+            .checked_div(plan.max_context.div_ceil(plan.block_size.max(1)))
             .unwrap_or(0);
         Self {
             block_size: plan.block_size,

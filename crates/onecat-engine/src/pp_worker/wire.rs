@@ -4,11 +4,14 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
+
+use crate::scheduler::PenaltyHistoryCsr;
 
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
@@ -22,6 +25,9 @@ pub(super) const TAG_CLUSTER_READY: u8 = 4;
 pub(super) const TAG_STEP: u8 = 5;
 pub(super) const TAG_TOKENS: u8 = 6;
 pub(super) const TAG_SHUTDOWN: u8 = 7;
+// Legacy coordinators ignore trailing HELLO bytes. A distinct tag prevents
+// them from accepting the prefix without checking the PP2 contract.
+pub(super) const TAG_EXL3_HELLO: u8 = 8;
 
 pub(super) const STEP_MODE_STANDARD: u8 = 0;
 pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
@@ -32,6 +38,10 @@ pub(super) const REPLY_STATUS_OK: u8 = 0;
 pub(super) const REPLY_STATUS_ERR: u8 = 1;
 pub(super) const REPLY_STATUS_PREFILL_DSPARK: u8 = 2;
 pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
+// Reserved, synchronous verify tag, never a split-batch ordinal. A legacy
+// worker echoes the ID with status 3: no positive vote, so PP0 stays at K6.
+pub(super) const B1_TRIAL_ID: u32 = 1 << 31;
+pub(super) const REPLY_STATUS_VERIFY_B1_PAIR: u8 = 4;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
 pub(super) const VERIFY_BATCH_BUCKETS: [usize; 4] = [1, 2, 4, 8];
@@ -65,6 +75,9 @@ pub(super) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
     stream.read_exact(&mut hdr)?;
     let tag = hdr[0];
     let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if matches!(tag, TAG_HELLO | TAG_EXL3_HELLO) && len > 256 {
+        bail!("oversize PP HELLO ({len} bytes)");
+    }
     let mut buf = vec![0u8; len];
     if len > 0 {
         stream.read_exact(&mut buf)?;
@@ -72,25 +85,26 @@ pub(super) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
     Ok((tag, buf))
 }
 
-pub(super) fn parse_master_port(master: Option<&str>) -> Result<u16> {
-    match master {
-        None => Ok(29500),
-        Some(s) => {
-            if let Some((_, port_str)) = s.rsplit_once(':') {
-                let port: u16 = port_str
-                    .parse()
-                    .with_context(|| format!("invalid port in --pp-master '{s}'"))?;
-                Ok(port)
-            } else {
-                Ok(29500)
-            }
-        }
+pub(super) fn master_endpoint(master: &str) -> Result<String> {
+    let addr = master.trim();
+    if addr.is_empty() {
+        bail!("empty --pp-master");
     }
+    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, 29500).to_string());
+    }
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return Ok(format!("{addr}:29500"));
+    };
+    if host.is_empty() || !matches!(port.parse::<u16>(), Ok(1..)) {
+        bail!("invalid --pp-master '{addr}', expected host:port");
+    }
+    Ok(addr.to_owned())
 }
 
 pub(super) fn connect_with_retry(addr_str: &str, timeout: Duration) -> Result<TcpStream> {
     let deadline = Instant::now() + timeout;
-    let addrs: Vec<SocketAddr> = addr_str
+    let addrs: Vec<SocketAddr> = master_endpoint(addr_str)?
         .to_socket_addrs()
         .with_context(|| format!("failed to resolve --pp-master '{addr_str}'"))?
         .collect();
@@ -121,7 +135,99 @@ pub(super) fn pad_slice<T: Copy>(src: &[T], len: usize, default: T) -> Vec<T> {
         .collect()
 }
 
-/// Per-slot unique token history (`0` = prompt-only, `> 0` = output count) for GPU penalties.
+impl PpStepWire {
+    /// Sparse merge has at most K candidates. A nonpositive top_k disables
+    /// the filter in the full sampler; it does not mean truncate to K. Temp
+    /// zero (including a compressed greedy frame) still only needs argmax.
+    pub(super) fn sparse_row(&self, row: usize) -> bool {
+        self.all_greedy
+            || self.temperatures.get(row).is_some_and(|&t| t <= 0.0)
+            || self
+                .top_ks
+                .get(row)
+                .is_some_and(|&k| (1..=super::stage_sparse_state::SPARSE_K as i32).contains(&k))
+    }
+
+    pub(super) fn sparse_batch(&self) -> bool {
+        (0..self.input.num_seqs as usize).all(|i| self.sparse_row(i))
+    }
+
+    /// An unfinished prompt has no sampled output. Neutralize its coefficients too, so
+    /// a chunk without a CSR never starts recording legacy per-slot history.
+    pub(crate) fn for_output_rows(mut self, outputs: impl IntoIterator<Item = bool>) -> Self {
+        if !self.input.is_pure_decode {
+            for (i, produces_output) in outputs.into_iter().enumerate() {
+                if !produces_output {
+                    if let Some(rep) = self.repetition_penalties.get_mut(i) {
+                        *rep = 1.0;
+                    }
+                    if let Some(pres) = self.presence_penalties.get_mut(i) {
+                        *pres = 0.0;
+                    }
+                    if let Some(freq) = self.frequency_penalties.get_mut(i) {
+                        *freq = 0.0;
+                    }
+                }
+            }
+        }
+        // The scheduler can also track counts for bias-only rows in a mixed batch.
+        self.penalty_csr = self.penalty_subset(0..self.input.num_seqs as usize);
+        self
+    }
+
+    fn row_has_penalty(&self, i: usize) -> bool {
+        self.repetition_penalties
+            .get(i)
+            .is_some_and(|&r| r > 0.0 && r != 1.0)
+            || self.presence_penalties.get(i).is_some_and(|&p| p != 0.0)
+            || self.frequency_penalties.get(i).is_some_and(|&f| f != 0.0)
+    }
+
+    /// Select original sequence rows, including empty rows, in micro-batch order.
+    pub(super) fn penalty_subset(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize> + Clone,
+    ) -> Option<Arc<PenaltyHistoryCsr>> {
+        let src = self.penalty_csr.as_ref()?;
+        let mut identity = rows.len() + 1 == src.offsets.len();
+        let mut entries = 0;
+        let mut active = false;
+        for (dst, i) in rows.clone().enumerate() {
+            let len = (src.offsets[i + 1] - src.offsets[i]) as usize;
+            let enabled = self.row_has_penalty(i);
+            identity &= dst == i && (enabled || len == 0);
+            if enabled {
+                active = true;
+                entries += len;
+            }
+        }
+        if !active {
+            return None;
+        }
+        if identity {
+            return Some(Arc::clone(src));
+        }
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut ids = Vec::with_capacity(entries);
+        let mut counts = Vec::with_capacity(entries);
+        offsets.push(0);
+        for i in rows {
+            if self.row_has_penalty(i) {
+                let range = src.offsets[i] as usize..src.offsets[i + 1] as usize;
+                ids.extend_from_slice(&src.ids[range.clone()]);
+                counts.extend_from_slice(&src.counts[range]);
+            }
+            offsets.push(ids.len() as i32);
+        }
+        Some(Arc::new(PenaltyHistoryCsr {
+            offsets,
+            ids,
+            counts,
+        }))
+    }
+}
+
+/// Legacy frames without a scheduler CSR use per-slot history for GPU penalties.
 #[derive(Default)]
 pub(super) struct SlotPenaltyHistory {
     slots: Vec<HashMap<i32, i32>>,
@@ -288,11 +394,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wire_frame_roundtrips_sampling_and_penalties() {
-        let frame = PpWireFrame {
+    fn penalty_frame() -> PpWireFrame {
+        PpWireFrame {
+            proposal_q: Vec::new(),
             step: PpStepWire {
                 input: sample_step_input(1, 6),
+                restore_gdn_copies: Vec::new(),
+                save_gdn_copies: Vec::new(),
                 graph_bucket: Some(1),
                 temperatures: vec![0.8],
                 top_ps: vec![0.9],
@@ -301,6 +409,11 @@ mod tests {
                 repetition_penalties: vec![1.15],
                 presence_penalties: vec![0.2],
                 frequency_penalties: vec![0.1],
+                penalty_csr: Some(Arc::new(PenaltyHistoryCsr {
+                    offsets: vec![0, 2],
+                    ids: vec![72, 13],
+                    counts: vec![0, 3],
+                })),
                 logit_bias: Vec::new(),
                 token_mask_bitmasks: Vec::new(),
                 want_logprobs: Vec::new(),
@@ -316,7 +429,31 @@ mod tests {
             kv_copy_src: Vec::new(),
             kv_copy_dst: Vec::new(),
             prefix_deltas: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn unrestricted_sampling_requires_the_full_vocabulary_but_greedy_does_not() {
+        let mut step = penalty_frame().step;
+        step.input.num_seqs = 2;
+        step.all_greedy = false;
+        step.temperatures = vec![0.0, 0.8];
+        for k in [-1, 0, 1, 64, 65] {
+            step.top_ks = vec![-1, k];
+            assert!(step.sparse_row(0));
+            assert_eq!(step.sparse_row(1), (1..=64).contains(&k));
+            assert_eq!(step.sparse_batch(), step.sparse_row(1));
+        }
+        step.top_ks.clear();
+        assert!(!step.sparse_batch());
+        step.temperatures.clear();
+        step.all_greedy = true;
+        assert!(step.sparse_batch());
+    }
+
+    #[test]
+    fn wire_frame_roundtrips_sampling_and_penalties() {
+        let frame = penalty_frame();
         let dec = PpWireFrame::decode(&frame.encode()).unwrap();
         assert_eq!(dec.mode, STEP_MODE_VERIFY6_DSPARK);
         assert_eq!(dec.micro_batch_id, 2);
@@ -326,11 +463,93 @@ mod tests {
         assert_eq!(dec.step.repetition_penalties, vec![1.15]);
         assert_eq!(dec.step.presence_penalties, vec![0.2]);
         assert_eq!(dec.step.frequency_penalties, vec![0.1]);
+        let csr = dec.step.penalty_csr.as_deref().unwrap();
+        assert_eq!(csr.offsets, [0, 2]);
+        assert_eq!(csr.ids, [72, 13]);
+        assert_eq!(csr.counts, [0, 3]);
+        let selected = super::super::stage_sparse_state::build_step_csr(&None, &dec.step, 1);
+        assert!(std::ptr::eq(selected.as_ref(), csr));
         assert!(dec.step.logit_bias.is_empty());
         assert!(dec.step.token_mask_bitmasks.is_empty());
         assert!(dec.step.want_logprobs.is_empty());
         assert!(dec.step.top_logprobs.is_empty());
         assert!(!dec.step.is_pure_greedy());
+    }
+
+    #[test]
+    fn penalty_csr_prefill_and_reordered_micro_batches() {
+        let mut step = penalty_frame().step;
+        step.input = sample_step_input(4, 4);
+        step.repetition_penalties = vec![1.2, 1.0, 1.0, 1.0];
+        step.frequency_penalties = vec![0.0, 0.5, 0.0, 0.0];
+        step.presence_penalties = vec![0.0, 0.0, 0.0, 0.2];
+        step.logit_bias = vec![vec![], vec![], vec![(9, 1.0)], vec![]];
+        step.penalty_csr = Some(Arc::new(PenaltyHistoryCsr {
+            offsets: vec![0, 2, 2, 3, 4],
+            ids: vec![72, 13, 9, 21],
+            counts: vec![0, 3, 1, 2],
+        }));
+        // Row 1 is unfinished, row 2 has bias but no penalties.
+        let step = step.for_output_rows([true, false, true, true]);
+        assert_eq!(step.frequency_penalties[1], 0.0);
+        assert_eq!(step.penalty_csr.as_ref().unwrap().offsets, [0, 2, 2, 2, 3]);
+        assert!(step.penalty_subset([1, 2].into_iter()).is_none());
+        let sub = step.penalty_subset([3, 2, 0].into_iter()).unwrap();
+        assert_eq!(sub.offsets, [0, 1, 1, 3]);
+        assert_eq!(sub.ids, [21, 72, 13]);
+        assert_eq!(sub.counts, [2, 0, 3]);
+
+        let step = penalty_frame().step;
+        let chunk = step.clone().for_output_rows([false]);
+        assert!(!chunk.has_penalties());
+        assert!(chunk.penalty_csr.is_none());
+        let last = step.clone().for_output_rows([true]);
+        assert!(Arc::ptr_eq(
+            last.penalty_csr.as_ref().unwrap(),
+            step.penalty_csr.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn penalty_csr_rejects_bad_extents_and_accepts_absent_history() {
+        let mut frame = penalty_frame();
+        let mut encoded = frame.encode();
+        assert!(PpWireFrame::decode(&encoded[..encoded.len() - 1]).is_err());
+        encoded.push(0);
+        assert!(PpWireFrame::decode(&encoded).is_err());
+        frame.step.penalty_csr = None;
+        assert!(
+            PpWireFrame::decode(&frame.encode())
+                .unwrap()
+                .step
+                .penalty_csr
+                .is_none()
+        );
+        for (offsets, ids, counts) in [
+            (vec![0], vec![], vec![]),
+            (vec![1, 1], vec![5], vec![0]),
+            (vec![0, -1], vec![], vec![]),
+            (vec![0, 2], vec![5], vec![0]),
+            (vec![0, 1], vec![5], vec![]),
+            (vec![0, 1], vec![-1], vec![1]),
+            (vec![0, 1], vec![5], vec![-1]),
+            (vec![0, i32::MAX], vec![], vec![]),
+        ] {
+            frame.step.penalty_csr = Some(Arc::new(PenaltyHistoryCsr {
+                offsets,
+                ids,
+                counts,
+            }));
+            assert!(PpWireFrame::decode(&frame.encode()).is_err());
+        }
+        frame.step.input.num_seqs = 2;
+        frame.step.seeds.push(100);
+        frame.step.penalty_csr = Some(Arc::new(PenaltyHistoryCsr {
+            offsets: vec![0, 2, 1],
+            ids: vec![5],
+            counts: vec![0],
+        }));
+        assert!(PpWireFrame::decode(&frame.encode()).is_err());
     }
 
     #[test]
@@ -354,8 +573,11 @@ mod tests {
         input.query_start_loc = vec![0, 1, 2, 3];
 
         let frame = PpWireFrame {
+            proposal_q: Vec::new(),
             step: PpStepWire {
                 input,
+                restore_gdn_copies: Vec::new(),
+                save_gdn_copies: Vec::new(),
                 graph_bucket: Some(4),
                 temperatures: vec![0.0, 0.0, 0.0],
                 top_ps: vec![1.0, 1.0, 1.0],
@@ -364,6 +586,7 @@ mod tests {
                 repetition_penalties: vec![1.0, 1.0, 1.0],
                 presence_penalties: vec![0.0, 0.0, 0.0],
                 frequency_penalties: vec![0.0, 0.0, 0.0],
+                penalty_csr: None,
                 logit_bias: logit_bias.clone(),
                 token_mask_bitmasks: token_mask_bitmasks.clone(),
                 want_logprobs: want_logprobs.clone(),
@@ -413,8 +636,11 @@ mod tests {
         input.is_pure_decode = true;
         input.max_q_len = 1;
         let frame = PpWireFrame {
+            proposal_q: Vec::new(),
             step: PpStepWire {
                 input,
+                restore_gdn_copies: Vec::new(),
+                save_gdn_copies: Vec::new(),
                 graph_bucket: Some(1),
                 temperatures: Vec::new(),
                 top_ps: Vec::new(),
@@ -423,6 +649,7 @@ mod tests {
                 repetition_penalties: Vec::new(),
                 presence_penalties: Vec::new(),
                 frequency_penalties: Vec::new(),
+                penalty_csr: None,
                 logit_bias: Vec::new(),
                 token_mask_bitmasks: Vec::new(),
                 want_logprobs: Vec::new(),
@@ -440,6 +667,9 @@ mod tests {
             prefix_deltas: Vec::new(),
         };
         assert!(frame.step.is_pure_greedy());
+        let mut extensions = WireWriter::with_capacity(0);
+        super::super::wire_ext::encode_step_extensions(&mut extensions, &frame.step);
+        assert!(extensions.buf.is_empty());
         let encoded = frame.encode();
         let dec = PpWireFrame::decode(&encoded).unwrap();
         assert!(dec.step.is_pure_greedy());
@@ -484,6 +714,8 @@ mod tests {
         );
 
         let verify_empty = StageStepReply::Verify6Dspark {
+            groups: Vec::new(),
+            paired_horizon: false,
             accepted_counts: vec![2],
             accepted_tokens: vec![1, 2],
             new_drafts: vec![3],
@@ -526,6 +758,8 @@ mod tests {
             (
                 3u32,
                 StageStepReply::Verify6Dspark {
+                    groups: Vec::new(),
+                    paired_horizon: false,
                     accepted_counts: vec![2, 1],
                     accepted_tokens: vec![11, 12, 21],
                     new_drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],

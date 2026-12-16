@@ -21,6 +21,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 namespace {
@@ -90,11 +91,14 @@ struct Tp4Top1BufsPod {
 
 struct Tp4LlGroup {
   const void* key = nullptr;
-  std::mutex mu;
+  std::weak_ptr<const void> owner;
+  // g_ll_registry_mu protects the rendezvous and pins, never CUDA work.
   std::condition_variable cv;
-  bool rank_ready[kTp4] = {false, false, false, false};
+  uint32_t arrived = 0;
   int32_t ready_count = 0;
-  int32_t ref_count = 0;
+  int32_t ref_count = 0;  // In-flight initializers and live handles.
+  cudaError_t init_error = cudaSuccess;
+  const char* error_ctx = nullptr;
   int32_t device_ids[kTp4] = {-1, -1, -1, -1};
 
   // Peer-accessible NVLink P2P buffers (indexed by rank 0..3)
@@ -111,7 +115,7 @@ struct Tp4LlGroup {
   uint32_t* seq[kTp4] = {nullptr, nullptr, nullptr, nullptr};
   uint32_t* top1_seq[kTp4] = {nullptr, nullptr, nullptr, nullptr};
 
-  void free_all_locked() {
+  void free_all() {
     for (int r = 0; r < kTp4; ++r) {
       if (device_ids[r] < 0) continue;
       onecat::detail::ScopedDevice guard(device_ids[r]);
@@ -137,6 +141,15 @@ struct Tp4LlRankHandle {
 
 std::mutex g_ll_registry_mu;
 std::unordered_map<const void*, std::shared_ptr<Tp4LlGroup>> g_ll_registry;
+
+// Keep a failed rendezvous discoverable until every distinct rank has entered,
+// even if the last initializer has already freed all device storage.
+void retire_ll_group_locked(const std::shared_ptr<Tp4LlGroup>& group) {
+  if (group->ref_count != 0) return;
+  if (group->init_error != cudaSuccess && group->arrived != (1u << kTp4) - 1u) return;
+  auto it = g_ll_registry.find(group->key);
+  if (it != g_ll_registry.end() && it->second == group) g_ll_registry.erase(it);
+}
 
 // ============================================================================
 // Device PTX Helpers (Zero Local Memory, Zero __threadfence_system)
@@ -683,66 +696,56 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
   }
 
   const void* key = impl->p2p_group.get();
-  std::shared_ptr<Tp4LlGroup> group;
-  {
-    std::lock_guard<std::mutex> lk(g_ll_registry_mu);
-    auto& slot = g_ll_registry[key];
-    if (!slot) {
-      slot = std::make_shared<Tp4LlGroup>();
-      slot->key = key;
-    }
-    group = slot;
-  }
-
   const int32_t rk = impl->rank;
   const int32_t dev = impl->device_id;
-
-  // Allocate this rank's own NVLink P2P + scratch buffers on its own device.
-  uint4* p_ar = nullptr;
-  uint4* p_lora = nullptr;
-  uint4* p_hb = nullptr;
-  unsigned char* p_df = nullptr;
-  uint4* p_top1 = nullptr;
-  float* p_sq = nullptr;
-  float* p_dpart = nullptr;
-  uint32_t* p_bar = nullptr;
-  uint32_t* p_seq = nullptr;
-  uint32_t* p_tseq = nullptr;
-
-  bool need_alloc = false;
-  {
-    std::lock_guard<std::mutex> lk(group->mu);
-    if (!group->rank_ready[rk]) {
-      need_alloc = true;
-    }
-    group->ref_count += 1;
+  const uint32_t bit = 1u << rk;
+  std::unique_lock<std::mutex> lk(g_ll_registry_mu);
+  auto& slot = g_ll_registry[key];
+  if (!slot || slot->owner.expired()) {
+    // An abandoned failed group must not poison a reused communicator address.
+    slot = std::make_shared<Tp4LlGroup>();
+    slot->key = key;
+    slot->owner = impl->p2p_group;
+    std::erase_if(g_ll_registry, [](const auto& entry) {
+      return entry.second && entry.second->owner.expired() && entry.second->ref_count == 0;
+    });
   }
+  auto group = slot;
+  const bool need_alloc = (group->arrived & bit) == 0;
+  group->arrived |= bit;
+  if (group->init_error != cudaSuccess) {
+    retire_ll_group_locked(group);
+    lk.unlock();
+    return onecat::detail::check_cuda(group->init_error, group->error_ctx);
+  }
+  ++group->ref_count;
+  lk.unlock();
 
-  if (need_alloc) {
-    onecat::detail::ScopedDevice guard(dev);
-    if (guard.err != cudaSuccess) {
-      return onecat::detail::check_cuda(guard.err, "onecat_p2p_ll_init(dev)");
-    }
-    auto cleanup_local = [&]() {
-      if (p_ar) cudaFree(p_ar);
-      if (p_lora) cudaFree(p_lora);
-      if (p_hb) cudaFree(p_hb);
-      if (p_df) cudaFree(p_df);
-      if (p_top1) cudaFree(p_top1);
-      if (p_sq) cudaFree(p_sq);
-      if (p_dpart) cudaFree(p_dpart);
-      if (p_bar) cudaFree(p_bar);
-      if (p_seq) cudaFree(p_seq);
-      if (p_tseq) cudaFree(p_tseq);
-    };
+  // Claim each rank once. Only its initializer writes these slots; no handle
+  // escapes until all four ranks have finished, including handle allocation.
+  std::unique_ptr<Tp4LlRankHandle> h(new (std::nothrow) Tp4LlRankHandle{group, rk, dev});
+  cudaError_t error = h ? cudaSuccess : cudaErrorMemoryAllocation;
+  const char* error_ctx = "onecat_p2p_ll_init(handle)";
+  auto prepare_rank = [&]() -> bool {
     auto chk = [&](cudaError_t e, const char* ctx) -> bool {
-      if (e != cudaSuccess) {
-        cleanup_local();
-        onecat::detail::check_cuda(e, ctx);
-        return false;
-      }
-      return true;
+      if (e == cudaSuccess) return true;
+      error = e;
+      error_ctx = ctx;
+      return false;
     };
+    onecat::detail::ScopedDevice guard(dev);
+    if (!chk(guard.err, "onecat_p2p_ll_init(dev)")) return false;
+    group->device_ids[rk] = dev;
+    auto& p_ar = group->ar[rk];
+    auto& p_lora = group->lora[rk];
+    auto& p_hb = group->hb[rk];
+    auto& p_df = group->dflash_ar[rk];
+    auto& p_top1 = group->top1[rk];
+    auto& p_sq = group->sq[rk];
+    auto& p_dpart = group->dpart[rk];
+    auto& p_bar = group->bar[rk];
+    auto& p_seq = group->seq[rk];
+    auto& p_tseq = group->top1_seq[rk];
     if (!chk(cudaMalloc(&p_ar, kArTotalBytes), "ll_alloc(ar)") ||
         !chk(cudaMemset(p_ar, 0x7f, kArTotalBytes), "ll_init(ar)") ||
         !chk(cudaMalloc(&p_lora, kLoraTotalBytes), "ll_alloc(lora)") ||
@@ -766,48 +769,49 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
         !chk(cudaMalloc(&p_tseq, kSeqBytes), "ll_alloc(top1_seq)") ||
         !chk(cudaMemset(p_tseq, 0, kSeqBytes), "ll_init(top1_seq)") ||
         !chk(cudaDeviceSynchronize(), "ll_init(sync)")) {
-      std::lock_guard<std::mutex> lk(group->mu);
-      group->ref_count -= 1;
-      return ONECAT_ERR_CUDA;
+      return false;
     }
 
     // Eagerly force-load P2P-LL CUDA kernels on this rank's device so CUDA 12
     // lazy module loading never acquires libcudart's global lock while another
     // concurrent comm group is spin-waiting on NVLink.
     cudaFuncAttributes attr{};
-    (void)cudaFuncGetAttributes(&attr, p2p_ll_top1x_tp4_kernel);
-    (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_h2048_tp4_kernel);
+    const bool loaded =
+        chk(cudaFuncGetAttributes(&attr, p2p_ll_top1x_tp4_kernel), "ll_init(top1_preload)") &&
+        chk(cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_h2048_tp4_kernel),
+            "ll_init(dflash_preload)");
     (void)cudaGetLastError();
+    return loaded;
+  };
+  const bool prepared = h && need_alloc && prepare_rank();
 
-    std::unique_lock<std::mutex> lk(group->mu);
-    if (!group->rank_ready[rk]) {
-      group->device_ids[rk] = dev;
-      group->ar[rk] = p_ar;
-      group->lora[rk] = p_lora;
-      group->hb[rk] = p_hb;
-      group->dflash_ar[rk] = p_df;
-      group->top1[rk] = p_top1;
-      group->sq[rk] = p_sq;
-      group->dpart[rk] = p_dpart;
-      group->bar[rk] = p_bar;
-      group->seq[rk] = p_seq;
-      group->top1_seq[rk] = p_tseq;
-      group->rank_ready[rk] = true;
-      group->ready_count += 1;
+  lk.lock();
+  if (group->init_error == cudaSuccess && group->ready_count != kTp4) {
+    if (error != cudaSuccess) {
+      group->init_error = error;
+      group->error_ctx = error_ctx;
       group->cv.notify_all();
-    } else {
-      lk.unlock();
-      cleanup_local();
-      lk.lock();
+    } else if (prepared && ++group->ready_count == kTp4) {
+      group->cv.notify_all();
     }
-    group->cv.wait(lk, [&]() { return group->ready_count == kTp4; });
-  } else {
-    std::unique_lock<std::mutex> lk(group->mu);
-    group->cv.wait(lk, [&]() { return group->ready_count == kTp4; });
+  }
+  group->cv.wait(lk, [&]() {
+    return group->init_error != cudaSuccess || group->ready_count == kTp4;
+  });
+  if (group->init_error != cudaSuccess || !h) {
+    // A failed extra handle cannot invalidate an already usable group.
+    if (group->init_error != cudaSuccess) {
+      error = group->init_error;
+      error_ctx = group->error_ctx;
+    }
+    const bool last = --group->ref_count == 0;
+    retire_ll_group_locked(group);
+    lk.unlock();
+    if (last) group->free_all();
+    return onecat::detail::check_cuda(error, error_ctx);
   }
 
-  auto* h = new Tp4LlRankHandle{group, rk, dev};
-  *out_handle = h;
+  *out_handle = h.release();
   return ONECAT_OK;
 }
 
@@ -818,26 +822,12 @@ void onecat_p2p_ll_release(void* handle) {
   delete h;
   if (!group) return;
 
-  bool do_free = false;
-  const void* key = group->key;
   {
-    std::lock_guard<std::mutex> lk(group->mu);
-    group->ref_count -= 1;
-    if (group->ref_count <= 0) {
-      do_free = true;
-    }
+    std::lock_guard<std::mutex> lk(g_ll_registry_mu);
+    if (--group->ref_count != 0) return;
+    retire_ll_group_locked(group);
   }
-  if (do_free) {
-    {
-      std::lock_guard<std::mutex> lk(g_ll_registry_mu);
-      auto it = g_ll_registry.find(key);
-      if (it != g_ll_registry.end() && it->second.get() == group.get()) {
-        g_ll_registry.erase(it);
-      }
-    }
-    std::lock_guard<std::mutex> lk(group->mu);
-    group->free_all_locked();
-  }
+  group->free_all();
 }
 
 OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs) {

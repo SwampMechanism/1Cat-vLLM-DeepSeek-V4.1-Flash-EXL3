@@ -18,7 +18,7 @@ use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -66,6 +66,7 @@ async fn main() -> Result<()> {
             embed_from,
             qpn2,
             no_dedup_replicated,
+            exl3_ep,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -79,6 +80,7 @@ async fn main() -> Result<()> {
             embed_from,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
+            exl3_ep,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
@@ -162,6 +164,7 @@ async fn main() -> Result<()> {
             embed_from,
             tp,
             pp,
+            pp_stage,
             devices,
             max_context,
             max_concurrency,
@@ -182,41 +185,43 @@ async fn main() -> Result<()> {
                 None => (false, false),
             };
             let external_dspark = dspark_dir.is_some();
-            let (effective_model_dir, resolved_pack) =
-                if model.is_dir() && model.join("config.json").is_file() {
-                    let pack = pack_dir.unwrap_or_else(|| {
-                        if model.join("rank0.1cw").is_file() {
-                            model.clone()
-                        } else {
-                            Default::default()
-                        }
-                    });
-                    (model, pack)
-                } else if let Some(ref p) = pack_dir {
-                    let m = if p.join("config.json").is_file() {
-                        p.clone()
+            let (effective_model_dir, resolved_pack) = if model.is_dir()
+                && model.join("config.json").is_file()
+            {
+                let pack = pack_dir.unwrap_or_else(|| {
+                    if model.join("rank0.1cw").is_file() || model.join("stage_info.json").is_file()
+                    {
+                        model.clone()
                     } else {
-                        model
-                    };
-                    (m, p.clone())
+                        Default::default()
+                    }
+                });
+                (model, pack)
+            } else if let Some(ref p) = pack_dir {
+                let m = if p.join("config.json").is_file() {
+                    p.clone()
                 } else {
-                    let (m, p, _) = resolve_model_and_pack(
-                        &model,
-                        None,
-                        cache_dir.as_deref(),
-                        None,
-                        resolved_tp,
-                        pp,
-                        0,
-                        PackOverlayArgs {
-                            dflash2_dir,
-                            dspark_dir,
-                            embed_from,
-                            prepack_qpn2: true,
-                        },
-                    )?;
-                    (m, p)
+                    model
                 };
+                (m, p.clone())
+            } else {
+                let (m, p, _) = resolve_model_and_pack(
+                    &model,
+                    None,
+                    cache_dir.as_deref(),
+                    None,
+                    resolved_tp,
+                    pp,
+                    pp_stage,
+                    PackOverlayArgs {
+                        dflash2_dir,
+                        dspark_dir,
+                        embed_from,
+                        prepack_qpn2: true,
+                    },
+                )?;
+                (m, p)
+            };
             let defaults = EngineConfig::default();
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(
@@ -232,6 +237,7 @@ async fn main() -> Result<()> {
                 pack_dir: resolved_pack,
                 tp_size: resolved_tp,
                 pp_size: pp,
+                pp_stage,
                 devices,
                 max_context: max_context.unwrap_or(0),
                 max_concurrency,
@@ -252,7 +258,7 @@ async fn main() -> Result<()> {
                     model_cfg.mtp_num_hidden_layers = model_cfg.mtp_num_hidden_layers.max(1);
                 }
             }
-            let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model_cfg)?;
+            let plan = onecat_engine::resolve_execution_plan(&cfg, &hw, &model_cfg)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {

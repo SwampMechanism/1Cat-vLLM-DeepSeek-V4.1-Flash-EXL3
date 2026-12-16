@@ -39,6 +39,19 @@ impl TokenMaskProvider for ForcedSingleTokenMask {
 
 impl ContinuousScheduler {
     pub(super) fn build_prefill_step(&mut self, budget: usize) -> Option<ScheduledStep> {
+        self.build_prefill_from(budget, None)
+    }
+
+    // A PP continuation may reserve KV immediately after the *submitted* prompt end.
+    // Do not advance prompt_processed, publish prefix blocks or re-admit a sequence here.
+    pub(super) fn build_prefill_from(
+        &mut self,
+        budget: usize,
+        single_start: Option<usize>,
+    ) -> Option<ScheduledStep> {
+        if single_start.is_some() && self.running.len() != 1 {
+            return None;
+        }
         let mut token_ids = Vec::new();
         let mut positions = Vec::new();
         let mut slot_mapping = Vec::new();
@@ -74,11 +87,11 @@ impl ContinuousScheduler {
                 continue;
             }
             let seq_id = self.running[idx].req.id;
-            let start = self.running[idx].prompt_processed;
+            let start = single_start.unwrap_or(self.running[idx].prompt_processed);
             let prompt_len = self.running[idx].req.prompt_tokens.len();
-            let left = prompt_len - start;
-            let chunk = self.choose_prefill_chunk(idx, left, remaining_budget);
-            if !self.can_ensure_kv(seq_id, start, chunk) {
+            let left = prompt_len.checked_sub(start)?;
+            let chunk = self.choose_prefill_chunk(idx, start, left, remaining_budget);
+            if chunk == 0 || !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
 
@@ -157,6 +170,11 @@ impl ContinuousScheduler {
                 if let Some((src_prefix_slot, pin_hash)) = seq.pending_gdn_restore.take() {
                     restore_gdn_copies.push((src_prefix_slot, seq.gdn_slot));
                     pinned_restore_hashes.push(pin_hash);
+                    // Restoring the window does not initialize C2 or clear a previous
+                    // owner's Engram history. Reset before seeding the fresh logical slot.
+                    if self.pp_mla_windows {
+                        reset_state_slots.push(seq.gdn_slot);
+                    }
                     seq.needs_gdn_reset = false;
                 } else if seq.needs_gdn_reset {
                     reset_state_slots.push(seq.gdn_slot);

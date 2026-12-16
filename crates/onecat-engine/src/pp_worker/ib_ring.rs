@@ -128,7 +128,18 @@ struct IbRecvSyncState {
     posted_seq: u64,
     slot_consumed_seq: [u64; PP_RING_SLOTS],
     full_buf_free_seq: u64,
+    // A device-ordered permit for exactly one physical successor, not a
+    // watermark. A ring step in between consumes the opportunity.
+    full_after_event: Option<u64>,
+    early_full_seq: Option<u64>,
     aborted: Option<String>,
+}
+
+impl IbRecvSyncState {
+    fn full_ready(&self, seq: u64, rolling: bool) -> bool {
+        self.aborted.is_none()
+            && (self.full_buf_free_seq > seq || (rolling && self.full_after_event == Some(seq)))
+    }
 }
 
 /// Cross-thread CUDA event & ordering bridge between Rank 0's dedicated non-blocking IB Receiver
@@ -136,13 +147,17 @@ struct IbRecvSyncState {
 pub(super) struct PpIbRecvShared {
     ev_recv_done: [Mutex<Event>; PP_RING_SLOTS],
     ev_recv_consumed: [Mutex<Event>; PP_RING_SLOTS],
+    ev_full_read: Option<Mutex<Event>>,
     sync: Mutex<IbRecvSyncState>,
     cv: Condvar,
 }
 
 impl PpIbRecvShared {
-    pub(super) fn new(sess: &Session) -> Result<Self> {
+    pub(super) fn new(sess: &Session, handoff: bool) -> Result<Self> {
         Ok(Self {
+            ev_full_read: handoff
+                .then(|| Event::new(sess, false).map(Mutex::new))
+                .transpose()?,
             ev_recv_done: [
                 Mutex::new(Event::new(sess, false)?),
                 Mutex::new(Event::new(sess, false)?),
@@ -178,7 +193,8 @@ impl PpIbRecvShared {
 
     /// Waits until the IB Receiver Thread has posted `ncclRecv` + recorded `ev_recv_done`
     /// for `step_seq` (returns immediately in ~0.1 us when pre-posted ahead of compute!).
-    pub(super) fn wait_recv_posted(&self, step_seq: u64) -> Result<()> {
+    /// Returns true only if the receiver used a device permit before host release.
+    pub(super) fn wait_recv_posted(&self, step_seq: u64) -> Result<bool> {
         let mut st = self
             .sync
             .lock()
@@ -195,7 +211,7 @@ impl PpIbRecvShared {
         if let Some(ref msg) = st.aborted {
             bail!("PP IB receiver aborted: {msg}");
         }
-        Ok(())
+        Ok(st.early_full_seq == Some(step_seq))
     }
 
     /// Enqueues a hardware GPU wait on `compute_stream` for `ev_recv_done[slot]` (zero CPU sync).
@@ -240,10 +256,7 @@ impl PpIbRecvShared {
         async_gen: u64,
         pp_recv_stream: OnecatStream,
     ) -> Result<()> {
-        if async_gen < (PP_RING_SLOTS as u64) {
-            return Ok(());
-        }
-        let need_consumed = async_gen - (PP_RING_SLOTS as u64) + 1;
+        let need_consumed = async_gen.saturating_sub(PP_RING_SLOTS as u64 - 1);
         {
             let mut st = self
                 .sync
@@ -258,6 +271,13 @@ impl PpIbRecvShared {
                     .wait(st)
                     .map_err(|_| anyhow::anyhow!("PpIbRecvShared condvar poisoned"))?;
             }
+            // First-generation and already-consumed slots bypass the loop.
+            if let Some(ref msg) = st.aborted {
+                bail!("PP IB receiver aborted before ring receive: {msg}");
+            }
+        }
+        if need_consumed == 0 {
+            return Ok(());
         }
         let ev = self.ev_recv_consumed[slot & 1]
             .lock()
@@ -266,12 +286,37 @@ impl PpIbRecvShared {
         Ok(())
     }
 
-    fn wait_full_buf_free(&self, step_seq: u64) -> Result<()> {
+    /// Called on PP1 rank 0, after the root's broadcast waits and the final
+    /// unpack read. The next full step cannot record this event again until
+    /// its own receive has been posted. Ring receives use different buffers.
+    pub(super) fn release_next_full(&self, seq: u64, stream: OnecatStream) -> Result<()> {
+        let next = seq.checked_add(1).context("PP step sequence exhausted")?;
+        self.full_read_event()?.record(stream)?;
+        let mut st = self
+            .sync
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PP receive lock poisoned"))?;
+        if st.aborted.is_none() {
+            st.full_after_event = Some(next);
+        }
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn full_read_event(&self) -> Result<std::sync::MutexGuard<'_, Event>> {
+        self.ev_full_read
+            .as_ref()
+            .context("missing full PP ingress fence")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PP ingress fence poisoned"))
+    }
+
+    fn wait_full_buf_free(&self, step_seq: u64, rolling: bool, stream: OnecatStream) -> Result<()> {
         let mut st = self
             .sync
             .lock()
             .map_err(|_| anyhow::anyhow!("PpIbRecvShared mutex poisoned"))?;
-        while st.full_buf_free_seq <= step_seq {
+        while !st.full_ready(step_seq, rolling) {
             if let Some(ref msg) = st.aborted {
                 bail!("PP IB receiver aborted waiting for full buf: {msg}");
             }
@@ -279,6 +324,14 @@ impl PpIbRecvShared {
                 .cv
                 .wait(st)
                 .map_err(|_| anyhow::anyhow!("PpIbRecvShared condvar poisoned"))?;
+        }
+        let early = st.full_buf_free_seq <= step_seq;
+        st.full_after_event = None;
+        st.early_full_seq = early.then_some(step_seq);
+        drop(st);
+        if early {
+            let event = self.full_read_event()?;
+            stream_wait_event(stream, &event)?;
         }
         Ok(())
     }
@@ -291,11 +344,34 @@ impl PpIbRecvShared {
     }
 }
 
+#[test]
+fn early_full_buffer_permit_is_not_a_watermark_or_ring_credit() {
+    let mut st = IbRecvSyncState {
+        full_buf_free_seq: 17,
+        full_after_event: Some(17),
+        ..Default::default()
+    };
+    assert!(st.full_ready(16, false));
+    assert!(st.full_ready(17, true));
+    assert!(!st.full_ready(17, false)); // no early receive for draft tail or decode
+    assert!(!st.full_ready(18, true)); // intervening ring step
+    st.full_after_event = None;
+    assert!(!st.full_ready(17, true));
+    st.full_buf_free_seq = 19;
+    assert!(st.full_ready(18, false));
+    assert!(!st.full_ready(19, true));
+    st.full_after_event = Some(19);
+    st.aborted = Some("shutdown".into());
+    assert!(!st.full_ready(18, false));
+    assert!(!st.full_ready(19, true));
+}
+
 enum IbRecvCmd {
     Post {
         step_seq: u64,
         nbytes: usize,
         async_gen: Option<u64>,
+        rolling: bool,
     },
     Shutdown,
 }
@@ -352,12 +428,14 @@ impl PpIbRecvWorker {
         step_seq: u64,
         nbytes: usize,
         async_gen: Option<u64>,
+        rolling: bool,
     ) -> Result<()> {
         self.tx
             .send(IbRecvCmd::Post {
                 step_seq,
                 nbytes,
                 async_gen,
+                rolling,
             })
             .map_err(|_| anyhow::anyhow!("PP IB receiver thread disconnected"))
     }
@@ -403,6 +481,7 @@ fn ib_recv_worker_main(
                 step_seq,
                 nbytes,
                 async_gen,
+                rolling,
             } => {
                 let res = (|| -> Result<()> {
                     if nbytes == 0 {
@@ -428,7 +507,7 @@ fn ib_recv_worker_main(
                             .map_err(|_| anyhow::anyhow!("ev_recv_done mutex poisoned"))?;
                         ev.record(raw_stream)?;
                     } else {
-                        shared.wait_full_buf_free(step_seq)?;
+                        shared.wait_full_buf_free(step_seq, rolling, raw_stream)?;
                         ops_comm::recv(&pp_recv_comm, full_ptr, nbytes, recv_peer, raw_stream)?;
                         stream_sync(raw_stream)?;
                     }

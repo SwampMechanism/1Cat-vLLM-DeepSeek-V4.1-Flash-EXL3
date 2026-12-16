@@ -283,7 +283,10 @@ fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
     let ScheduledWork::Standard(d) = sched_pp.schedule_next().unwrap() else {
         panic!();
     };
-    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], true, &tok);
+    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], &[4], None, &tok);
+    assert_eq!(cs_pp.mtp_draft_proposed, 4);
+    assert_eq!(cs_pp.mtp_draft_accepted, 4);
+    assert_eq!(cs_pp.mtp_draft_delivered, 2);
     assert_eq!(cs_pp.mtp_rounds, 1);
     assert_eq!(cs_pp.mtp_verified_tokens, 5);
     assert_eq!(cs_pp.mtp_accepted_tokens, 2);

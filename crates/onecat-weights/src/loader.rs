@@ -18,7 +18,10 @@ use onecat_ops::{
 };
 use tracing::info;
 
-use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
+mod collective;
+use collective::StagedRank;
+
+use crate::format::{OnecwHeader, OnecwManifest};
 use crate::loader_io::{
     advise_dontneed, advise_sequential, infer_wna16_group_sizes, pread_parallel,
     repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
@@ -107,45 +110,13 @@ impl WeightArena {
         Ok((header, manifest))
     }
 
-    /// Check every local shard before starting any NVLink broadcasts.
-    pub fn validate_pack(dir: &Path, tp: usize, pp: usize, stage: usize) -> Result<()> {
-        for rank in 0..tp {
-            let path = Self::rank_file_path(dir, rank);
-            let (_, h) = OnecwHeader::open(&path)?;
-            if (
-                h.rank as usize,
-                h.world_size as usize,
-                h.tp_size as usize,
-                h.pp_size as usize,
-                h.reserved as usize,
-            ) != (rank, tp, tp, pp, stage)
-            {
-                bail!(
-                    "{} has rank {} of {}, TP={}, PP={}, stage={} (expected rank {rank} of {tp}, TP={tp}, PP={pp}, stage={stage})",
-                    path.display(),
-                    h.rank,
-                    h.world_size,
-                    h.tp_size,
-                    h.pp_size,
-                    h.reserved
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Streams `rank{rank}.1cw` into a single 256B-aligned VRAM Weight Arena,
-    /// broadcasts replicated weights over NVLink when `world_size > 1`, and optionally
-    /// repacks NVFP4 raw weights in-place to SM70 QPN2 layout.
-    pub fn load_rank(
+    fn stage_rank(
         sess: &Session,
-        comm: Option<&Comm>,
         pack_dir: &Path,
         rank: usize,
         world_size: usize,
         opts: &LoadOptions,
-    ) -> Result<Self> {
-        let t_total = Instant::now();
+    ) -> Result<StagedRank> {
         let path = Self::rank_file_path(pack_dir, rank);
 
         let t_hdr = Instant::now();
@@ -249,22 +220,39 @@ impl WeightArena {
                 }
             }
         }
-        let pread_h2d_s = t_io.elapsed().as_secs_f64();
+        Ok(StagedRank {
+            arena,
+            header,
+            manifest,
+            header_s,
+            pread_h2d_s: t_io.elapsed().as_secs_f64(),
+            ple_evict,
+            actual_evict_bytes,
+        })
+    }
 
+    fn finish_rank(
+        sess: &Session,
+        broadcast: Option<&Comm>,
+        pack_dir: &Path,
+        rank: usize,
+        opts: &LoadOptions,
+        staged: StagedRank,
+        t_total: Instant,
+    ) -> Result<Self> {
+        let StagedRank {
+            arena,
+            header,
+            manifest,
+            header_s,
+            pread_h2d_s,
+            ple_evict,
+            actual_evict_bytes,
+        } = staged;
         // 2. Replicate shared tensors [0..replicated_bytes) from rank 0 over NVLink P2P
         let t_bcast = Instant::now();
         let replicated_bytes = manifest.replicated_bytes as usize;
-        let needs_broadcast = world_size > 1
-            && replicated_bytes > 0
-            && (header.flags & ONECW_FLAG_REPLICATED_OMITTED != 0
-                || manifest.file_data_offset_in_arena > 0);
-        if needs_broadcast {
-            let comm = comm.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "rank {rank} requires NVLink broadcast for {} replicated bytes, but Comm is None",
-                    replicated_bytes
-                )
-            })?;
+        if let Some(comm) = broadcast {
             let comm_stream = sess.comm_stream();
             ops_comm::broadcast(
                 comm,

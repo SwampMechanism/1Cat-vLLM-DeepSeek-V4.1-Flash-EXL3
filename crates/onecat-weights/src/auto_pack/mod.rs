@@ -129,17 +129,24 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         );
     }
 
-    let cache = match cache_root {
-        Some(r) => PackCache::new(r),
-        None => PackCache::default_location(),
-    };
-    let canonical_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    let cache = cache_root.map_or_else(PackCache::default_location, PackCache::new);
     let cfg_dir = if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))
     } else {
         model_path
     };
+    // The V4.1 dispatcher consumes the whole directory even when invoked via
+    // a single shard or index. Invalidate prior embedded-DSpark misdetections.
+    let v41 = fmt == SourceFormat::Safetensors && detect::v41_cache_source(cfg_dir)?;
+    let source = if v41 { cfg_dir } else { model_path };
+    let canonical_model = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let paired = v41 && pp_stage > 0 && pp_stage.checked_add(1) == Some(pp_size);
     let base_tag = match fmt {
+        // Old PP1 entries could be published without the now-required draft.
+        _ if paired && (opts.dspark_dir.is_some() || (pp_size, tp_size) == (2, 4)) => {
+            "auto_v2_st_v41_exl3_mul1_v1_widths_dspark5"
+        }
+        SourceFormat::Safetensors if v41 => "auto_v2_st_v41_exl3_mul1_v1_widths",
         SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
         SourceFormat::Safetensors => "auto_v2_st",
         SourceFormat::Gguf => "auto_v22_gguf",
@@ -154,23 +161,27 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         format_version: ONECW_VERSION,
     };
 
-    if let Some(hit) = cache.lookup(&key)?
-        && (fmt != SourceFormat::Gguf
-            || (hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(&hit)))
-    {
+    let current = |hit: &PathBuf| match fmt {
+        SourceFormat::Gguf => {
+            hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(hit)
+        }
+        _ => !paired || opts.dspark_dir.is_none() || detect::v41_draft_current(hit, tp_size),
+    };
+    if let Some(hit) = cache.lookup(&key)?.filter(current) {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT: reusing pre-packed .1cw weights");
         return Ok(hit);
     }
 
     let _lock = cache.acquire_lock(&key)?;
-    if let Some(hit) = cache.lookup(&key)?
-        && (fmt != SourceFormat::Gguf
-            || (hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(&hit)))
-    {
+    if let Some(hit) = cache.lookup(&key)?.filter(current) {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT after lock: reusing pre-packed .1cw weights");
         return Ok(hit);
     }
-    cache.check_disk_space(model_path)?;
+    // V4.1 checks the destination in the stage packer after inspecting its
+    // headers. Counting both PP stages and external Engram tables is incorrect.
+    if !v41 {
+        cache.check_disk_space(model_path)?;
+    }
     eprintln!(
         "[onecat auto-pack] stage=packing progress=5% model={} format={} tp={} cache={}",
         model_path.display(),
@@ -193,6 +204,12 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         )?,
         SourceFormat::Onecw => unreachable!(),
     };
+    if v41
+        && (staging.target_path() != cache.entry_dir(&key)?
+            || key.quant_tag != pack_tag(base_tag, opts)?)
+    {
+        bail!("DeepSeek-V4.1 source, draft or EXL3 plan changed while packing");
+    }
     let committed = staging.commit()?;
     eprintln!(
         "[onecat auto-pack] stage=done progress=100% arch={} disk={:.2}GB elapsed={:.1}s out={}",
@@ -206,7 +223,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
 
 /// Pure-Rust streaming HuggingFace Safetensors -> `.1cw` v1 packer supporting:
 /// - `Qwen4Moe` (FP8 block-128 MoE + GDN + QSA + 4-stream mHC + PLE + optional DFlash2)
-/// - `DeepseekV41` (FP8 block-32 MLA + mHC + 384 MXFP4 experts + optional DSpark5)
+/// - `DeepseekV41` (FP8 block-32 MLA + mHC + MXFP4/EXL3 experts + optional DSpark5)
 /// - `Qwen3_5ForConditionalGeneration` / `Qwen3.8-27B-QUASAR-NVFP4` (GDN + gated FullAttn + NVFP4 + MTP + ViT)
 /// - Standard Llama / Qwen2 / Qwen2.5 / Qwen3 / Qwen3.6 dense GQA (FP16 / BF16 / FP8 / NVFP4)
 pub fn pack_hf_safetensors_to_onecw(

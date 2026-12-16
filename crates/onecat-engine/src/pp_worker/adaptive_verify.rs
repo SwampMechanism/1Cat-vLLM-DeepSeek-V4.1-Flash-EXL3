@@ -3,14 +3,16 @@
 
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
 
-use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
+use super::wire::{
+    B1_TRIAL_ID, PpStepWire, PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE,
+};
 
 /// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..16`).
 pub(super) const DSPARK_MAX_CONCURRENCY: usize = 16;
 
 /// Number of reserved physical staging blocks per sequence slot so cross-round prelaunch
 /// NEVER aborts when crossing 16-token KV block boundaries while prior blocks drain.
-pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 4;
+pub(super) const STAGING_BLOCKS_PER_SLOT: usize = onecat_plan::exl3::STAGING_BLOCKS_PER_SLOT;
 
 /// `#1690` batch-adaptive draft-width breakpoints `(min_total_batch, draft_k)`:
 /// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2` (`verify_k = 1 + draft_k`).
@@ -59,14 +61,136 @@ pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
     shapes
 }
 
+/// PP2 has larger verify slices than PP4: C5..7 needs up to 4x5, C9..15
+/// up to 8x4 and C16 needs 8x3. Cover the smaller tails too, without
+/// capturing buckets that cannot be reached at this concurrency cap.
+pub(super) fn stage_verify_shapes(pp: usize, cap: usize, dynamic: bool) -> Vec<(usize, usize)> {
+    if pp != 2 {
+        return verify_capture_shapes(dynamic);
+    }
+    let mut shapes = Vec::new();
+    for c in 1..=cap.min(DSPARK_MAX_CONCURRENCY) {
+        let k = resolve_dspark_verify_k(c, dynamic);
+        // Only a subset may be eligible. Three or fewer run unsplit.
+        let max_vb = if c < 4 { c } else { c.div_ceil(2).max(3) };
+        for vb in [1, 2, 3, 4, 8] {
+            if vb > cap || shapes.contains(&(vb, k)) {
+                continue;
+            }
+            if vb <= max_vb || (vb == 8 && max_vb > 4) {
+                shapes.push((vb, k));
+            }
+        }
+    }
+    shapes
+}
+
+pub(super) const B1_SHORT_K: usize = DSPARK_VERIFY_K - 1;
+
+/// PP2 caps below four never request K5 in the batch policy. Append it only
+/// for admitted trials, before deriving the final stage's context buckets.
+pub(super) fn add_b1_shape(shapes: &mut Vec<(usize, usize)>, enabled: bool) -> bool {
+    if enabled && shapes.contains(&(1, DSPARK_VERIFY_K)) && !shapes.contains(&(1, B1_SHORT_K)) {
+        shapes.push((1, B1_SHORT_K));
+        return true;
+    }
+    false
+}
+
 /// Deterministic `GraphCache` key for `(verify_batch, verify_k)` verify CUDA Graphs.
 #[inline]
 pub(super) const fn verify_graph_key(vb: usize, verify_k: usize) -> u64 {
     VERIFY_GRAPH_KEY_BASE + ((verify_k as u64) * 1024) + (vb as u64)
 }
 
+// The full-length sampled graph is still logits-only. Keep its key distinct
+// from the base graph, which must remain available for greedy verification.
+const B1_TIERS: &[i32] = &[
+    512, 1024, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
+];
+const SHORT_TIERS: &[i32] = B1_TIERS.split_at(6).0;
+pub(super) const SAMPLED_HORIZONS: &[i32] = if cfg!(feature = "pp-long-verify") {
+    B1_TIERS
+} else if cfg!(feature = "pp-yield-b1") {
+    SHORT_TIERS
+} else {
+    &[32_768, 65_536, 98_304]
+};
+
+/// Only publish paired tiers from the successfully captured K6 prefix.
+/// The graph-only arm keeps the existing K5 and group-proposal cutoff.
+pub(super) fn k5_targets(captured_k6: &[i32]) -> &[i32] {
+    if cfg!(feature = "pp-long-verify") && !cfg!(feature = "pp-long-paired") {
+        &captured_k6[..captured_k6.len().min(SHORT_TIERS.len())]
+    } else {
+        captured_k6
+    }
+}
+
+pub(super) const fn sampled_verify_graph_key(horizon: i32, verify_k: usize) -> u64 {
+    ((horizon as u64) << 32) | verify_graph_key(1, verify_k)
+}
+
+#[cfg(test)]
+pub(super) const fn sampled_graph_key(horizon: i32) -> u64 {
+    sampled_verify_graph_key(horizon, DSPARK_VERIFY_K)
+}
+
+impl PpStepWire {
+    // The sparse sampler must have a real truncation bound; top_k=1 is greedy
+    // even at T=1. Keep the initial experiment off all history/mask extensions.
+    pub(super) fn b1_sampling(&self) -> bool {
+        self.input.num_seqs == 1
+            && !self.all_greedy
+            && self.temperatures == [1.0]
+            && matches!(self.top_ks.as_slice(), [k] if *k > 1)
+            && self.sparse_row(0)
+            && !self.has_penalties_bias_or_mask()
+            && !self.requests_logprobs()
+    }
+}
+
+impl PpWireFrame {
+    pub(super) fn b1_trial(&self) -> bool {
+        cfg!(feature = "pp-adaptive-b1")
+            && self.mode == STEP_MODE_VERIFY6_DSPARK
+            && self.micro_batch_id == B1_TRIAL_ID
+            && self.step.graph_bucket == Some(1)
+            && !self.step.input.is_pure_decode
+            && self.step.b1_sampling()
+    }
+}
+
+/// Refine the *local* graph only after resolving the identical wire shape.
+/// max_kv_len includes the anchor and **all** proposals, not just accepted
+/// drafts. validate_frame and validate_mla_step also check the backing pages.
+pub(super) fn sampled_horizon(
+    frame: &PpWireFrame,
+    graph: Option<(u64, usize)>,
+    captured: &[i32],
+) -> Option<i32> {
+    let step = &frame.step;
+    let x = &step.input;
+    let k = x.max_q_len as usize;
+    if captured.is_empty()
+        || frame.mode != STEP_MODE_VERIFY6_DSPARK
+        || !(k == DSPARK_VERIFY_K || (k == B1_SHORT_K && frame.b1_trial()))
+        || graph != Some((verify_graph_key(1, k), 1))
+        || x.num_seqs != 1
+        || x.num_tokens != x.max_q_len
+        || x.max_kv_len < x.max_q_len
+        || x.seq_lens != [x.max_kv_len]
+        || x.positions.first()?.checked_add(x.max_q_len)? != x.max_kv_len
+        || (x.max_kv_len > 98_304 && !step.b1_sampling())
+        || step.is_pure_greedy()
+    {
+        return None;
+    }
+    captured.iter().copied().find(|&h| x.max_kv_len <= h)
+}
+
 /// Shared deterministic resolver used by BOTH the non-blocking IB receiver queue and TP rank
-/// workers so both sides agree 100% on `(graph_key, xfer_tokens, is_async_ring)`.
+/// workers so both sides agree on `(base_graph_key, xfer_tokens, is_async_ring)`.
 pub(super) fn resolve_step_graph_and_xfer<FD, FV>(
     frame: &PpWireFrame,
     has_decode: FD,
@@ -101,6 +225,7 @@ where
 
 #[derive(Debug, Clone)]
 pub(super) struct PrefetchedVerifyResult {
+    pub(super) verify_k: usize,
     pub(super) expected_pos: i32,
     pub(super) expected_tok: i32,
     pub(super) accepted_tokens: Vec<i32>,
@@ -109,6 +234,11 @@ pub(super) struct PrefetchedVerifyResult {
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct SpecSlotState {
+    pub(super) owner: Option<u64>,
+    #[cfg(feature = "pp-adaptive-b1")]
+    pub(super) b1: super::adaptive_b1::Window,
+    #[cfg(feature = "pp-sparse-q")]
+    pub(super) groups: Option<super::group_draft::Offer>,
     /// Next 5 drafted tokens `[d1..d5]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
     pub(super) pending_drafts: Option<(i32, i32, [i32; DSPARK_BLOCK_SIZE])>,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
@@ -121,7 +251,27 @@ pub(super) struct SpecSlotState {
 }
 
 impl SpecSlotState {
+    pub(super) fn take_verified(
+        &mut self,
+        pos: i32,
+        tok: i32,
+    ) -> anyhow::Result<Option<PrefetchedVerifyResult>> {
+        if let Some(pr) = &self.prefetched_result {
+            anyhow::ensure!(
+                (pr.expected_pos, pr.expected_tok) == (pos, tok),
+                "live DSpark anchor changed; re-prefill required before reusing the slot"
+            );
+        }
+        Ok(self.prefetched_result.take())
+    }
+
     pub(super) fn clear(&mut self) {
+        #[cfg(feature = "pp-adaptive-b1")]
+        self.b1.reset();
+        #[cfg(feature = "pp-sparse-q")]
+        {
+            self.groups = None;
+        }
         self.pending_drafts = None;
         self.staged_blocks.clear();
         self.prefetched_result = None;

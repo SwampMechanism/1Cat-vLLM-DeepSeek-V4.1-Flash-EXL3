@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One reservation ahead on a single text prompt. Normal scheduling is suspended
+//! until both stages drain. Only the submitted cursor (kv_len) may run ahead.
+
+use anyhow::{Result, ensure};
+use onecat_kv::CheckpointTier;
+use onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
+
+use super::{ActiveSequence, ContinuousScheduler, ScheduledStep, vision_prefix};
+
+impl ContinuousScheduler {
+    /// Only cross a periodic save if publishing it cannot replace a single page
+    /// in the successor's block table. Use raw Radix LPM, not the shorter joint
+    /// KV + window hit: even one extra resident block would be canonicalized.
+    /// No other sequence can extend the tree between reservation and ACK.
+    fn pp_can_retire_early(&self, seq: &ActiveSequence, step: &ScheduledStep, end: usize) -> bool {
+        if step.pending_gdn_saves.is_empty() {
+            return step.save_gdn_copies.is_empty();
+        }
+        let ([(id, at, slot, _, CheckpointTier::Periodic)], [(src, dst)]) = (
+            step.pending_gdn_saves.as_slice(),
+            step.save_gdn_copies.as_slice(),
+        ) else {
+            return false;
+        };
+        let published = self
+            .kv_pool
+            .sequence_last_block_hash(seq.req.id)
+            .map_or(0, |(n, _)| n);
+        self.hybrid_cache.is_some()
+            && self.kv_pool.prefix_cache_enabled()
+            && *id == seq.req.id
+            && *at == end
+            && *src == seq.gdn_slot
+            && dst == slot
+            && self
+                .kv_pool
+                .match_prompt_prefix_blocks(&seq.req.prompt_tokens)
+                == published
+    }
+
+    pub(crate) fn pp_can_look_ahead(&self, current: &ScheduledStep) -> bool {
+        self.pp_successor_tokens(current).is_some()
+    }
+
+    fn pp_successor_tokens(&self, current: &ScheduledStep) -> Option<usize> {
+        let ([seq], [meta]) = (self.running.as_slice(), current.seqs.as_slice()) else {
+            return None;
+        };
+        let eligible = self.pp_mla_windows
+            && self.mtp_steps == 0 // PP speculation belongs to the coordinator, not scheduler MTP
+            && (self.hybrid_cache.is_some() || !self.allow_prefix_reuse)
+            && (128..2048).contains(&self.prefill_chunk)
+            && self.waiting.is_empty()
+            && !self.has_active_lane_jobs()
+            && seq.req.id == meta.seq_id
+            && !seq.req.cancel.is_cancelled()
+            && !seq.req.tx.is_closed()
+            && seq.req.vision_images.is_empty()
+            && seq.req.mrope_positions.is_none()
+            && seq.req.lora_adapter.is_none()
+            && !current.input.is_pure_decode
+            && current.input.num_seqs == 1
+            && current.input.logit_token_indices.is_empty()
+            && !meta.produces_output
+            && meta.jump_forward_tokens.is_empty()
+            && current.pinned_restore_hashes.is_empty()
+            && current.restore_gdn_copies.is_empty()
+            && !self.kv_pool.has_hicache()
+            && current.hicache_prefetch_ops.is_empty()
+            && current.hicache_evict_ops.is_empty()
+            && seq.kv_len == seq.prompt_processed + meta.chunk_tokens
+            && current.input.seq_lens == [seq.kv_len as i32]
+            && current.input.state_slots == [seq.gdn_slot];
+        if !eligible {
+            return None;
+        }
+
+        // Test the real scheduler cut (including C2 alignment and replay), not
+        // the nominal budget. Never invent an extra cut to fit the draft window.
+        let left = seq.req.prompt_tokens.len().checked_sub(seq.kv_len)?;
+        let chunk = self.choose_prefill_chunk(0, seq.kv_len, left, self.prefill_chunk);
+        if chunk == 0 || left - chunk < DSPARK_CONTEXT_WINDOW {
+            return None;
+        }
+        // Two consecutive saves need distinct reservations. With no spare slot,
+        // drain first so the ordinary tier-aware eviction sees the older save.
+        if !current.pending_gdn_saves.is_empty()
+            && seq
+                .checkpoint_targets
+                .binary_search(&(seq.kv_len + chunk))
+                .is_ok()
+            && self
+                .hybrid_cache
+                .as_ref()
+                .is_none_or(|hc| hc.free_gdn_slots() == 0)
+        {
+            return None;
+        }
+        self.pp_can_retire_early(seq, current, seq.kv_len)
+            .then_some(chunk)
+    }
+
+    /// The caller must retire `current` before asking for another lookahead.
+    /// Neither `schedule_next` nor admission/eviction of active sequences is safe here.
+    pub(crate) fn reserve_pp_successor(
+        &mut self,
+        current: &ScheduledStep,
+    ) -> Option<ScheduledStep> {
+        let budget = self.pp_successor_tokens(current)?;
+        let start = self.running.first()?.kv_len;
+        self.build_prefill_from(budget, Some(start))
+    }
+
+    /// Retire the older prompt-only frame after its FIFO ACK. No sampling or
+    /// release (even on disconnect): the newer frame still owns KV.
+    /// The last frame always takes the normal commit path after the drain.
+    pub(crate) fn ack_pp_predecessor(
+        &mut self,
+        current: &ScheduledStep,
+        next: &ScheduledStep,
+    ) -> Result<usize> {
+        let ([seq], [prev], [succ]) = (
+            self.running.as_slice(),
+            current.seqs.as_slice(),
+            next.seqs.as_slice(),
+        ) else {
+            anyhow::bail!("PP lookahead lost its single sequence");
+        };
+        let end = seq.prompt_processed + prev.chunk_tokens;
+        ensure!(
+            prev.seq_id == seq.req.id
+                && succ.seq_id == seq.req.id
+                && !prev.produces_output
+                && !succ.produces_output
+                && current.pinned_restore_hashes.is_empty()
+                && current.input.state_slots == [seq.gdn_slot]
+                && next.input.state_slots == [seq.gdn_slot]
+                && current.input.seq_lens == [end as i32]
+                && next.input.positions.first().copied() == Some(end as i32)
+                && seq.kv_len == end + succ.chunk_tokens
+                && next.input.seq_lens == [seq.kv_len as i32]
+                && self.pp_can_retire_early(seq, current, end),
+            "PP prefill reservation no longer matches acknowledged frame"
+        );
+        if let [(_, _, _, hash, _)] = current.pending_gdn_saves.as_slice() {
+            // Both stages saved this window before replying. Publish only the
+            // acknowledged prefix, never the submitted cursor (already at n+1).
+            vision_prefix::commit_kv_prefix(
+                &mut self.kv_pool,
+                prev.seq_id,
+                &seq.all_tokens,
+                end,
+                &seq.req.vision_images,
+            );
+            ensure!(
+                self.kv_pool.sequence_last_block_hash(prev.seq_id)
+                    == Some((end / self.kv_pool.block_size(), *hash))
+                    && self.kv_pool.block_table(prev.seq_id)
+                        == Some(next.input.block_table.as_slice()),
+                "PP checkpoint changed the reserved KV mapping or boundary"
+            );
+            self.commit_pending_gdn_saves(&current.pending_gdn_saves);
+        }
+        self.running[0].prompt_processed = end;
+        Ok(prev.chunk_tokens)
+    }
+}

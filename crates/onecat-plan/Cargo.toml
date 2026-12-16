@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Opt-in comparison build only. No change to serialized .1cw tensors.
+experimental-exl3-warp-read = []
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true

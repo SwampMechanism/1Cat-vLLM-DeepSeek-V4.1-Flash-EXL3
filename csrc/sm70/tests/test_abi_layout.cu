@@ -15,15 +15,49 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <type_traits>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20301u, "expected v2.3.0 ABI");
+  static_assert(ONECAT_ABI_VERSION == 20313u, "expected TP4 MLA 98304 consumer ABI");
+  static_assert(std::is_same_v<decltype(&onecat_attn_mla_index_owner_check),
+                               decltype(&onecat_attn_mla_index_score_owner_fp32)>);
+  static_assert(sizeof(OnecatMlaHistory) == 48);
+  static_assert(offsetof(OnecatMlaHistory, peers) == 0);
+  static_assert(offsetof(OnecatMlaHistory, shards) == 32);
+  static_assert(offsetof(OnecatMlaHistory, rank) == 36);
+  static_assert(offsetof(OnecatMlaHistory, packed) == 40);
+  static_assert(offsetof(OnecatMlaHistory, blocks) == 44);
+  static_assert(sizeof(OnecatMlaWindow) == 16);
+  static_assert(offsetof(OnecatMlaWindow, state_slots) == 0);
+  static_assert(offsetof(OnecatMlaWindow, stride) == 8);
+  static_assert(offsetof(OnecatMlaWindow, slots) == 12);
+  static_assert(sizeof(OnecatPagedLatentWriteDesc) == 112);
+  static_assert(offsetof(OnecatPagedLatentWriteDesc, history) == 64);
+  static_assert(sizeof(OnecatMlaIndexPartialDesc) == 128);
+  static_assert(offsetof(OnecatMlaIndexPartialDesc, history) == 80);
+  static_assert(sizeof(OnecatMlaAttnDesc) == 208);
+  static_assert(offsetof(OnecatMlaAttnDesc, history) == 144);
+  static_assert(offsetof(OnecatMlaAttnDesc, window) == 192);
+  static_assert(sizeof(OnecatMlaPrepDesc) == 112);
+  static_assert(offsetof(OnecatMlaPrepDesc, window) == 96);
+  static_assert(sizeof(OnecatMoeExl3ForwardDesc) == 128);
+  static_assert(offsetof(OnecatMoeExl3ForwardDesc, shared_done_event) == 56);
+  static_assert(offsetof(OnecatMoeExl3ForwardDesc, codes_bytes) == 88);
+  static_assert(offsetof(OnecatMoeExl3ForwardDesc, tuning) == 124);
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
     std::fprintf(stderr,
                  "[FAIL] onecat_abi_version() returned %u, expected %u\n",
                  onecat_abi_version(), ONECAT_ABI_VERSION);
+    return 1;
+  }
+
+  // Exercise the exported check without a CUDA context, including non-fast builds.
+  const auto expected = onecat_attn_mla_index_owner_available() ? ONECAT_ERR_INVALID_ARG
+                                                               : ONECAT_ERR_UNSUPPORTED;
+  if (onecat_attn_mla_index_owner_check(nullptr, nullptr, nullptr, 0, nullptr) != expected) {
+    std::fprintf(stderr, "[FAIL] unexpected MLA owner preflight status for null arguments\n");
     return 1;
   }
 
@@ -114,9 +148,9 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 121u) {
+  if (num_structs != 124u) {
     std::fprintf(stderr,
-                 "[FAIL] expected 121 guarded ABI structs, got %zu\n",
+                 "[FAIL] expected 124 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -125,10 +159,13 @@ int main() {
       "OnecatSmPartitionInfo",
       "OnecatVramPoolStats",      "OnecatAbiLayoutEntry",
       "OnecatMoeSkinnyW2Desc",    "OnecatQkNormMropeKvDesc",
+      "OnecatMlaHistory",         "OnecatMlaWindow",
+      "OnecatPagedLatentWriteDesc", "OnecatMlaIndexPartialDesc",
+      "OnecatMlaAttnDesc",        "OnecatMlaPrepDesc",
       "OnecatDecodeRingAdvanceDesc", "OnecatGemmBf16Desc",
       "OnecatMoeNvfp4GroupedDesc", "OnecatMoeDenseDesc",
       "OnecatRelPagedAttnDesc",   "OnecatAttnResStackDesc",
-      "OnecatSpecSelectorDesc",
+      "OnecatSpecSelectorDesc",   "OnecatMoeExl3ForwardDesc",
       "OnecatLoopControllerDesc", "OnecatMoeNvfp4SoftcapDesc",
       "OnecatSpecRnnMarkovDesc",  "OnecatDenseLinearExDesc",
       "OnecatLoraBgmvDesc",       "OnecatDcpSlotMapDesc",

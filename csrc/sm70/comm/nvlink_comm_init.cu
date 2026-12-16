@@ -53,43 +53,44 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   const int32_t self = comm->rank;
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
-
-  // Barrier 0 ensures all previous round's shared root pointers are retired.
-  const uint64_t gen0 = g.bcast_barrier.arrive_and_wait(W);
-  const int ev_slot = static_cast<int>(gen0 & 1u);
-
-  if (self == root_rank) {
+  // Every participant must cross the same host barriers, even if device
+  // selection or event recording fails. Retire the pointers at the end of
+  // each round instead of the start of the next one (still three barriers).
+  cudaError_t status = sd.err;
+  if (self == root_rank && status == cudaSuccess) {
+    g.bcast_slot ^= 1;
     g.bcast_root_buf = buf;
     g.bcast_root_dev = comm->device_id;
     g.bcast_nbytes = nbytes;
-    ONECAT_CUDA_CHECK(
-        cudaEventRecord(g.bcast_ready_ev[ev_slot][root_rank], cu_stream));
+    status = cudaEventRecord(g.bcast_ready_ev[g.bcast_slot][root_rank], cu_stream);
   }
+  g.bcast_barrier.arrive_and_wait(W, &status);
+  if (status != cudaSuccess) return detail::check_cuda(status, "broadcast(ready)");
 
-  // Barrier 1 makes root buffer pointer and root_ready_ev visible to all peers.
-  (void)g.bcast_barrier.arrive_and_wait(W);
-
+  const int slot = g.bcast_slot;
   if (self != root_rank) {
-    ONECAT_CUDA_CHECK(cudaStreamWaitEvent(
-        cu_stream, g.bcast_ready_ev[ev_slot][root_rank], 0));
-    ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(buf, comm->device_id,
-                                          g.bcast_root_buf, g.bcast_root_dev,
-                                          nbytes, cu_stream));
-    ONECAT_CUDA_CHECK(
-        cudaEventRecord(g.bcast_done_ev[ev_slot][self], cu_stream));
-  }
-
-  // Barrier 2 ensures peer done events are recorded before root waits on them.
-  (void)g.bcast_barrier.arrive_and_wait(W);
-
-  if (self == root_rank) {
-    for (int32_t p = 0; p < W; ++p) {
-      if (p != root_rank) {
-        ONECAT_CUDA_CHECK(
-            cudaStreamWaitEvent(cu_stream, g.bcast_done_ev[ev_slot][p], 0));
-      }
+    status = nbytes == g.bcast_nbytes
+                 ? cudaStreamWaitEvent(cu_stream, g.bcast_ready_ev[slot][root_rank], 0)
+                 : cudaErrorInvalidValue;
+    if (status == cudaSuccess) {
+      status = cudaMemcpyPeerAsync(buf, comm->device_id, g.bcast_root_buf,
+                                   g.bcast_root_dev, nbytes, cu_stream);
     }
+    if (status == cudaSuccess) status = cudaEventRecord(g.bcast_done_ev[slot][self], cu_stream);
+  }
+  g.bcast_barrier.arrive_and_wait(W, &status);
+  if (self == root_rank && status == cudaSuccess) {
+    for (int32_t p = 0; p < W && status == cudaSuccess; ++p) {
+      if (p != root_rank) status = cudaStreamWaitEvent(cu_stream, g.bcast_done_ev[slot][p], 0);
+    }
+  }
+  g.bcast_barrier.arrive_and_wait(W, &status);
+  if (status != cudaSuccess) {
+    // A failed done-event can leave peer reads of the root buffer in flight.
+    // Drain those reads before any participant is allowed to release its arena.
+    if (self != root_rank) (void)cudaStreamSynchronize(cu_stream);
+    (void)g.bcast_barrier.arrive_and_wait(W);
+    return detail::check_cuda(status, "broadcast(copy or done)");
   }
   return ONECAT_OK;
 }

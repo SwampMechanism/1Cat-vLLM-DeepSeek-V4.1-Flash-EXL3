@@ -122,6 +122,12 @@ pub fn rebalance_onecw_pp4(req: &RebalanceStageRequest) -> Result<RebalanceSumma
     if req.sources.is_empty() {
         bail!("rebalance_onecw_pp4 requires at least one source .1cw directory");
     }
+    // This legacy writer does not preserve EXL3 ownership and PP evidence.
+    for source in &req.sources {
+        if crate::exl3::is_exl3_stage(source)? {
+            bail!("use pack --layer-split on the original EXL3 model, not rebalance-pp");
+        }
+    }
     if req.start_layer >= req.end_layer {
         bail!(
             "invalid layer range [{}..{}) for stage {}",

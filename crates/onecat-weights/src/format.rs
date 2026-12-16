@@ -187,6 +187,10 @@ impl OnecwTensorMeta {
             "int8" | "i8" => Ok(OnecatDtype::ONECAT_DTYPE_INT8),
             "uint8" | "u8" => Ok(OnecatDtype::ONECAT_DTYPE_UINT8),
             "int32" | "i32" => Ok(OnecatDtype::ONECAT_DTYPE_INT32),
+            // ABI v2 has no unsigned 32-bit tag. Preserve the raw LE u32 words.
+            "uint32" if self.layout == crate::EXL3_MUL1_LAYOUT => {
+                Ok(OnecatDtype::ONECAT_DTYPE_INT32)
+            }
             "int64" | "i64" => Ok(OnecatDtype::ONECAT_DTYPE_INT64),
             "nvfp4" | "nvfp4_e2m1" => Ok(OnecatDtype::ONECAT_DTYPE_NVFP4_E2M1),
             "mxfp4" | "mxfp4_e2m1" => Ok(OnecatDtype::ONECAT_DTYPE_MXFP4_E2M1),
@@ -225,7 +229,11 @@ impl OnecwTensorMeta {
 
     pub fn parse_layout(&self) -> Result<OnecatQuantLayout> {
         match self.layout.to_ascii_lowercase().as_str() {
-            "row_major" | "" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR),
+            // Validated EXL3 blobs are opaque to the generic arena/repacker. The
+            // manifest retains their exact layout for the routed-expert consumer.
+            "row_major" | "" | crate::EXL3_MUL1_LAYOUT => {
+                Ok(OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR)
+            }
             "nvfp4_raw" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW),
             "nvfp4_qpn2" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2),
             "nvfp4_turbomind" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_TURBOMIND),
@@ -264,7 +272,10 @@ pub struct OnecwManifest {
 
 /// FNV-1a 64-bit hash (matches diw_format.hpp and pack_1cw.py).
 pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 14695981039346656037;
+    fnv1a_64_extend(14695981039346656037, data)
+}
+
+pub(crate) fn fnv1a_64_extend(mut h: u64, data: &[u8]) -> u64 {
     for &b in data {
         h ^= b as u64;
         h = h.wrapping_mul(1099511628211);

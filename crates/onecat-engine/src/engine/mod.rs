@@ -8,6 +8,7 @@ mod lora;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
+mod rolling;
 pub(crate) mod sampler;
 mod submit;
 pub use lora::LoraAdapter;
@@ -40,6 +41,7 @@ use crate::scheduler::ContinuousScheduler;
 
 use self::pp_loop::pp_coordinator_loop;
 use self::rank_worker::rank_worker_main;
+pub use self::rolling::RollingThroughput;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
     RadixDigestInfo, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample,
@@ -106,7 +108,7 @@ impl OnecatEngine {
         }
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
-        let mut plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
+        let mut plan = crate::resolve_execution_plan(&config, &hw_infos, &model_cfg)?;
         if plan.prefill_lane.enabled {
             let all_supported = plan.devices.iter().all(|&dev| {
                 SmPartition::supported(dev)
@@ -155,13 +157,20 @@ impl OnecatEngine {
                 graph_max_kv_len,
             ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
             plan.reconcile_context(&config, usable_kv_blocks)?;
+            let allow_prefix_reuse = plan.enable_prefix_cache && model_cfg.num_gdn_layers() == 0;
+            plan.enable_prefix_cache = allow_prefix_reuse;
+            let window_slots = if plan.exl3_partition.is_some() && allow_prefix_reuse {
+                onecat_plan::exl3::WINDOW_CHECKPOINTS
+            } else {
+                0
+            };
             startup.kv_resident = ResidentKvSummary::from_post_load(
                 &plan,
                 usable_kv_blocks,
                 0,
                 vec![usable_kv_blocks],
                 usable_gdn_slots,
-                0,
+                window_slots,
             );
             print_ready_and_kv_banner(&startup);
 
@@ -173,12 +182,9 @@ impl OnecatEngine {
                 ..EngineStats::default()
             }));
 
-            // Enable RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and Inkling-2.
-            let allow_prefix_reuse = plan.enable_prefix_cache && model_cfg.num_gdn_layers() == 0;
-            plan.enable_prefix_cache = allow_prefix_reuse;
             let kv_pool = PagedKvPool::new(usable_kv_blocks, plan.block_size, allow_prefix_reuse)
                 .with_dcp_size(plan.dcp_size);
-            let scheduler = ContinuousScheduler::new(
+            let mut scheduler = ContinuousScheduler::new(
                 kv_pool,
                 usable_gdn_slots,
                 plan.max_concurrency,
@@ -192,6 +198,13 @@ impl OnecatEngine {
             .with_vocab_size(model_cfg.vocab_size)
             .with_model_family(model_cfg.family)
             .with_spec_dynamic(plan.spec_dynamic);
+            if plan.exl3_partition.is_some() {
+                scheduler = scheduler.with_pp_mla_windows(window_slots);
+                if startup.mtp_steps > 0 {
+                    scheduler = scheduler
+                        .with_prefix_replay(onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW);
+                }
+            }
 
             let coord_shared = Arc::clone(&shared);
             let coord_tok = Arc::clone(&tokenizer);

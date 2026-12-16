@@ -35,8 +35,8 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Attaches a GPU GDN prefix-snapshot checkpoint cache covering dedicated slots
-    /// `[slot_start .. slot_start + num_prefix_slots)` disjoint from active slots.
+    /// Dedicated snapshot storage: disjoint indices for a shared GDN arena, or
+    /// zero-based indices into a physically separate PP window bank.
     pub fn with_hybrid_prefix_cache(mut self, slot_start: i32, num_prefix_slots: usize) -> Self {
         if self.allow_prefix_reuse && num_prefix_slots > 0 {
             self.hybrid_cache = Some(HybridPrefixCache::new_gdn(slot_start, num_prefix_slots));
@@ -116,6 +116,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> PrefixL2Match {
+        let prompt_tokens = &prompt_tokens[..self.prefix_search_len(prompt_tokens.len())];
         if images.is_empty() {
             return self
                 .kv_pool
@@ -149,11 +150,7 @@ impl ContinuousScheduler {
         F: FnMut(u64) -> Option<usize>,
     {
         let bs = self.kv_pool.block_size();
-        let max_match = if max_blocks > 0 && prompt_tokens.len() > bs {
-            ((prompt_tokens.len() - 1) / bs).min(max_blocks)
-        } else {
-            0
-        };
+        let max_match = max_blocks.min(self.reusable_prompt_blocks(prompt_tokens.len()));
         let key = if max_match > 0 {
             if images.is_empty() {
                 PrefixKey::from_tokens_for_lora(&prompt_tokens[..max_match * bs], bs, tenant)
@@ -185,7 +182,16 @@ impl ContinuousScheduler {
         }
         if let Some(ref hc) = self.hybrid_cache {
             for m in (1..=resident.len()).rev() {
-                if hc.contains(resident[m - 1]) {
+                let Some(entry) = hc.get(resident[m - 1]) else {
+                    continue;
+                };
+                if !self.pp_mla_windows {
+                    return m;
+                }
+                if let HybridStateKind::GdnSlot(slot) = entry.state
+                    && (slot as usize) < hc.gdn_slot_capacity()
+                    && entry.token_count == m * self.kv_pool.block_size()
+                {
                     return m;
                 }
             }
@@ -428,18 +434,19 @@ impl ContinuousScheduler {
     ) -> Vec<usize> {
         let bs = self.kv_pool.block_size();
         let mut splits = self.detect_kv_split_boundaries(prompt_tokens, images, tenant);
-        if bs == 0 || prompt_tokens.len() <= bs {
+        let replay_end = self.reusable_prompt_blocks(prompt_tokens.len()) * bs;
+        if replay_end == 0 {
             return splits;
         }
         // Checkpoint after each vision span on Hybrid GDN models so same-image queries reuse cached vision KV+GDN.
         for img in images {
             let img_end = img.token_offset.saturating_add(img.num_vision_tokens);
-            let floor_b = (img_end.min(prompt_tokens.len() - 1) / bs) * bs;
+            let floor_b = (img_end.min(replay_end) / bs) * bs;
             if floor_b > 0 {
                 splits.push(floor_b);
             }
             let ceil_b = img_end.div_ceil(bs) * bs;
-            if ceil_b > floor_b && ceil_b < prompt_tokens.len() {
+            if ceil_b > floor_b && ceil_b <= replay_end {
                 splits.push(ceil_b);
             }
         }
@@ -455,10 +462,13 @@ impl ContinuousScheduler {
                 prompt_tokens,
                 images,
             );
-            let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
+            let aligned = (common_toks.min(replay_end) / bs) * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
-                if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
+                if has_hybrid
+                    && peer.prompt_processed < aligned
+                    && aligned <= peer_prompt.len().saturating_sub(self.prefix_replay_tokens)
+                {
                     if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
                         peer.periodic_checkpoints.remove(p_idx);
                     }

@@ -339,6 +339,23 @@ pub fn spec_rejection_sample_topk(
     Ok(())
 }
 
+/// One complete integer-mass proposal support per transition. The caller
+/// owns the buffer until all work on `stream` has finished.
+#[inline]
+pub fn spec_rejection_sample_sparse(
+    desc: &OnecatSpecRejectionTopkDesc,
+    proposal: &onecat_sys::DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        proposal.len() == 5 * 16 * 2 * size_of::<u32>(),
+        "bad proposal allocation"
+    );
+    let ptr = DevicePtr::from_buf(proposal).as_typed_ptr::<u32>();
+    check(unsafe { ffi::onecat_spec_rejection_sample_sparse(desc, ptr, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn decode_ring_advance(desc: &OnecatDecodeRingAdvanceDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_spec_advance_decode_ring(desc, stream) })?;

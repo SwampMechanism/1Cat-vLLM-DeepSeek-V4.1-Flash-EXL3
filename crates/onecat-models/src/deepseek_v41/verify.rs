@@ -4,22 +4,119 @@
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatMlaIndexPartialDesc, OnecatStream, Session};
 
 use crate::{GraphCaptureDims, StepInput};
 
 use super::DeepseekV41Rank;
-use super::types::{DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES};
+use super::types::{
+    CANDIDATE_BLOCKS, CANDIDATE_SOURCE, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
+};
+
+const C2_ROW_BYTES: usize = 2 * 512 * size_of::<f32>();
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LongIndex {
+    Dense,
+    Source,
+    Consumer,
+}
+
+/// Classify a whole tile, never an individual chunk or a replay position.
+/// In particular, C2 columns are half the token horizon.
+pub(super) fn long_index(
+    sampled_b1: bool,
+    layer: usize,
+    ratio: i32,
+    rows: i32,
+    columns: i32,
+) -> LongIndex {
+    if !sampled_b1 || !matches!(rows, 5 | 6) {
+        return LongIndex::Dense;
+    }
+    // A consumer only needs L20's block list, not owner-local scoring.
+    // At 98_304 L20 and the three C2 sources must still use dense scores:
+    // admitting them to owner preflight would veto all longer owner tiles.
+    let long = matches!(
+        columns.checked_mul(ratio),
+        Some(131_072 | 163_840 | 196_608 | 229_376 | 262_144)
+    );
+    match (layer, ratio) {
+        (2 | 8 | 14, 2) | (CANDIDATE_SOURCE, 1) if long => LongIndex::Source,
+        (24 | 28 | 32 | 36, 1) if long || columns == 98_304 => LongIndex::Consumer,
+        _ => LongIndex::Dense,
+    }
+}
+
+// Check both K variants of every possible sampled source before the capture
+// prefix is known. Short tiers and consumers never dispatch the owner scorer.
+fn owner_tiles_ready(
+    layer: usize,
+    mut score: OnecatMlaIndexPartialDesc,
+    horizons: &[i32],
+    mut check: impl FnMut(&OnecatMlaIndexPartialDesc) -> Result<()>,
+) -> bool {
+    let mut checked = false;
+    for &horizon in horizons {
+        // Long tiers are unpadded and divisible by both source ratios.
+        let Some(width) = horizon.checked_div(score.ratio) else {
+            return false;
+        };
+        for k in [5, 6] {
+            if long_index(true, layer, score.ratio, k, width) != LongIndex::Source {
+                continue;
+            }
+            score.num_rows = k;
+            score.max_comp_len = width;
+            if let Err(error) = check(&score) {
+                tracing::warn!(
+                    rank = score.history.rank,
+                    layer,
+                    k,
+                    width,
+                    %error,
+                    "declining MLA owner verify before warmup"
+                );
+                return false;
+            }
+            checked = true;
+        }
+    }
+    checked
+}
+
+// Verify scratch is tightly packed at the producing K. Slot history always
+// has six rows: a later commit can ride a frame of a different width.
+fn c2_snapshot(row: usize, slot: usize, k: usize) -> (usize, usize, usize) {
+    (
+        row * k * C2_ROW_BYTES,
+        slot * DSPARK_VERIFY_K * C2_ROW_BYTES,
+        k.min(DSPARK_VERIFY_K) * C2_ROW_BYTES,
+    )
+}
 
 impl DeepseekV41Rank {
     pub(super) fn reset_c2_slots(&self, slots: &[i32], stream: OnecatStream) -> Result<()> {
-        if slots.is_empty() || self.c2_partial_states.is_empty() {
+        if slots.is_empty() || (self.c2_partial_states.is_empty() && self.dspark.is_none()) {
             return Ok(());
         }
         let slot_bytes = 2 * 512 * 4;
         for &slot in slots {
             if slot < 0 || slot >= self.dummy_state_slot {
                 continue;
+            }
+            // The draft-only PP stage may have no C2 buffers. Clear its
+            // previous tenant even on a prefix hit or after preemption.
+            if let Some(draft) = &self.dspark {
+                let ring_bytes = super::types::DSPARK_RING_LEN as usize * 512 * 2;
+                for ring in &draft.ctx_rings {
+                    ops_mem::memset_async(
+                        DeviceMutPtr::from_buf_offset(ring, slot as usize * ring_bytes),
+                        0,
+                        ring_bytes,
+                        stream,
+                    )?;
+                }
             }
             let off = (slot as usize) * slot_bytes;
             for buf in &self.c2_partial_states {
@@ -34,8 +131,132 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
+    /// B1 K5 and K6 must each fit one FP32 score tile, even at full horizon.
+    /// The captured table stride is *not* the replay H2D prefix length. PP2
+    /// establishes TP4 P2P before voting on this predicate on every rank.
+    pub fn can_bound_sampled_verify(&self) -> bool {
+        self.pp_size == 2
+            && self.tp_size == 4
+            && self.mla_layout.is_some()
+            && self.standalone_idx_scores.is_none()
+            && self.graph_max_kv_len == 262_144
+            && self.block_size == 16
+            && self.step_io.max_blocks_per_seq_cap >= 262_144 / 16
+            && self.step_io.max_pad_tokens.min(self.step_io.max_step_tokens) >= DSPARK_VERIFY_K
+            // MoE FP32 LL: 100/120 KiB, both complete uint4 packets. The
+            // indexer (C1 or C2) instead stays above the LL cutoff.
+            && self.hidden_size == 5120
+            && self.d_block_out_fp32.as_ptr().addr().is_multiple_of(16)
+            && self.d_block_out_fp32.len() >= DSPARK_VERIFY_K * 5120 * size_of::<f32>()
+            && self.d_block_out_fp16.as_ptr().addr().is_multiple_of(16)
+            && self.d_block_out_fp16.len() >= DSPARK_VERIFY_K * 5120 * size_of::<u16>()
+            && self
+                .layers
+                .iter()
+                .all(|l| l.indexer.is_none() || matches!(l.ratio, 1 | 2))
+            && self.idx_score_chunk_rows >= DSPARK_VERIFY_K
+            && self.idx_score_bytes.min(self.d_workspace.len())
+                >= DSPARK_VERIFY_K * self.graph_max_kv_len as usize * size_of::<f32>()
+            && self.d_workspace.as_ptr().addr().is_multiple_of(16)
+    }
+
+    // Mirror run_mla_indexer's whole-tile (row_start = 0) descriptor. Capture
+    // shortens max_kv_len, never the allocated block-table stride or buffers.
+    fn owner_source_score(&self, id: usize, ratio: i32) -> Option<OnecatMlaIndexPartialDesc> {
+        let layer = self.layers.get(id.checked_sub(self.start_layer)?)?;
+        let slot = layer.indexer.as_ref()?.idx_cache_slot;
+        let history = self.mla_history(slot, true).ok()?;
+        if layer.global_id != id
+            || layer.ratio != ratio
+            || history.shards != 4
+            || history.rank != self.rank as i32
+            || history.packed != 0
+        {
+            return None;
+        }
+        Some(OnecatMlaIndexPartialDesc {
+            q_idx_fp16: self.d_idx_q.as_ptr(),
+            k_idx_cache_fp16: self.k_idx_caches.get(slot)?.as_ptr(),
+            history,
+            q_weights_fp32: DevicePtr::from_buf(&self.d_idx_q_weights).as_typed_ptr(),
+            block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr(),
+            token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq).as_typed_ptr(),
+            positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr(),
+            out_scores: self.d_workspace.as_mut_ptr(),
+            idx_heads: self.local_idx_heads,
+            page_size_comp: self.block_size / ratio,
+            max_blocks_per_seq: self.step_io.max_blocks_per_seq_cap.try_into().ok()?,
+            ratio,
+            num_rows: 0,
+            max_comp_len: 0,
+        })
+    }
+
+    /// Vote exactly once per stage, even on a local descriptor or native failure.
+    pub fn configure_owner_verify(
+        &mut self,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        horizons: &[i32],
+        all: impl FnOnce(bool) -> bool,
+    ) -> bool {
+        let (sources, ratio): (&[usize], i32) = match (self.pp_stage, self.stage_layer_range()) {
+            (0, (0, CANDIDATE_SOURCE)) => (&[2, 8, 14], 2),
+            (1, (CANDIDATE_SOURCE, 40)) => (&[CANDIDATE_SOURCE], 1),
+            _ => (&[], 1),
+        };
+        let ready = !sources.is_empty()
+            && self.can_bound_sampled_verify()
+            && self.idx_topk == 512
+            && self.local_idx_heads == 8
+            && self.idx_dim == 128
+            && ops_mla::mla_index_owner_available(
+                DSPARK_VERIFY_K,
+                (self.graph_max_kv_len / ratio) as usize,
+                self.idx_score_bytes.min(self.d_workspace.len()),
+            )
+            && sources.iter().all(|&id| {
+                let (Some(comm), Some(score)) = (comm, self.owner_source_score(id, ratio)) else {
+                    return false;
+                };
+                owner_tiles_ready(id, score, horizons, |tile| {
+                    ops_mla::mla_index_owner_check(comm, tile, &self.d_workspace, stream)
+                })
+            });
+        self.owner_verify = all(ready);
+        self.owner_verify
+    }
+
+    /// Only for PP1 after publish_mla/bind_mla with a local TP4 group. A rank
+    /// must never independently fall back from one-shot to dense RS+AG.
+    pub fn configure_compact_verify(&mut self, all: impl FnOnce(bool) -> bool) -> bool {
+        let ready = self.can_bound_sampled_verify()
+            && self.pp_stage == 1
+            && (self.start_layer, self.end_layer) == (CANDIDATE_SOURCE, 40)
+            && self.idx_topk == 512
+            && self.local_idx_heads == 8
+            && self.idx_dim == 128
+            && self.d_idx_candidates.as_ref().is_some_and(|buf| {
+                buf.len() >= DSPARK_VERIFY_K * CANDIDATE_BLOCKS * size_of::<i32>()
+                    && buf.as_ptr().addr().is_multiple_of(16)
+            })
+            && [CANDIDATE_SOURCE, 24, 28, 32, 36].into_iter().all(|id| {
+                self.layers.get(id - CANDIDATE_SOURCE).is_some_and(|layer| {
+                    layer.global_id == id
+                        && layer.ratio == 1
+                        && layer.indexer.as_ref().is_some_and(|idx| {
+                            self.mla_history(idx.idx_cache_slot, true).is_ok_and(|h| {
+                                h.shards == 4 && h.rank == self.rank as i32 && h.packed == 0
+                            })
+                        })
+                })
+            });
+        self.compact_verify = all(ready);
+        self.compact_verify
+    }
+
     /// Prepares fixed-shape `(batch_size, batch_size * verify_k)` dummy metadata for capturing
-    /// a 6-token speculative verify CUDA Graph across all 4 PP stages.
+    /// a speculative verify CUDA Graph on each PP stage.
     pub fn prepare_verify_capture(
         &mut self,
         _sess: &Session,
@@ -43,13 +264,14 @@ impl DeepseekV41Rank {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        self.step_image_runs.clear();
         let total_toks = batch_size * verify_k;
         let dims = self.step_io.prepare_verify_graph_capture(
             batch_size,
             verify_k,
             self.dummy_kv_block,
             self.block_size,
-            self.dummy_state_slot,
+            self.mla_pad_slot(),
             self.graph_max_kv_len,
             stream,
         )?;
@@ -78,7 +300,7 @@ impl DeepseekV41Rank {
     }
 
     /// Uploads `actual_b * verify_k` verify tokens padded to `batch_bucket * verify_k` for
-    /// 6-token CUDA Graph verify replay (including Engram rows with pre-verify history snapshot!).
+    /// graph replay, including Engram rows with a pre-verify history snapshot.
     pub fn prepare_verify_replay(
         &mut self,
         _sess: &Session,
@@ -87,6 +309,8 @@ impl DeepseekV41Rank {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.step_image_runs.clear();
+        self.validate_mla_step(input)?;
         let total_toks = batch_bucket * verify_k;
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, total_toks, false, stream)?;
@@ -95,7 +319,7 @@ impl DeepseekV41Rank {
             batch_bucket,
             verify_k,
             self.dummy_kv_block,
-            self.dummy_state_slot,
+            self.mla_pad_slot(),
             stream,
         )
     }
@@ -114,10 +338,6 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         let max_slot = self.dummy_state_slot as usize;
-        let state_bytes = 2 * 512 * 4;
-        let copy_bytes = verify_k.min(DSPARK_VERIFY_K) * state_bytes;
-        let src_stride_bytes = verify_k * state_bytes;
-        let dst_stride_bytes = DSPARK_VERIFY_K * state_bytes;
         for c2_idx in 0..self.c2_slot_hists.len() {
             let src_buf = &self.c2_verify_hists[c2_idx];
             let dst_buf = &self.c2_slot_hists[c2_idx];
@@ -125,8 +345,7 @@ impl DeepseekV41Rank {
                 if slot < 0 || (slot as usize) > max_slot {
                     continue;
                 }
-                let src_off = s * src_stride_bytes;
-                let dst_off = (slot as usize) * dst_stride_bytes;
+                let (src_off, dst_off, copy_bytes) = c2_snapshot(s, slot as usize, verify_k);
                 if src_off + copy_bytes <= src_buf.len() && dst_off + copy_bytes <= dst_buf.len() {
                     ops_mem::memcpy_d2d_async(
                         DeviceMutPtr::from_buf_offset(dst_buf, dst_off),
@@ -156,7 +375,7 @@ impl DeepseekV41Rank {
         if !self.c2_partial_states.is_empty() {
             let max_slot = self.dummy_state_slot as usize;
             let max_acc = (verify_k as usize).min(DSPARK_VERIFY_K);
-            let state_bytes = 2 * 512 * 4;
+            let state_bytes = C2_ROW_BYTES;
             for c2_idx in 0..self.c2_partial_states.len() {
                 let hist_buf = &self.c2_slot_hists[c2_idx];
                 let ps_buf = &self.c2_partial_states[c2_idx];
@@ -201,8 +420,8 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    /// Copies physical KV blocks (`src_blocks[i] -> dst_blocks[i]`) across all window,
-    /// compressed latent, and MLA indexer-K caches on this stage (used when speculative verify
+    /// Copies full pages in the local history stripes and legacy paged windows.
+    /// Slot-owned rings already contain the accepted tail (used when speculative verify
     /// crosses a 16-token page boundary into a reserved staging block before scheduler allocation).
     pub fn copy_kv_blocks(
         &mut self,
@@ -210,7 +429,15 @@ impl DeepseekV41Rank {
         dst_blocks: &[i32],
         stream: OnecatStream,
     ) -> Result<()> {
-        let n = src_blocks.len().min(dst_blocks.len());
+        anyhow::ensure!(
+            src_blocks.len() == dst_blocks.len()
+                && src_blocks
+                    .iter()
+                    .chain(dst_blocks)
+                    .all(|&p| (p as usize) < self.usable_kv_blocks),
+            "invalid MLA staging page copy"
+        );
+        let n = src_blocks.len();
         if n == 0 {
             return Ok(());
         }
@@ -230,7 +457,11 @@ impl DeepseekV41Rank {
             self.d_kv_copy_dst
                 .copy_from_host_slice(&dst_blocks[off..off + chunk], stream)?;
             let win_elems = self.block_size * 512;
-            for buf in &self.win_kv_caches {
+            for buf in self
+                .win_kv_caches
+                .iter()
+                .filter(|_| self.mla_layout.is_none())
+            {
                 ops_mla::kv_block_copy_fp16(
                     DeviceMutPtr::from_buf(buf),
                     DevicePtr::from_buf(&self.d_kv_copy_src),
@@ -241,23 +472,45 @@ impl DeepseekV41Rank {
                 )?;
             }
             for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
-                let comp_bs = self.block_size / ratio.max(1);
-                ops_mla::kv_block_copy_fp16(
-                    DeviceMutPtr::from_buf(&self.comp_kv_caches[i]),
-                    DevicePtr::from_buf(&self.d_kv_copy_src),
-                    DevicePtr::from_buf(&self.d_kv_copy_dst),
-                    chunk as i32,
-                    comp_bs * 512,
-                    stream,
-                )?;
-                ops_mla::kv_block_copy_fp16(
-                    DeviceMutPtr::from_buf(&self.k_idx_caches[i]),
-                    DevicePtr::from_buf(&self.d_kv_copy_src),
-                    DevicePtr::from_buf(&self.d_kv_copy_dst),
-                    chunk as i32,
-                    comp_bs * 128,
-                    stream,
-                )?;
+                let rows = (self.block_size / ratio.max(1)) as usize;
+                let (latent, index) = self
+                    .mla_layout
+                    .map_or((rows * 1024, rows * 256), |l| l.page_bytes(ratio as usize));
+                for (cache, bytes) in [
+                    (&self.comp_kv_caches[i], latent),
+                    (&self.k_idx_caches[i], index),
+                ] {
+                    if bytes.is_multiple_of(16) {
+                        // This kernel copies uint4 vectors verbatim, even for packed data.
+                        ops_mla::kv_block_copy_fp16(
+                            DeviceMutPtr::from_buf(cache),
+                            DevicePtr::from_buf(&self.d_kv_copy_src),
+                            DevicePtr::from_buf(&self.d_kv_copy_dst),
+                            chunk as i32,
+                            i32::try_from(bytes / 2)?,
+                            stream,
+                        )?;
+                    } else {
+                        // C2 index has two 68-byte FP4 rows/site. Never round a
+                        // 136-byte stripe up to a uint4 or lose its scale tail.
+                        for p in off..off + chunk {
+                            if src_blocks[p] != dst_blocks[p] {
+                                ops_mem::memcpy_d2d_async(
+                                    DeviceMutPtr::from_buf_offset(
+                                        cache,
+                                        dst_blocks[p] as usize * bytes,
+                                    ),
+                                    DevicePtr::from_buf_offset(
+                                        cache,
+                                        src_blocks[p] as usize * bytes,
+                                    ),
+                                    bytes,
+                                    stream,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
             off += chunk;
         }
@@ -266,6 +519,109 @@ impl DeepseekV41Rank {
 
     /// Sets `verify_save_c2` flag (used for eager verify steps outside CUDA Graphs).
     pub fn set_verify_save_c2(&mut self, enabled: bool) {
+        // Eager PP verify uses prepare_step with is_pure_decode=false before this call.
+        if enabled {
+            self.step_image_runs.clear();
+        }
         self.verify_save_c2 = enabled;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_verify_only_scores_long_sources_at_the_stage_ratio() {
+        use LongIndex::{Consumer, Dense, Source};
+        for k in [5, 6] {
+            for h in [131_072, 163_840, 196_608, 229_376, 262_144] {
+                for layer in [2, 8, 14] {
+                    assert_eq!(long_index(true, layer, 2, k, h / 2), Source);
+                    assert_eq!(long_index(true, layer, 1, k, h), Dense);
+                }
+                assert_eq!(long_index(true, 20, 1, k, h), Source);
+                for layer in [24, 28, 32, 36] {
+                    assert_eq!(long_index(true, layer, 1, k, h), Consumer);
+                }
+                for id in [2, 20, 24] {
+                    let r = if id == 2 { 2 } else { 1 };
+                    for width in [67_584 / r, h / r - 1, h / r + 1, i32::MAX] {
+                        assert_eq!(long_index(true, id, r, k, width), Dense);
+                    }
+                    assert_eq!(long_index(false, id, r, k, h / r), Dense);
+                    for other in [1, 4, 7, 10, 12] {
+                        assert_eq!(long_index(true, id, r, other, h / r), Dense);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_excluded_from_edge_consumer_tiles() {
+        for layer in 0..40 {
+            for ratio in [1, 2] {
+                for k in [1, 4, 5, 6, 7] {
+                    let w = 98_304 / ratio;
+                    let path =
+                        if matches!(layer, 24 | 28 | 32 | 36) && ratio == 1 && matches!(k, 5 | 6) {
+                            LongIndex::Consumer
+                        } else {
+                            LongIndex::Dense
+                        };
+                    assert_eq!(long_index(true, layer, ratio, k, w), path);
+                    assert_eq!(long_index(false, layer, ratio, k, w), LongIndex::Dense);
+                    for other in [65_536 / ratio, 67_584 / ratio, w - 1, w + 1] {
+                        assert_eq!(long_index(true, layer, ratio, k, other), LongIndex::Dense);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_preflight_checks_each_compressed_tile_and_declines_on_one_failure() {
+        let horizons = [98_304, 131_072, 163_840, 196_608, 229_376, 262_144];
+        for (layer, ratio) in [(2, 2), (8, 2), (14, 2), (20, 1)] {
+            let score = OnecatMlaIndexPartialDesc {
+                ratio,
+                page_size_comp: 16 / ratio,
+                max_blocks_per_seq: 16_385,
+                ..Default::default()
+            };
+            let mut seen = Vec::new();
+            assert!(owner_tiles_ready(layer, score, &horizons, |d| {
+                assert_eq!(d.max_blocks_per_seq, 16_385);
+                seen.push((d.num_rows, d.max_comp_len));
+                Ok(())
+            }));
+            assert_eq!(seen.len(), 10);
+            for &h in &horizons[1..] {
+                for k in [5, 6] {
+                    assert!(seen.contains(&(k, h / ratio)));
+                }
+            }
+            assert!(!owner_tiles_ready(layer, score, &horizons[..1], |_| Ok(())));
+            assert!(!owner_tiles_ready(layer, score, &horizons, |d| {
+                anyhow::ensure!(d.num_rows != 5 || d.max_comp_len != 196_608 / ratio);
+                Ok(())
+            }));
+        }
+    }
+
+    #[test]
+    fn packed_snapshot_keeps_six_row_slot_stride_across_width_changes() {
+        for k in [5, 6] {
+            let (src, dst, bytes) = c2_snapshot(1, 3, k);
+            assert_eq!(src, k * 4096);
+            assert_eq!(dst, 18 * 4096);
+            assert_eq!(bytes, k * 4096);
+            for accepted in 1..=k {
+                let commit = (3 * DSPARK_VERIFY_K + accepted - 1) * C2_ROW_BYTES;
+                assert_eq!(commit, dst + (accepted - 1) * 4096);
+                assert!(commit + C2_ROW_BYTES <= dst + bytes);
+            }
+        }
     }
 }
