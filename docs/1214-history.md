@@ -20,8 +20,7 @@ For a length check, older zero-hit requests on 10 reached 3,033 at 65,216, 2,983
 | Workload | Build | Decode rate | What it means |
 | --- | --- | ---: | --- |
 | Headless DeepSeek Harness, 10 coding turns | 08 | **127.47 tok/s** | 90,873 output tokens / 712.924 s in the client session counter. Server: 127.40. Including TTFT and gaps: 125.30 over 725.25 s. |
-| Predictable copy, 8 warmed responses | 08 | **223.04 tok/s** | Server mean, 223.00 over SSE. Each prompt: 50,084 tokens, 48,016 cached. Each response: 583 tokens. Best server response: 224.185. |
-| Synthetic marker retrieval | 08 | **226.351 tok/s** | 1 response of 640 tokens after 16,464 fresh tokens. This is a high-acceptance case, not an agent peak. |
+| Predictable copy, 8 warmed responses | 08 | **223.04 tok/s** | Historical server mean. Each prompt: 50,084 tokens, 48,016 cached. Each response: 583 tokens. The [raw table](1214-data/synthetic-08.csv) also retains a separate marker check, excluded from this mean. |
 | Reasoning, 261,056 input tokens | 10 | **116.36 tok/s** | 3 seeds, 260,928 tokens cached and 1,024 output tokens each. |
 | Separate matched subset-counting sweep at the same length | 10 | **113.33 tok/s** | 6 warmed responses of 256 tokens each. See [matched sweep](deepseek-v41-1214-sm70.md#late-internal-tuning-matched-decode-sweep). |
 

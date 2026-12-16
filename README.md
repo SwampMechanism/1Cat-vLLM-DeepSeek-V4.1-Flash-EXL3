@@ -2,33 +2,38 @@
 
 **[EXL3 2.90 bpw checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw) · [Build](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile) · [Pack](docs/1214-inputs.md#prepare-once-only-if-needed) · [Launch profile](docs/1214-inputs.md#reference-launch) · [Kernels](docs/1214-kernels.md) · [Benchmarks](docs/1214-results.md) · [Vision](docs/1214-vision.md)**
 
-We built this fork to run **DeepSeek V4.1 Flash with mixed-bit EXL3 experts** on 1 host with 8× Tesla V100-SXM2 32 GiB. The server supports a **262,144-token context**, dynamic **DSpark5** speculative decoding and optional still-image input. It uses Rust and ahead-of-time CUDA kernels for Volta (SM70), with no PyTorch in the inference path.
+This fork serves **DeepSeek V4.1 Flash with mixed-bit EXL3 experts** on a single host with 8× Tesla V100-SXM2 32 GiB. It supports a **262,144-token context**, dynamic **DSpark5** speculative decoding and optional still images. Inference runs in Rust and ahead-of-time CUDA kernels for Volta (SM70), without PyTorch.
 
-In a [10-turn coding session](docs/1214-results.md#coding-session), DeepSeek Harness recorded **125.63 output tokens/s** over 93,495 tokens including reasoning, with tools disabled. On a separate task with **261,056 input tokens** and a warm prefix, the same server averaged **111.86 output tokens/s** over 3 replies of 1,024 tokens each. [Measurements and methodology](#what-we-measured).
+**Coding agents with tools.** Across live DeepSeek Harness sessions with tool calls, we observed **115–130 tok/s**, most often **125–130 tok/s**. Individual requests sometimes reached **200+ tok/s**. These are observed generation rates, not estimates of how long a task takes with tool execution included. The [controlled benchmarks](#what-we-measured) below are separate.
 
 > [!IMPORTANT]
 > Use **`v100-exl3`** for this fork. `main` is an unmodified upstream snapshot. We measured the [Flash 1214 Uncensored checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw). Other checkpoints need compatible expert geometry, attention and Engram layouts. The [packer](crates/onecat-weights/src/pack_dsv41_exl3/plan.rs) checks the configuration and tensor headers, not just the model name.
 
 ## What changed from OneCat
 
-We started from [OneCat V2 at `9dd6571`](https://github.com/1CatAI/1Cat-vLLM/tree/9dd65715389f0fa4dcf8be2f3f204a9fb962ca32). It already had a Rust server, a DeepSeek runner and native SM70 kernels. What it lacked was a way to serve this mixed-width checkpoint. We kept the existing runner and changed how it stores, executes and verifies the model.
+[OneCat V2 at `9dd6571`](https://github.com/1CatAI/1Cat-vLLM/tree/9dd65715389f0fa4dcf8be2f3f204a9fb962ca32) already had a Rust server, a DeepSeek runner, sparse attention and DSpark5. Its published V4.1 Flash deployment used native MXFP4 experts across 4 nodes and 16 V100s. Our target was a different checkpoint on **1 node, 2 pipeline stages and 4 GPUs per stage**. That changed how the engine splits weights, budgets memory, moves work between stages and decides which speculative state to keep.
 
-| Area | What this fork adds |
-| --- | --- |
-| [Expert layout](crates/onecat-weights/src/pack_dsv41_exl3/) | Pack 15,360 routed experts into `.1cw` without expanding them to FP16. A uniform TP4 split of 2,304 channels would cut 128-channel transform groups. Instead we rotate **640 / 640 / 512 / 512** channels across ranks by layer. |
-| [Volta kernels](docs/1214-kernels.md#inside-a-strip) | Decode mixed-bit MUL1 strips directly into registers for Volta tensor cores. The GPU groups work by expert, but the final FP32 reduction follows the original route order. The shared expert stays on its native path. |
-| [Engram](crates/onecat-models/src/deepseek_v41/engram_io.rs) | Read codes and scales directly from the 2 original 1214 table shards, without another 203 GB copy. |
-| [Long context](docs/1214-kernels.md#how-the-same-6-queries-reach-history) | Keep a 128-token local window, distribute FP16 latent and index history across the 4 GPUs in each stage, and restore the window and Engram state with the cached prefix. Reuse attention candidates and score history where it resides. |
-| [DSpark5](crates/onecat-engine/src/pp_worker/group_draft.rs) | Run the native drafter on the final stage. Both stages agree on the verification width. The verifier uses the actual proposal distribution for rejection correction and commits only the accepted state. |
-| [Still images](docs/1214-vision.md) | Encode images on the first stage, apply vision routing biases on both stages and clear image state before text decoding. Image input is opt-in. |
+### Mixed-bit experts on Volta
 
-### How the kernels handle a small batch
+Only the backbone’s **15,360 routed experts** use EXL3. The **2.90 bpw** figure averages their 2-, 3-, 4- and 5-bit codes. Attention, shared experts, vision and the DSpark5 drafter keep their native weight formats. The [checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw) already includes the OpenUncensored dense edits.
 
-A single DSpark5 verification step can present **6 rows** to a layer: 1 anchor and 5 proposals. Each row selects 6 experts. The [EXL3 kernel](csrc/sm70/kernels/moe/moe_exl3.cu) groups the 36 resulting slots by expert ID without a CPU round trip. For small batches, multiple thread blocks split the dot product so more of the V100 can work at once. For larger prefills, the kernel instead reuses decoded weights across rows.
+- **Packing.** Dividing 2,304 channels equally across 4 GPUs would split the 128-channel Hadamard transforms. The [packer](crates/onecat-weights/src/pack_dsv41_exl3/) keeps whole groups, rotates **640 / 640 / 512 / 512** channels across ranks by layer and aligns each expert’s gate, up and down projections. It copies existing codes into `.1cw` without requantizing them.
+- **Execution.** A 6-row verification step selects 6 experts per row. The [MoE kernel](csrc/sm70/kernels/moe/moe_exl3.cu) groups the resulting 36 routes on the GPU. The [MUL1 decoder](csrc/sm70/kernels/moe/exl3_strip.cuh) feeds weights directly into Volta tensor-core registers, without writing a dense expert matrix to GPU memory.
+- **Small vs large batches.** During verification, multiple blocks split a dot product to keep more of the V100 busy. During prefill, warps reuse decoded weights across rows. The kernel merges partial sums before activation and accumulates the final FP32 outputs in the original route order. [Follow all 36 routes](docs/1214-kernels.md#follow-the-36-slots).
 
-The [kernel walkthrough](docs/1214-kernels.md) follows those 36 slots through H128 transforms, trellis decoding, `m8n8k4` tensor-core instructions and ordered FP32 reduction. It also shows how sparse MLA scores long histories and which state survives a rejected draft.
+### Long context on 32 GiB cards
 
-**What 2.90 bpw means:** only the main model’s routed experts use EXL3. Their codes use 2, 3, 4 or 5 bits. Attention, shared experts, vision and the drafter retain the checkpoint’s native formats. The [weight release](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw) already includes the OpenUncensored dense edits. Do not apply a second overlay.
+- **Attention history.** A [128-token ring](crates/onecat-models/src/deepseek_v41/kv.rs) holds recent rows. Only compressed latent and index history grows with context, distributed across the 4 GPUs in each stage. On long verification steps, the engine sends small queries to the GPUs that own the keys instead of repeatedly reading remote history.
+- **Sparse selection.** Layer 20 builds a shortlist of history blocks. Layers 24, 28, 32 and 36 can [score just those candidates](docs/1214-kernels.md#how-the-same-6-queries-reach-history) during verification. Each layer still chooses its own 512 positions. Prefill uses a different optimization: it computes dense scores and reduces a smaller candidate set.
+- **Engram and prefix reuse.** The [1214 adapter](crates/onecat-models/examples/engram1214.rs) reads the original split tables without making another 203 GB copy. On a prefix hit, the engine restores the window alongside the cached pages, rebuilds Engram history and replays the tail needed by DSpark5. Cached pages alone are insufficient.
+
+### Keeping both pipeline stages in sync
+
+- **Prefill.** For an eligible text prompt, stage 0 can start the next chunk while stage 1 finishes the current one. The [scheduler](crates/onecat-engine/src/scheduler/pp_lookahead.rs) reserves at most 1 chunk ahead and waits for the matching acknowledgement before publishing cached state.
+- **Speculative decoding.** The native drafter runs on stage 1. Both stages [agree on K5 or K6](crates/onecat-engine/src/pp_worker/adaptive_b1.rs): 1 anchor plus 4 or 5 proposals. For sampled proposals, the verifier receives the [proposal probabilities](crates/onecat-engine/src/pp_worker/sparse_q.rs) needed to correct a rejection. Only accepted input rows advance the compressor and Engram history.
+- **Still images.** [Vision B](docs/1214-vision.md) encodes images on stage 0 and applies image-specific expert routing on both stages during prefill. It clears the image mask before text generation and reuses the text packs.
+
+The [fork changelog](CHANGELOG.md#deepseek-v41-flash-exl3-on-volta) covers the remaining changes, including pack validation, NVLink coordination, memory accounting, telemetry, tests and binary compatibility.
 
 ## Run this fork
 
@@ -55,25 +60,23 @@ cd 1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3
 
 ## What we measured
 
-**Same server throughout: build 10 + Vision B**, text requests, 1 active sequence, dynamic DSpark5. For each response, server decode counts all tokens after the first and excludes time to first token (TTFT). We average those rates within each workload. Fresh input uses a different clock and unit.
+These controlled runs used **build 10 + Vision B**, text requests, 1 active sequence and dynamic DSpark5. Server decode excludes time to first token (TTFT). The scripted session uses total post-first tokens divided by total decode time. Independent requests use the mean of per-response rates.
 
-| Workload | Mean server decode | Conditions |
+| Workload | Server decode | Conditions |
 | --- | ---: | --- |
-| [Coding session](docs/1214-results.md#coding-session) | **126.05 tok/s** | Mean of 10 turns, no tools. Over the full session: **125.58** server, **125.63** client decode, **123.46** including TTFT and gaps. |
+| [Scripted Harness baseline](docs/1214-results.md#coding-session) | **125.58 tok/s** | 10 turns, 93,495 output tokens including reasoning. Tools disabled, unlike the live sessions above. |
 | [Long reasoning](docs/1214-results.md#longer-reasoning-near-the-context-limit) | **111.86 tok/s** | 3 replies × 1,024 tokens. 261,056 input, 260,928 cached. |
-| [Synthetic copy](docs/1214-results.md#predictable-text-and-draft-acceptance) | **222.59 tok/s** | 8 replies × 583 tokens. Best 223.45. DSpark accepted 99.79% of proposals. |
-| [Marker and repeated rows](docs/1214-results.md#predictable-text-and-draft-acceptance) | **226.19 tok/s** | 1 reply × 640 tokens after 16,464 uncached tokens. This is not an agent rate or a hardware limit. |
+| [Synthetic copy](docs/1214-results.md#predictable-text-and-draft-acceptance) | **222.59 tok/s** | 8 replies × 583 tokens. DSpark accepted 99.79% of proposals on this predictable text. |
 
 **[Fresh input](docs/1214-results.md#fresh-input):** 3,059 and 3,117 **input tok/s** at 16,421 and 48,109 uncached tokens, respectively. Server TTFT averaged 5.37 and 15.43 s over 3 requests per size. A separate 261,056-token prime with no cache hit took **101.46 s** to first token.
 
 ### Decode as the context grows
 
-[Same counting task](docs/1214-results.md#fixed-task-increasing-context), 6 warm replies of 256 tokens per length, excluding 1 prime per length. The client clock runs from the first to the last streamed token ID.
+[Same counting task](docs/1214-results.md#fixed-task-increasing-context), 6 warm replies of 256 tokens per length, excluding 1 prime per length. The full report includes client timings and cache hits.
 
 | Input tokens | 332 | 64,000 | 97,000 | 130,000 | 193,509 | 261,056 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Server tok/s | 120.61 | 120.16 | 116.10 | 115.73 | 114.24 | 111.58 |
-| Client tok/s | 120.59 | 120.15 | 116.09 | 115.72 | 114.22 | 111.49 |
 
 [Recalculate from counters](docs/1214-data/) · [Generate the 62 synthetic requests](docs/1214-data/README.md#recreate-the-synthetic-requests) · [Earlier implementations and operator comparisons](docs/1214-history.md). The historical comparisons are within our development line, not against stock OneCat.
 

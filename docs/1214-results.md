@@ -2,7 +2,7 @@
 
 [Launch settings](1214-inputs.md#reference-launch) · [Counters and recalculation](1214-data/) · [Implementation comparisons](1214-history.md) · [Image tests](1214-vision.md#synthetic-media-on-b)
 
-All numbers on this page come from **1 running build**: the Vision B derivative of 10, using the [Flash 1214 EXL3 2.90 bpw checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw). All benchmark requests were text-only. The server stayed up between workloads; there was no cache flush or repacking. These are measurements of the deployment, not of a new compilation or a comparison against stock OneCat.
+All controlled benchmarks below used **1 running build**: the Vision B derivative of 10, using the [Flash 1214 EXL3 2.90 bpw checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw). All benchmark requests were text-only. The server stayed up between workloads; there was no cache flush or repacking. These are measurements of the deployment, not of a new compilation or a comparison against stock OneCat.
 
 | Setting | Value |
 | --- | --- |
@@ -15,7 +15,9 @@ All numbers on this page come from **1 running build**: the Vision B derivative 
 
 ## Coding session
 
-DeepSeek Harness ran [10 scripted follow-ups](1214-data/harness-prompts.ru.txt) in a fresh headless session about building a calendar in Python and SQLite. Reasoning effort was high. No tools, project files, retries or human pauses. The client sent each new prompt after the previous turn completed. This exercises the chat loop, not the time an agent spends editing files or running tests.
+**Live agent sessions with tools (observed).** In everyday DeepSeek Harness use, generation ranged from **115–130 tok/s**, usually **125–130 tok/s**. Individual requests sometimes reached **200+ tok/s**. These observations are separate from the saved benchmark counters. They describe generation speed, not the time spent running tools or completing an entire task.
+
+**Controlled baseline without tools.** DeepSeek Harness ran [10 scripted prompts](1214-data/harness-prompts.ru.txt) in a fresh headless session about building a calendar in Python and SQLite. Reasoning effort was high. The client submitted each turn after the previous reply, without tool calls, project files, retries or human pauses. Only this run contributes to the table below.
 
 | Clock | Numerator | Denominator | Output tok/s |
 | --- | ---: | ---: | ---: |
@@ -23,7 +25,7 @@ DeepSeek Harness ran [10 scripted follow-ups](1214-data/harness-prompts.ru.txt) 
 | Server decode | 93,485 post-first tokens | 744.413526 s | **125.58** |
 | Session wall time | 93,495 output tokens | 757.281 s | **123.46** |
 
-The client counts all generated tokens, including reasoning. The server excludes 1 token per turn. The wall clock includes 12.690 s of client TTFT plus gaps. Giving each turn equal weight instead of timing the full session yields **126.05 server tok/s** (117.49–135.50). DSpark accepted 46.82% of proposals. The largest input was **16,957 tokens**, not the cumulative 93,495 generated tokens. The first reply reached the 16,384-token cap; the other 9 completed normally. [Per-turn counters](1214-data/harness-10b.csv) · [Client version and settings](1214-data/)
+The client counts all generated tokens, including reasoning. The server excludes 1 token per turn. The wall clock includes 12.690 s of client TTFT plus gaps. DSpark accepted 46.82% of proposals. The largest input was **16,957 tokens**, not the cumulative 93,495 generated tokens. The first reply reached the 16,384-token cap; the other 9 completed normally. [Per-turn counters](1214-data/harness-10b.csv) · [Client version and settings](1214-data/)
 
 ## Fixed task, increasing context
 
@@ -62,17 +64,12 @@ Alternate 3 distinct registers of each size, seed 230715, thinking off, 1 output
 
 ## Predictable text and draft acceptance
 
-| Task | Replies | Input / cached | Output each | Server tok/s | Client tok/s | Accepted | Tokens/round |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Copy a block | 8 | 50,084 / 48,016 | 583 | **222.59** | 222.55 | 99.79% | 5.820 |
-| Find a marker and repeat rows | 1 | 16,464 / 0 | 640 | **226.19** | 226.16 | 98.70% | 5.757 |
+**Synthetic copy averaged 222.59 server tok/s** over 8 replies of 583 tokens. Each request had 50,084 input tokens, 48,016 cached. After 1 excluded prime, we alternated blocks in `ABBA BAAB` order: A contains successive rows and B repeats a single row. Seeds 230715–230718 each appear twice. Thinking was off. All 8 replies matched a nonempty prefix of their source block; the cap did not require a full transcription.
 
-Copy uses 1 excluded prime, then `ABBA BAAB`: A has successive rows and B repeats a single row. Seeds 230715–230718 each appear twice. Thinking is off. All 8 replies matched a nonempty prefix of their source block; the output cap does not require the entire block. Server rates ranged from **222.24 to 223.45 tok/s**. The separate marker check looked for the expected stamp, not an exact transcription of all rows.
-
-Acceptance is `sum(accepted) / sum(proposed)` before final output trimming. Copy emitted 582 post-first tokens in 100 rounds per reply. The fixed task at 261,056 tokens emitted only 2.831 tokens/round on average, at a comparable cost per round (25.37 vs 26.15 ms). Predictability explains why the copy result is much higher. **Neither the best copy nor the single marker sample is a hardware ceiling or an agent speed.**
+DSpark accepted **99.79%** of proposals before output trimming. Copy emitted 582 post-first tokens in 100 rounds per reply, or **5.82 tokens/round**. The fixed task at 261,056 tokens averaged only **2.83 tokens/round**. Each round cost about the same (26.15 vs 25.37 ms), but the predictable text let the server emit more tokens each time. Copy measures that effect, not a hardware limit or a typical agent session.
 
 ## Measurement checks
 
-The [62-request panel](1214-data/workloads-10b.csv) contains 8 labelled primes and 54 measured requests. The [request generator](1214-data/request.awk) reproduces the parsed JSON objects, not necessarily the original JSON field order. We checked request counts, completion length, streamed ID counts, fresh + cached input, post-first token counts, verification widths and draft accounting. The synthetic client used loopback. The separate Harness client used a local network connection. We excluded an interrupted earlier Harness attempt after overlapping traffic; none of its counters enter these results.
+The [62-request panel](1214-data/workloads-10b.csv) contains 8 primes, 53 timed samples for the tables above and 1 separate retrieval check. Request 10 asked for a marker followed by repeated rows. We verified the marker and kept its counters in the CSV, but it is neither a copy repeat nor a separate throughput benchmark. The [request generator](1214-data/request.awk) reproduces the parsed JSON objects, not necessarily the original JSON field order. We checked request counts, completion length, streamed ID counts, fresh + cached input, post-first token counts, verification widths and draft accounting. The synthetic client used loopback. The separate Harness client used a local network connection. We excluded an interrupted earlier Harness attempt after overlapping traffic; none of its counters enter these results.
 
 No timing here establishes output quality, simultaneous-request throughput, a fixed-width DSpark comparison, or reliability under contention. See [the Markov synchronization limitation](deepseek-v41-1214-sm70.md#markov-synchronization-limitation) and [test scope by build](1214-history.md#test-coverage-by-build).

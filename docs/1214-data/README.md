@@ -4,10 +4,10 @@
 
 [Report](../1214-results.md) · [Server configuration](../1214-inputs.md#reference-launch) · [Artifact identifiers](../1214-vision.md)
 
-The 2 files here cover the same running server: 8× V100-SXM2 32 GiB, PP2 × TP4, FP16 KV, dynamic DSpark5, 1 active request. They are different workloads. Do not add their durations or combine them with development runs.
+These 2 tables cover separate workloads on the same running server: 8× V100-SXM2 32 GiB, PP2 × TP4, FP16 KV, dynamic DSpark5, 1 active request. Do not add their durations or combine them with development runs. The [observations from live sessions with tools](../1214-results.md#coding-session) are not derived from these tables.
 
-- [workloads-10b.csv](workloads-10b.csv): 62 sequential HTTP requests, **including** 8 primes. `server_ttft_s` and `client_ttft_s` are seconds to first token. `server_decode_s` is the sum of post-first intervals. `client_decode_s` is the span from first to last streamed ID. Exclude `prime=1` before computing group means. Use `decode / seconds` for output and `fresh / TTFT` for the 1-token fresh-input probes. `k5` and `k6` count verifier rounds, including the anchor. `trim = rounds + accepted − decode` tracks the final output cap.
-- [harness-10b.csv](harness-10b.csv): 10 turns in 1 separate session. The client counts **all** output tokens, the server counts `output_tokens − 1` post-first tokens per turn. Use the last `session_tokens` and `session_ms` or sum the per-turn columns, never both. Server times here are in **microseconds**, client counters in **milliseconds**, elapsed wall time in **seconds**. The wall clock starts just before the first turn and ends when the final reply completes.
+- [workloads-10b.csv](workloads-10b.csv): 62 sequential HTTP requests, **including** 8 primes. `server_ttft_s` and `client_ttft_s` are seconds to first token. `server_decode_s` is the sum of post-first intervals. `client_decode_s` is the span from first to last streamed ID. Exclude the 8 `prime=1` rows and the single `suite=marker` retrieval check, leaving 53 performance samples. Use `decode / seconds` for output and `fresh / TTFT` for the 1-token fresh-input probes. `k5` and `k6` count verifier rounds, including the anchor. `trim = rounds + accepted − decode` tracks the final output cap.
+- [harness-10b.csv](harness-10b.csv): 10 scripted turns in 1 session **without tools**. The client counts **all** output tokens, the server counts `output_tokens − 1` post-first tokens per turn. Use the last `session_tokens` and `session_ms` or sum the per-turn columns, never both. Server times here are in **microseconds**, client counters in **milliseconds**, elapsed wall time in **seconds**. The wall clock starts just before the first turn and ends when the final reply completes.
 
 [harness-prompts.ru.txt](harness-prompts.ru.txt) contains the 10 scripted Russian coding prompts, 1 per line. We used `@deepseek-ai/dsh` and `@deepseek-ai/dsh-session-stats` 0.3.0-rc.2, a new headless session, high reasoning effort, a limit of 16,384 output tokens per turn, and no tools, retries or project context. Feed the lines in order, waiting for the previous turn to finish. The client manages chat history. Generated answers and internal prompts are not included, so future runs can take different paths.
 
@@ -36,7 +36,7 @@ LC_ALL=C awk -v id=18 -f request.awk workloads-10b.csv | jq .
 | IDs | Workload | Treatment |
 | --- | --- | --- |
 | 1–9 | Copy | Prime at 1, then 8 copies sharing 48,016 cached tokens |
-| 10 | Marker | 1 uncached question, 640 output tokens |
+| 10 | Marker retrieval | 1 uncached question, 640 output tokens. Checked for the expected stamp, not included in the throughput summary. |
 | 11–16 | Fresh prefill | 3 distinct prompts per size; check `cached=0` |
 | 17–58 | Fixed task | 6 lengths × 7 requests; primes at 17, 24, 31, 38, 45 and 52 |
 | 59–62 | Long reasoning | Prime at 59, then 3 responses of 1,024 tokens |

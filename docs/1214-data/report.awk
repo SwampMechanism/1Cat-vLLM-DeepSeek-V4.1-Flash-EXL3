@@ -43,7 +43,8 @@ harness {
         num("server_tokens")!=q || num("elapsed_s")<=elapsed || !q || !rounds) fail("session counters")
     elapsed=num("elapsed_s"); capped+=(get("end")=="max-tokens")
     if (input>largest) largest=input
-    server_mean+=q*1e6/num("server_decode_us"); ha+=a; hp+=p
+    if (!num("server_decode_us")) fail("missing server decode time")
+    ha+=a; hp+=p
     next
 }
 {
@@ -52,6 +53,12 @@ harness {
     span=num("server_decode_s"); stream=num("client_decode_s")
     if (requests!=num("id") || prime>1 || first<=0 || arrival<=0 || q!=num("decode") ||
         rounds+a-q!=num("trim") || rounds+num("delivered")!=q+(num("trim")>0)) fail("request counters")
+    # ID 10 checks retrieval, not sustained copy throughput. Retain and validate its counters.
+    if (suite=="marker") {
+        if (requests!=10 || prime || input!=16464 || num("cached") || out!=640 ||
+            !rounds || !span || !stream) fail("invalid marker check")
+        markers++; next
+    }
     if (suite=="sweep" || suite=="prefill") group=suite " " input
     if (suite=="sweep" && num("seed")!=seed[++position[group]]) fail("sweep seed order")
     if (prime) {
@@ -62,7 +69,7 @@ harness {
         if (num("cached") || q || rounds || span || stream) fail("not fresh input")
         rate=input/first; client=input/arrival
     } else {
-        if (!q || !rounds || !span || !stream || (suite!="marker" && !primes[group])) fail("invalid decode")
+        if (!q || !rounds || !span || !stream || !primes[group]) fail("invalid decode")
         rate=q/span; client=q/stream; proposals[group]+=p; hits[group]+=a
         yield_sum[group]+=q/rounds; cost[group]+=1000*span/rounds
         if (!count[group] || rate<lo[group]) lo[group]=rate
@@ -72,12 +79,11 @@ harness {
 }
 END {
     if (failed) exit 1
-    if (requests!=62 || warmups!=8 || turns!=10) fail("expected 62 requests and 10 Harness turns")
+    if (requests!=62 || warmups!=8 || markers!=1 || turns!=10) fail("expected 62 requests including 8 primes and 1 marker check, plus 10 Harness turns")
     print "Workload        n    server    client    TTFT s    client   accept    t/rd   ms/rd  server range"
     show("prefill 16421",3); show("prefill 48109",3)
     for (i=1;i<=6;i++) show("sweep " len[i],6)
-    show("long",3); show("copy",8); show("marker",1)
-    printf "Harness: %d tokens, %d capped, %d max input, %.2f%% accepted\n",tokens,capped,largest,100*ha/hp
-    printf "Mean server rate per turn: %.2f tok/s\n",server_mean/turns
+    show("long",3); show("copy",8)
+    printf "Harness (no tools): %d tokens, %d capped, %d max input, %.2f%% accepted\n",tokens,capped,largest,100*ha/hp
     printf "Session: %.2f server, %.2f client, %.2f wall tok/s (%.3f s)\n",1e6*post/us,1e3*tokens/ms,tokens/elapsed,elapsed
 }
