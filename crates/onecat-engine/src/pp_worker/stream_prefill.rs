@@ -28,6 +28,9 @@ fn rolling_input(step: &PpStepWire) -> bool {
     step.graph_bucket.is_none()
         && !x.is_pure_decode
         && x.num_seqs == 1
+        // Check on PP0 before submission; PP1's wire omits local tower inputs.
+        && x.vision_inputs.is_empty()
+        && x.mrope_positions.is_none()
         && x.num_tokens > 0
         && x.logit_token_indices.is_empty()
         && x.max_kv_len >= x.num_tokens

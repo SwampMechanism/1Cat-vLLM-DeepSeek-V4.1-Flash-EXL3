@@ -6,6 +6,10 @@
 
 The starting point was [OneCat V2 `9dd6571`](https://github.com/1CatAI/1Cat-vLLM/tree/9dd65715389f0fa4dcf8be2f3f204a9fb962ca32), which already supported DeepSeek, MXFP4 routed experts, sparse MLA, pipeline parallelism and DSpark5. We adapted those components to the **1214 mixed-bit checkpoint** and a **single-host PP2 × TP4** deployment. The [engine integration](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/compare/9dd6571...c519a51) added 73 files and modified 116 under `crates/` and `csrc/`, including tests and build definitions. The changes below describe that baseline, not later upstream releases.
 
+### After Vision B
+
+- **Resume [rolling prefill around images](docs/1214-vision.md#rolling-prefill-around-images).** An image elsewhere in a prompt no longer serializes all PP2 text chunks. Check both scheduled chunks before reserving KV, keep vision rows on the ordinary path and use image-aware Radix keys when crossing periodic saves. No pack, kernel, ABI or launch changes.
+
 ### Checkpoint and rank layout
 
 - **Distinguish the backbone from its draft model.** A backbone config can contain DSpark fields and a generic `fp4` expert hint. [Model detection](crates/onecat-plan/src/model_config.rs) and the [packer](crates/onecat-weights/src/pack_dsv41_exl3/plan.rs) check the actual projection tensors, bit plan and MUL1 layout. The runtime refuses a layer containing both MXFP4 and EXL3 routed banks.

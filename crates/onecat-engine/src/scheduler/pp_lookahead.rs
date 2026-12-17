@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One reservation ahead on a single text prompt. Normal scheduling is suspended
-//! until both stages drain. Only the submitted cursor (kv_len) may run ahead.
+//! One reservation ahead on consecutive text chunks of a single prompt. Normal
+//! scheduling resumes after the drain. Only the submitted cursor (kv_len) may run ahead.
 
 use anyhow::{Result, ensure};
-use onecat_kv::CheckpointTier;
+use onecat_kv::{CheckpointTier, PrefixKey};
 use onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
 
 use super::{ActiveSequence, ContinuousScheduler, ScheduledStep, vision_prefix};
@@ -27,16 +27,31 @@ impl ContinuousScheduler {
             .kv_pool
             .sequence_last_block_hash(seq.req.id)
             .map_or(0, |(n, _)| n);
+        // A text-only lookup would miss resident pages after the first image.
+        // Compare the same image/tenant keys ACK will publish, without applying
+        // the window/DSpark replay cap. Pure text keeps its streaming lookup.
+        let resident = if seq.req.vision_images.is_empty() {
+            self.kv_pool
+                .match_prompt_prefix_blocks(&seq.req.prompt_tokens)
+        } else {
+            let Some(tokens) = seq.req.prompt_tokens.get(..end) else {
+                return false;
+            };
+            let key = PrefixKey::from_tokens_with_images_for_lora(
+                tokens,
+                &vision_prefix::image_spans(&seq.req.vision_images),
+                self.kv_pool.block_size(),
+                seq.req.lora_hash(),
+            );
+            self.kv_pool.match_prefix_len(key.as_slice())
+        };
         self.hybrid_cache.is_some()
             && self.kv_pool.prefix_cache_enabled()
             && *id == seq.req.id
             && *at == end
             && *src == seq.gdn_slot
             && dst == slot
-            && self
-                .kv_pool
-                .match_prompt_prefix_blocks(&seq.req.prompt_tokens)
-                == published
+            && resident == published
     }
 
     pub(crate) fn pp_can_look_ahead(&self, current: &ScheduledStep) -> bool {
@@ -56,7 +71,7 @@ impl ContinuousScheduler {
             && seq.req.id == meta.seq_id
             && !seq.req.cancel.is_cancelled()
             && !seq.req.tx.is_closed()
-            && seq.req.vision_images.is_empty()
+            && current.input.vision_inputs.is_empty()
             && seq.req.mrope_positions.is_none()
             && seq.req.lora_adapter.is_none()
             && !current.input.is_pure_decode
@@ -81,6 +96,16 @@ impl ContinuousScheduler {
         let left = seq.req.prompt_tokens.len().checked_sub(seq.kv_len)?;
         let chunk = self.choose_prefill_chunk(0, seq.kv_len, left, self.prefill_chunk);
         if chunk == 0 || left - chunk < DSPARK_CONTEXT_WINDOW {
+            return None;
+        }
+        // Drain *before* reserving a vision chunk: build_prefill_from advances
+        // the KV cursor and can allocate a checkpoint. Keep the original cuts.
+        if seq
+            .req
+            .vision_images
+            .iter()
+            .any(|img| vision_prefix::overlaps_chunk(img, seq.kv_len, seq.kv_len + chunk))
+        {
             return None;
         }
         // Two consecutive saves need distinct reservations. With no spare slot,

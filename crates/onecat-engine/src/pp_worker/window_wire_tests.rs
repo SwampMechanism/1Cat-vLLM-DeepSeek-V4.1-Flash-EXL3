@@ -88,6 +88,20 @@ fn only_tagged_rolling_blocks_can_lend_the_full_buffer() {
     f.step.input.logit_token_indices.clear();
     assert!(!is_rolling_block(&f));
     f.micro_batch_id = 128;
+    // PP0 must reject local-only metadata before encoding a rolling frame.
+    f.step.input.mrope_positions = Some(vec![[0; 3]; 128]);
+    assert!(!is_rolling_block(&f));
+    f.step.input.mrope_positions = None;
+    let rgb = onecat_vision::RgbImage::solid(32, 32, [1, 2, 3]).unwrap();
+    f.step.input.vision_inputs = vec![onecat_models::VisionStepInput {
+        image: rgb.into(),
+        video_frames: Vec::new(),
+        content_hash: 7,
+        grid_thw: None,
+        step_token_positions: vec![127],
+    }];
+    assert!(!is_rolling_block(&f));
+    f.step.input.vision_inputs.clear();
     assert!(is_rolling_block(&PpWireFrame::decode(&f.encode()).unwrap()));
     for mode in [
         STEP_MODE_PREFILL_DSPARK,

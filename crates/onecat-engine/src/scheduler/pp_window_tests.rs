@@ -4,10 +4,13 @@
 use onecat_kv::{CheckpointTier, PagedKvPool};
 use onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
 use onecat_plan::exl3::WINDOW_CHECKPOINTS;
+use onecat_vision::RgbImage;
 use tokio::sync::mpsc;
 
 use super::{ContinuousScheduler, ScheduledStep, ScheduledWork};
-use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
+use crate::request::{
+    CancellationToken, GenerateRequest, SamplingParams, TokenOutput, VisionImageInput,
+};
 
 fn windows(blocks: usize, active: usize, chunk: usize, snapshots: usize) -> ContinuousScheduler {
     let enabled = snapshots > 0;
@@ -395,6 +398,141 @@ fn rolling_pp_drains_before_canonicalizing_even_one_radix_only_page() {
     let after = next(&mut s);
     assert_ne!(after.input.block_table[0], save.input.block_table[0]);
     assert_eq!(after.input.positions[0], 8192);
+}
+
+fn image(at: usize, len: usize, hash: u64) -> VisionImageInput {
+    VisionImageInput::new(RgbImage::solid(32, 32, [1, 2, 3]).unwrap(), hash, at, len)
+}
+
+#[test]
+fn rolling_pp_drains_before_each_image_and_resumes_only_on_text_pairs() {
+    let mut s = windows(1024, 1, 1024, 0);
+    let (mut req, _rx) = request(1, 9344);
+    // Exact boundary, split image, then a single patch at the last row of a chunk.
+    req.vision_images = vec![image(2048, 2048, 11), image(7167, 1, 22)];
+    s.enqueue(req);
+    let mut head = next(&mut s);
+    for block in 0..9 {
+        let start = block * 1024;
+        assert_eq!(head.input.positions[0], start as i32);
+        let rows = &head.input.vision_inputs;
+        assert_eq!(!rows.is_empty(), matches!(block, 2 | 3 | 6));
+        if matches!(block, 2 | 3) {
+            assert_eq!(rows[0].content_hash, 11);
+            let mapped = &rows[0].step_token_positions;
+            assert_eq!(mapped.iter().filter(|&&p| p >= 0).count(), 1024);
+            assert_eq!(mapped[start - 2048], 0);
+        } else if block == 6 {
+            assert_eq!(rows[0].step_token_positions, [1023]);
+        }
+        let roll = matches!(block, 0 | 4 | 7);
+        assert_eq!(s.pp_can_look_ahead(&head), roll);
+        if let Some(tail) = s.reserve_pp_successor(&head) {
+            assert!(roll && tail.input.vision_inputs.is_empty());
+            assert_eq!(s.ack_pp_predecessor(&head, &tail).unwrap(), 1024);
+            head = tail;
+        } else {
+            assert!(!roll);
+            assert_eq!(s.running[0].prompt_processed, start);
+            assert_eq!(s.running[0].kv_len, start + 1024);
+            assert_eq!(s.kv_pool.seq_len(1), start + 1024);
+            commit(&mut s, &head);
+            head = next(&mut s);
+        }
+    }
+    assert_eq!(head.input.num_tokens, 128);
+    assert_eq!(head.input.logit_token_indices, [127]);
+    commit(&mut s, &head);
+}
+
+#[test]
+fn rolling_pp_uses_the_checkpoint_cut_not_the_nominal_budget_before_vision() {
+    let mut s = windows(1024, 1, 768, WINDOW_CHECKPOINTS);
+    let (mut req, _rx) = request(1, 12_288);
+    req.vision_images.push(image(8192, 512, 11));
+    s.enqueue(req);
+    for _ in 0..9 {
+        let step = next(&mut s);
+        commit(&mut s, &step);
+    }
+    let head = next(&mut s);
+    assert_eq!(head.input.seq_lens, [7680]);
+    let save = s.reserve_pp_successor(&head).unwrap();
+    assert_eq!(save.input.num_tokens, 512);
+    assert!(save.input.vision_inputs.is_empty());
+    s.ack_pp_predecessor(&head, &save).unwrap();
+    assert!(s.reserve_pp_successor(&save).is_none());
+    commit(&mut s, &save);
+    let visual = next(&mut s);
+    assert_eq!(visual.input.positions[0], 8192);
+    assert_eq!(visual.input.vision_inputs.len(), 1);
+}
+
+#[test]
+fn rolling_pp_publishes_image_keys_at_periodic_saves_and_restores_a_text_suffix() {
+    let mut s = windows(2048, 1, 1024, WINDOW_CHECKPOINTS);
+    let (mut req, _rx) = request(1, 12_416);
+    req.vision_images.push(image(0, 1024, 11));
+    s.enqueue(req);
+    let first = next(&mut s);
+    assert!(!s.pp_can_look_ahead(&first));
+    commit(&mut s, &first);
+    let mut head = next(&mut s);
+    for start in (2048..12_288).step_by(1024) {
+        let tail = s.reserve_pp_successor(&head).unwrap();
+        assert_eq!(tail.input.positions[0], start);
+        if start == 8192 {
+            assert_eq!(head.pending_gdn_saves[0].4, CheckpointTier::Periodic);
+        }
+        s.ack_pp_predecessor(&head, &tail).unwrap();
+        head = tail;
+    }
+    commit(&mut s, &head);
+    let last = next(&mut s);
+    commit(&mut s, &last);
+    let (mut retry, _rx2) = request(2, 17_408);
+    retry.vision_images.push(image(0, 1024, 11));
+    s.enqueue(retry);
+    let hit = next(&mut s);
+    assert_eq!(hit.input.positions[0], 12_288);
+    assert!(hit.input.vision_inputs.is_empty());
+    assert_eq!(hit.restore_gdn_copies.len(), 1);
+    assert!(!s.pp_can_look_ahead(&hit));
+    commit(&mut s, &hit);
+    let head = next(&mut s);
+    assert!(s.pp_can_look_ahead(&head));
+    s.commit_aborted_step(&head);
+    let (mut different, _rx3) = request(3, 12_416);
+    different.vision_images.push(image(0, 1024, 22));
+    s.enqueue(different);
+    let cold = next(&mut s);
+    assert_eq!(cold.input.positions[0], 0);
+    assert_eq!(cold.input.vision_inputs[0].content_hash, 22);
+}
+
+#[test]
+fn rolling_pp_detects_radix_only_image_pages_before_the_successor_owns_them() {
+    let mut s = windows(1024, 1, 1024, WINDOW_CHECKPOINTS);
+    let (mut warm, _rx) = request(1, 384);
+    warm.vision_images.push(image(0, 4, 11));
+    s.enqueue(warm);
+    while s.has_work() {
+        let step = next(&mut s);
+        commit(&mut s, &step);
+    }
+    let (mut req, _rx2) = request(2, 12_288);
+    req.vision_images.push(image(0, 4, 11));
+    req.prompt_tokens[16] = 99; // only the first page matches, with no restorable window
+    assert_eq!(s.kv_pool.match_prompt_prefix_blocks(&req.prompt_tokens), 0);
+    s.enqueue(req);
+    let save = first_8k_save(&mut s);
+    assert_eq!(s.prefix_cache_hit_tokens(), 0);
+    assert!(s.reserve_pp_successor(&save).is_none());
+    assert_eq!(s.kv_pool.seq_len(2), 8192);
+    commit(&mut s, &save);
+    let after = next(&mut s);
+    assert_ne!(after.input.block_table[0], save.input.block_table[0]);
+    assert!(s.pp_can_look_ahead(&after));
 }
 
 #[test]

@@ -111,6 +111,16 @@ pub fn slice_chunk_mrope_positions(
     Some(out)
 }
 
+/// Shared by PP reservation and actual step construction. No image payload is
+/// cloned just to decide whether the next scheduled chunk needs the tower.
+#[inline]
+pub(super) fn overlaps_chunk(img: &VisionImageInput, start: usize, end: usize) -> bool {
+    start < end
+        && img.num_vision_tokens != 0
+        && img.token_offset < end
+        && img.token_offset.saturating_add(img.num_vision_tokens) > start
+}
+
 /// Collects uncached images whose `<|image_pad|>` span overlaps `[start..end)` of a prefill
 /// chunk and computes each merged vision token's destination row inside the flattened step batch.
 pub(super) fn collect_chunk_vision_inputs(
@@ -124,14 +134,12 @@ pub(super) fn collect_chunk_vision_inputs(
         return;
     }
     for img in images {
-        let img_start = img.token_offset;
-        let img_end = img_start.saturating_add(img.num_vision_tokens);
-        if img.num_vision_tokens == 0 || img_end <= start || img_start >= end {
+        if !overlaps_chunk(img, start, end) {
             continue;
         }
         let mut step_token_positions = Vec::with_capacity(img.num_vision_tokens);
         for local_idx in 0..img.num_vision_tokens {
-            let prompt_pos = img_start + local_idx;
+            let prompt_pos = img.token_offset + local_idx;
             if prompt_pos >= start && prompt_pos < end {
                 step_token_positions.push((seq_step_base + (prompt_pos - start)) as i32);
             } else {

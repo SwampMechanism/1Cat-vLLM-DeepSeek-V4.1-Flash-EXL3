@@ -29,7 +29,7 @@ Only the backbone’s **15,360 routed experts** use EXL3. The **2.90 bpw** figur
 
 ### Keeping both pipeline stages in sync
 
-- **Prefill.** For an eligible text prompt, stage 0 can start the next chunk while stage 1 finishes the current one. The [scheduler](crates/onecat-engine/src/scheduler/pp_lookahead.rs) reserves at most 1 chunk ahead and waits for the matching acknowledgement before publishing cached state.
+- **Prefill.** Stage 0 can start the next text chunk while stage 1 finishes the current one, even if the [prompt contains images](docs/1214-vision.md#rolling-prefill-around-images). The [scheduler](crates/onecat-engine/src/scheduler/pp_lookahead.rs) reserves at most 1 chunk ahead, drains before image rows and resumes on eligible text pairs. It waits for the matching acknowledgement before publishing cached state.
 - **Speculative decoding.** The native drafter runs on stage 1. Both stages [agree on K5 or K6](crates/onecat-engine/src/pp_worker/adaptive_b1.rs): 1 anchor plus 4 or 5 proposals. For sampled proposals, the verifier receives the [proposal probabilities](crates/onecat-engine/src/pp_worker/sparse_q.rs) needed to correct a rejection. Only accepted input rows advance the compressor and Engram history.
 - **Still images.** [Vision B](docs/1214-vision.md) encodes images on stage 0 and applies image-specific expert routing on both stages during prefill. It clears the image mask before text generation and reuses the text packs.
 
