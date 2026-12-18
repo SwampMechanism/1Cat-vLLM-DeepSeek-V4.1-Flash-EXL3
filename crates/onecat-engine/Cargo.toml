@@ -25,6 +25,12 @@ pp-owner-c1 = ["pp-long-verify"]
 pp-owner-c2 = ["pp-long-verify"]
 pp-owner-verify = ["pp-owner-c1", "pp-owner-c2"]
 pp-graph-profile = ["pp-verify-horizons"]
+# Overlap only the two native 2x5 groups. Do not split a 2x6 batch into 1+1.
+pp-stable-overlap = []
+# Pipeline independent adaptive B1 rows without changing their arithmetic or proposals.
+pp-isolated-rows = ["pp-stable-overlap", "pp-sparse-q"]
+# C4-only target coalescing. Proposals, sampler and owner lifetimes remain B1.
+pp-c4-target = ["pp-isolated-rows", "onecat-models/pp-c4-target"]
 # Only aggregate synthetic calibration requests. This does not sample from q.
 pp-proposal-shadow = ["onecat-models/dspark-proposal-shadow"]
 

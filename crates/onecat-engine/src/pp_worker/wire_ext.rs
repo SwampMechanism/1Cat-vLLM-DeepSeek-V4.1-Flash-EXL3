@@ -61,11 +61,16 @@ impl PartialEq for StageStepReply {
 }
 
 pub(super) fn read_proposal(r: &mut WireReader<'_>, last: bool, id: u32) -> Result<Vec<u32>> {
-    if !cfg!(feature = "pp-sparse-q") || !last || id != super::wire::B1_TRIAL_ID {
-        bail!("unexpected PP proposal");
+    let rows = match id {
+        super::wire::B1_TRIAL_ID if cfg!(feature = "pp-sparse-q") => 1,
+        super::paired_rows::PAIR_ID if cfg!(feature = "pp-c4-target") => 2,
+        _ => bail!("unexpected PP proposal"),
+    };
+    if !last {
+        bail!("unexpected PP proposal")
     }
     let q = r.vec_u32()?;
-    if q.len() != 5 * 16 * 2 {
+    if q.len() != rows * 5 * 16 * 2 {
         bail!("invalid PP proposal size");
     }
     Ok(q)
@@ -421,6 +426,7 @@ pub(super) struct StageReadyReport {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
+    pub(super) c4_ready: bool,
     pub(super) has_dspark: bool,
     pub(super) boot_s: f64,
     pub(super) pread_h2d_s: f64,
@@ -456,6 +462,11 @@ impl StageReadyReport {
         w.f64(self.repack_s);
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
+        // Legacy readers ignore the suffix. A missing or unknown capability
+        // never authorizes combining frames on the sender.
+        if self.c4_ready {
+            w.u32(super::paired_rows::PAIR_ID);
+        }
         w.buf
     }
 
@@ -488,7 +499,9 @@ impl StageReadyReport {
         let repack_s = r.f64()?;
         let graph_s = r.f64()?;
         let total_file_bytes = r.u64()?;
+        let c4_ready = r.remaining() == 4 && r.u32()? == super::paired_rows::PAIR_ID;
         Ok(Self {
+            c4_ready,
             usable_kv_blocks,
             usable_gdn_slots,
             graph_max_kv_len,

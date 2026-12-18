@@ -219,6 +219,25 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
+    /// After the first B1 context graph has consumed its rows, advance to
+    /// the second K rows of a physical 2K target. Never change slot indices.
+    #[cfg(feature = "pp-c4-target")]
+    pub fn dspark_advance_verify_pair(&self, k: usize, stream: OnecatStream) -> Result<()> {
+        let buf = &self.dspark_ref()?.d_aux_cat;
+        anyhow::ensure!(
+            matches!(k, 5 | 6) && self.hidden_size == 5120,
+            "unsupported C4 aux shape"
+        );
+        let bytes = k * 3 * self.hidden_size as usize * 2;
+        anyhow::ensure!(buf.len() >= 2 * bytes, "short C4 aux capture");
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf(buf),
+            DevicePtr::from_buf_offset(buf, bytes),
+            bytes,
+            stream,
+        )
+    }
+
     /// Pre-stages verify context KV metadata (`d_ctx_slots`, `d_ctx_positions`) BEFORE the
     /// Stage-3 verify forward graph runs (zero extra sync; overlapped with Stage 2).
     /// Writing all `verify_k <= 6` positions into the 256-entry ring is 100% bit-exact because

@@ -393,9 +393,13 @@ impl DeepseekV41Rank {
                     intermediate_size: ex.intermediate_size,
                     local_experts: ex.local_experts,
                     swiglu_limit: DSV41_SWIGLU_LIMIT,
-                    // Same graph launch geometry and split-K order. Only the opt-in
-                    // comparison build can select the vector strip reader.
-                    tuning: if self.accel.moe.policy == onecat_plan::MoeAccelPolicy::Exl3Mul1Warp {
+                    // At 10/12 rows the automatic split for I=512 would drop
+                    // from four to two. Keep the singleton FP32 partial order.
+                    tuning: if ex.intermediate_size == 512
+                        && super::pair_math::width(num_tokens) != num_tokens
+                    {
+                        3
+                    } else if self.accel.moe.policy == onecat_plan::MoeAccelPolicy::Exl3Mul1Warp {
                         14
                     } else if short_decode && num_tokens == 1 {
                         11

@@ -221,10 +221,16 @@ impl ContinuousScheduler {
             return (Vec::new(), Vec::new());
         };
         let cap = hc.gdn_slot_capacity();
+        // Queue depth must not change the periodic grid relative to a solo admission.
+        let active_docs = if self.isolated_pp_prefill() {
+            1
+        } else {
+            self.running.len() + self.lane.jobs.len() + self.waiting.len() + 1
+        };
         let observed_docs = hc
             .endpoint_count()
             .saturating_add(usize::from(cached_tokens == 0))
-            .max(self.running.len() + self.lane.jobs.len() + self.waiting.len() + 1);
+            .max(active_docs);
         let floor_docs = self.max_concurrency.max(4);
         let effective_conc = if cap >= floor_docs.saturating_mul(2) && self.max_concurrency <= 8 {
             floor_docs
@@ -274,6 +280,11 @@ impl ContinuousScheduler {
             }
             if target >= planned_end {
                 break;
+            }
+            // A peer may have published the same checkpoint since admission. Keep
+            // our planned cut; maybe_plan_gdn_save still skips the duplicate copy.
+            if self.isolated_pp_prefill() {
+                return target - start;
             }
             if let Some(h) = last_block_hash_for_prefix(
                 &seq.req.prompt_tokens[..target],

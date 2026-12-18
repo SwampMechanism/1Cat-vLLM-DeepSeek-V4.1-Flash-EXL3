@@ -115,7 +115,9 @@ pub(super) fn validate_frame(frame: &PpWireFrame, slots: usize, pages: usize) ->
                 .all(|&p| (p as usize) < pages),
         "invalid PP commit or staged KV copy"
     );
-    if !frame.proposal_q.is_empty() {
+    if frame.micro_batch_id == super::paired_rows::PAIR_ID {
+        super::paired_rows::validate(frame)?;
+    } else if !frame.proposal_q.is_empty() {
         #[cfg(feature = "pp-sparse-q")]
         super::group_draft::check_frame(frame)?;
         #[cfg(not(feature = "pp-sparse-q"))]

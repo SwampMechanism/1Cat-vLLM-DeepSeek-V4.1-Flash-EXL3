@@ -45,6 +45,7 @@ pub(super) struct StageRankInit {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
+    pub(super) c4_ready: bool,
     #[cfg(feature = "pp-adaptive-b1")]
     pub(super) paired_horizons: &'static [i32],
     pub(super) has_dspark: bool,
@@ -424,6 +425,7 @@ impl LocalPpStagePool {
             #[cfg(feature = "pp-adaptive-b1")]
             paired_horizons: reports[0].paired_horizons,
             report: StageReadyReport {
+                c4_ready: reports.iter().all(|r| r.c4_ready),
                 usable_kv_blocks,
                 usable_gdn_slots,
                 graph_max_kv_len,

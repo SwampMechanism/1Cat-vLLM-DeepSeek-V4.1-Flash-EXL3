@@ -463,6 +463,41 @@ pub(super) fn stage_rank_init(
             }
         }
     }
+    // A physical pair is always a logits-only target. Its two logical rows
+    // still require the same B1 K5/K6 capabilities on both PP endpoints.
+    let mut c4_ready = false;
+    if cfg!(feature = "pp-c4-target")
+        && adaptive_b1
+        && !capture_failed
+        && plan.max_concurrency == 4
+        && plan.pp_size == 2
+        && world_size == 4
+        && [5, 6]
+            .iter()
+            .all(|&k| captured_verify_shapes.contains(&(2, k)))
+        && super::paired_rows::TIERS
+            .iter()
+            .all(|h| sampler_bufs.sampled_k5_horizons.contains(h))
+    {
+        'pairs: for k in [5, 6] {
+            for h in super::paired_rows::TIERS {
+                let key = super::paired_rows::key(h, k);
+                let prepared = runner.prepare_verify_capture(sess, 2, k, stream);
+                let ok = capture(&mut runner, key, prepared, Some(h), None);
+                runner.end_verify_capture();
+                if !ok? || !tp.all(graph_cache.has(key)) {
+                    break 'pairs;
+                }
+            }
+            c4_ready = k == 6;
+        }
+        if c4_ready {
+            info!(
+                pp_stage = config.pp_stage,
+                rank, "C4 isolated target graphs ready"
+            );
+        }
+    }
     // Instrumented replays never replace normal graphs. Record timestamps on
     // rank zero only, and only install shadows for fully qualified shapes.
     if cfg!(feature = "pp-graph-profile") && !capture_failed {
@@ -558,6 +593,7 @@ pub(super) fn stage_rank_init(
     };
 
     let report = StageRankInit {
+        c4_ready,
         rank,
         timings,
         graph_s,

@@ -24,7 +24,7 @@ use super::wire::{
 mod window_wire_tests;
 
 #[path = "pipeline_b1_tests.rs"]
-mod pipeline_b1_tests;
+pub(super) mod pipeline_b1_tests;
 
 #[allow(clippy::too_many_arguments)]
 fn make_test_step(
@@ -666,6 +666,7 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
         captured_verify_shapes: verify_capture_shapes(true),
+        c4_ready: true,
         has_dspark: true,
         boot_s: 1.5,
         pread_h2d_s: 2.0,
@@ -675,6 +676,13 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         total_file_bytes: 12_345_678,
     };
     let dec = StageReadyReport::decode(&rep.encode()).unwrap();
+    assert!(dec.c4_ready);
+    let legacy = StageReadyReport {
+        c4_ready: false,
+        ..rep.clone()
+    }
+    .encode();
+    assert!(!StageReadyReport::decode(&legacy).unwrap().c4_ready);
     assert_eq!(dec.captured_verify_shapes, rep.captured_verify_shapes);
     assert_eq!(dec.captured_verify_buckets, rep.captured_verify_buckets);
     assert_eq!(dec.usable_kv_blocks, rep.usable_kv_blocks);

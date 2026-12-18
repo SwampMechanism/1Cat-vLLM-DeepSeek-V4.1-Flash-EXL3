@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+pp-c4-target = []
 # Experimental: qualify dense vs compact FP16 reduction on the target TP4 mesh first.
 mla-compact-prefill = []
 # Parallel radix over full FP32 source rows, independent of owner scoring.

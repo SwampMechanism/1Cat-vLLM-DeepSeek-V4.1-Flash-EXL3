@@ -6,7 +6,6 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp8Desc,
@@ -212,7 +211,7 @@ impl DeepseekV41Rank {
         let (wkv_layout, wkv_ws, wkv_ws_bytes) = if engram.wkv_qpn8 {
             if num_tokens <= V41_QPN8_DIRECT_MAX_M {
                 let bytes = super::types::qpn8_pack_bytes(
-                    num_tokens,
+                    super::pair_math::width(num_tokens),
                     engram.local_cols,
                     6144,
                     self.d_workspace.len(),
@@ -255,7 +254,7 @@ impl DeepseekV41Rank {
             block_k: 32,
             layout: wkv_layout,
         };
-        ops_linear::gemm_fp8(sess, &wkv_desc, stream)?;
+        super::pair_math::engram(sess, &wkv_desc, stream)?;
 
         let total = num_tokens as usize;
         let local_cols = engram.local_cols as usize;

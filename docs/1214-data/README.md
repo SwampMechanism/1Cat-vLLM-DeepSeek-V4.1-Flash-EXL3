@@ -1,6 +1,35 @@
 # Benchmark data and reproduction
 
-## Current results: 10 + Vision B
+## Concurrent requests
+
+[Report and build identities](../1214-concurrency.md) · [Wave counters](concurrency.csv) · [Launch settings](../1214-inputs.md#reference-launch)
+
+Run from the repository root. These commands need no GPU, network or server. The last command prints one synthetic JSON body without a trailing newline.
+
+```bash
+cd docs/1214-data
+export LC_ALL=C
+sha256sum --strict --check SHA256SUMS
+awk -f concurrency.awk concurrency.csv
+awk -v task=agent -v lane=0 -v prime=0 -f concurrency-request.awk
+```
+
+[concurrency.awk](concurrency.awk) checks the schedule, output counts, DSpark accounting and matched work, then prints medians by run and client count. The file contains **220 waves, 490 requests**: five separate runs, each with 22 waves per task. `t19a3-repeat` is a later measurement of the same control process. `t20a1-lab` and `t20a1` used the same paired binary on separate starts. Do not pool their timings.
+
+| Columns | Meaning |
+| --- | --- |
+| `wave`, `phase`, `clients`, `lanes` | Zero-based wave per task. `L210` means lanes 2, 1 and 0 in submission order, not guaranteed server admission order. |
+| `output_each`, `cached_each` | Per-request output and cached input tokens. All inputs have 4,096 tokens. |
+| `shared_tokens`, `min_shared_tokens`, `shared_s` | Sum and minimum across streams over the same interval (latest first ID, earliest last ID]. Divide by `shared_s` for aggregate and slowest rates. |
+| `span_s`, `wall_s`, `ttft_ms` | First-to-last ID span across all clients, full HTTP span, and median client time to first ID. Coverage = `shared_s / span_s`. Full HTTP rate = `clients × output_each / wall_s`. |
+| `k5_rows`, `k6_rows`, `accepted`, `trim` | Logical verifier rows, accepted proposals and cap trimming. `k5_rows + k6_rows + accepted − trim = clients × (output_each − 1)`. These are not physical forward counts. |
+| `solo_equal`, `reference_equal` | Numbers of complete responses matching their own warm solo run (blank for singles) or the corresponding wave in the first `t19a3` run. Calculated before export. No response text, token IDs or hashes are published. |
+
+**Recreate the traffic.** [concurrency-request.awk](concurrency-request.awk) takes `task=agent` or `reason`, `lane=0` through `3`, and `prime=1` only for a prime, otherwise `0`. The 16 unique bodies matched the request hashes across all 490 observations. Seeds are 230715 (`agent`) or 231125 (`reason`) plus the lane and 100 for a prime. Output caps are 16 for primes, otherwise 512 and 384 respectively.
+
+On a reserved server, follow one run in CSV order: `agent` then `reason` without a cache flush. Send one body per lane to `/v1/chat/completions`, releasing clients together for `sync` or 18 ms apart for `offset`. Wait for all streams to finish before the next wave. Record monotonic arrival times for streamed IDs, not just visible text. Check usage and server counter deltas for unrelated traffic. Only `warm` and `sync` contribute to rates; include `offset` in parity counts. See [measurement limits](../1214-concurrency.md#all-five-runs) before comparing runs with different cache histories.
+
+## Single-client results: 10 + Vision B
 
 [Report](../1214-results.md) · [Server configuration](../1214-inputs.md#reference-launch) · [Artifact identifiers](../1214-vision.md)
 

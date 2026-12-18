@@ -1,8 +1,8 @@
 # Implementation history: separate benchmarks by build
 
-**[Current workload benchmarks on 10 + Vision](1214-results.md)** · [Counters and calculations](1214-data/) · [Text 10 versus Vision B](1214-vision.md#matched-text-requests)
+**[Concurrency](1214-concurrency.md)** · [Single-client benchmarks on 10 + Vision](1214-results.md) · [Counters and calculations](1214-data/) · [Text 10 versus Vision B](1214-vision.md#matched-text-requests)
 
-These measurements explain how the engine changed. They are not a single performance profile. The [integrated builds](deepseek-v41-1214-sm70.md) ran 1 sequence across PP2 × TP4 on 8× V100-SXM2 32 GiB with dynamic DSpark5. All full-model results used the [same model release](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw), but the CLI, kernels and workloads changed. The model card’s 97.29 tok/s comes from the earlier 29-response session below.
+These measurements explain how the engine changed. They are not a single performance profile. The historical [single-client measurements](1214-results.md) ran 1 sequence across PP2 × TP4 on 8× V100-SXM2 32 GiB with dynamic DSpark5. All full-model results used the [same model release](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw), but the CLI, kernels and workloads changed. The model card’s 97.29 tok/s comes from the earlier 29-response session below.
 
 ## Fresh input, build 10
 
@@ -55,6 +55,7 @@ At 261,056, 07d → 10 gained 8.79%. In contrast, 09 → 10 gained 0.07% at 193,
 | 10, text | Rust workspace: 776 passed / 2 ignored by default, 806 / 3 with the measured features. [21 CTests](1214-data/ctest-10.txt) on the second GPU group and targeted TP4 checks on both. | Both Rust configurations overlap. These counts are not a new run on Vision B. |
 | 09 vs 10 | Both passed [12 paired requests](1214-data/quality.csv): arithmetic, binary search, 4K retrieval and Chinese KV-cache questions, 3 seeds each. | A small regression panel, not broad model quality. |
 | Vision B | Rust filters `vision` (35 passed) and `deepseek_vit` (3 passed), [18 text triplets and 9 media checks](1214-vision.md). | No full Rust workspace or CTest rerun on B. No concurrent mixed load. |
+| [PP2 concurrency](1214-concurrency.md) | 82/82 concurrent text responses matched solo IDs at 2–4 clients on the paired build. Separate cancellation, replacement, Pi and image checks. | Warm 4K inputs; no claim of identical output across different cache histories or full-length concurrent requests. |
 
 The [checkpoint report](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw/blob/2d9428a036f1d31cc5069ed020a86aea66de8f1a/EVALUATION.md) is separate. With identical dense edits, teacher forcing gave 221,776 / 229,815 matching next-token predictions against MXFP4 and a mean NLL change of +0.005594 nats/token. That measures the weights, not the correctness of this server or its generated answers.
 

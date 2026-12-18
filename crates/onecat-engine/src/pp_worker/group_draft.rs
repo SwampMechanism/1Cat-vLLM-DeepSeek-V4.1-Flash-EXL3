@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Only a newly scheduled, synchronous, checked B1 trial may draw an
+//! Only an anchor-checked, slot-owned B1 trial may draw an
 //! alternative. Until then the ordinary five argmax IDs are authoritative.
 //! The full support travels with the actual verify frame, never in a mutable
 //! GPU cache keyed by a slot that could have been retired or preempted.
@@ -45,7 +45,17 @@ pub(super) struct Offer {
 
 impl SpecSlotState {
     pub(super) fn save_groups(&mut self, packet: Vec<u32>) {
-        self.groups = match (self.owner, self.pending_drafts) {
+        self.save_groups_at(self.pending_drafts, packet);
+    }
+
+    /// Drained results become pending only on the scheduler's next matching
+    /// anchor. The offer must be bound to that deferred anchor, not the old one.
+    pub(super) fn save_groups_at(
+        &mut self,
+        anchor: Option<(i32, i32, [i32; DSPARK_BLOCK_SIZE])>,
+        packet: Vec<u32>,
+    ) {
+        self.groups = match (self.owner, anchor) {
             (Some(owner), Some(anchor)) if !packet.is_empty() => Some(Offer {
                 owner,
                 anchor,

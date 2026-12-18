@@ -393,6 +393,8 @@ impl DeepseekV41Rank {
             max_blocks_per_seq,
             ..
         } = dims;
+        let _paired =
+            super::pair_math::enter(logits_only && self.verify_save_c2, num_seqs, num_tokens);
         anyhow::ensure!(
             self.step_image_runs
                 .last()

@@ -248,9 +248,27 @@ pub(super) struct SpecSlotState {
     /// Cached verified output when a speculatively pre-launched PP micro-batch was drained
     /// ahead of a prefill / batch-shape transition.
     pub(super) prefetched_result: Option<PrefetchedVerifyResult>,
+    /// Bound to this slot generation, not the FIFO: a drain can precede the next decode.
+    pub(super) prelaunch_seed: Option<u64>,
 }
 
 impl SpecSlotState {
+    pub(super) fn confirm_prelaunch_seed(
+        &mut self,
+        step: &PpStepWire,
+        row: usize,
+    ) -> anyhow::Result<()> {
+        if let Some(seed) = self.prelaunch_seed {
+            // A live verify has already written rollback state. Never resample on mismatch.
+            anyhow::ensure!(
+                step.step_offset == 0 && step.seeds.get(row) == Some(&seed),
+                "sampled PP prelaunch disagrees with scheduler RNG"
+            );
+            self.prelaunch_seed = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn take_verified(
         &mut self,
         pos: i32,
@@ -275,6 +293,7 @@ impl SpecSlotState {
         self.pending_drafts = None;
         self.staged_blocks.clear();
         self.prefetched_result = None;
+        self.prelaunch_seed = None;
     }
 
     #[inline]

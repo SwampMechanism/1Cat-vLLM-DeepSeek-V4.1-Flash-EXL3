@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash on 8× V100: routed EXL3, PP2 × TP4
 
-[Kernel walkthrough](1214-kernels.md) · [Build](#rebuild-the-measured-profile) · [Pack and launch](1214-inputs.md) · [Workload measurements](1214-results.md)
+[Kernel walkthrough](1214-kernels.md) · [Build](#rebuild-the-measured-profile) · [Pack and launch](1214-inputs.md) · [Concurrent requests](1214-concurrency.md) · [Single-client measurements](1214-results.md)
 
 This is an experimental V2 profile for a **specific 1214 derivative**, not a conversion of a dense checkpoint or a general EXL3 loader. Only the **backbone routed experts** use mixed-rate EXL3 MUL1. Keep the other backbone weights, shared path and the separate DSpark5 sidecar in their checkpoint formats. The measured run used FP16 KV, native sparse attention with `index_topk=512`, and dynamic sampled verification. The sampling parameter `top_k=64` is unrelated to the attention budget.
 
@@ -56,6 +56,7 @@ export LD_LIBRARY_PATH="$OUT/build:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRA
 feat=onecat-models/mla-compact-prefill,onecat-models/engram-fast-prep,onecat-models/mla-parallel-verify
 feat+=,onecat-engine/pp-prefill-handoff,onecat-engine/pp-sparse-q,onecat-engine/pp-long-paired
 feat+=,onecat-engine/pp-compact-verify,onecat-engine/pp-owner-verify,onecat-engine/pp-graph-profile
+feat+=,onecat-engine/pp-stable-overlap,onecat-engine/pp-isolated-rows,onecat-engine/pp-c4-target
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DONECAT_TARGET_FAST=ON -DONECAT_GRAPH_TIMERS=ON -DONECAT_PROPOSAL_SHADOW=ON \
@@ -69,6 +70,8 @@ cargo build --manifest-path crates/Cargo.toml --locked --offline --release \
 cli=$OUT/target/release/onecat
 ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram1214"
 ```
+
+The last `feat+=` line enables the [concurrent profile](1214-concurrency.md). These are Cargo features, **not** additional `serve` flags. `pp-c4-target` pulls in the isolated-row path and its dependencies; the full list above matches the benchmark build. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
 
 **For deployment, continue to [prepare the inputs](1214-inputs.md#external-inputs).** A regular workspace build does not create the offline example automatically.
 
@@ -126,11 +129,11 @@ See the [launch profile and NUMA settings](1214-inputs.md#reference-launch). The
 
 **Plan:** use disjoint masks. Verify TP4 peer access, EP off, the 20+20 split, `.accel.moe.policy == "exl3_mul1_v1"`, the PP1-only draft arena and capacity. Check the physical NVLink topology separately.
 
-**Serve:** add the same private `--pp-master` on both stages. Confirm graphs, prefix caching and dynamic DSpark5. Look for `owner=true` in `PP owner verify scoring` on both stages and `compact=true` in `PP FP32 verify scoring` on PP1. These are [startup checks](../crates/onecat-engine/src/pp_worker/stage_worker_init.rs#L206), not plan fields. The measured concurrency was **1**, not 4. Roll back both stages and their exact native libraries together; do not mix wire protocols, ABIs or pack layouts.
+**Serve:** add the same private `--pp-master` on both stages. Confirm graphs, prefix caching and dynamic DSpark5. Look for `owner=true` in `PP owner verify scoring` on both stages and `compact=true` in `PP FP32 verify scoring` on PP1. These are [startup checks](../crates/onecat-engine/src/pp_worker/stage_worker_init.rs), not plan fields. For [four-client pairing](1214-concurrency.md#what-changed), also check `C4 isolated target graphs ready` on all eight ranks. The event `C4 joint target independent B1 replies` confirms actual use, not just graph capture. Roll back both stages and their exact native libraries together; do not mix wire protocols, ABIs or pack layouts.
 
 ## Historical evidence by implementation
 
-These are separate experiments, not the current branch's workload table. For that table see [benchmarks](1214-results.md).
+These are separate experiments. See [concurrency](1214-concurrency.md) and [earlier single-client benchmarks](1214-results.md) for the workload tables.
 
 - **Working agent loop.** A separate 10-turn DeepSeek Harness run on the earlier integrated 08 build generated 90,873 output tokens including reasoning over 712.924 seconds of decode. Harness reported **127.47 tok/s**, the server 127.40, and the rate including TTFT and elapsed gaps was 125.30. The workload was scripted calendar programming in a headless session, without real tools. 2 turns reached the 16,384 output limit. Maximum input was 16,115, **not** 90,873. This is not a measurement of revision 10 at 262K.
 - **Early routed-operator check.** On actual 1214 layer-zero banks, an early implementation took **396.97 µs vs 624.64 µs** for an adapted Philbert rev31 control at M=6 (1.57×). 4 TP shards (2 widths: 512 and 640) ran sequentially on 1 V100. Synthetic routes, CUDA graph replay, maximum of the 4 rank medians. This excludes the router, shared expert, transport and other layers. Neither a whole-model comparison nor the final binary. Source: [layer-zero counters](1214-data/exl3-l00.csv), holdout/TP4, seed 81.

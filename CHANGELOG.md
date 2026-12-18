@@ -6,6 +6,13 @@
 
 The starting point was [OneCat V2 `9dd6571`](https://github.com/1CatAI/1Cat-vLLM/tree/9dd65715389f0fa4dcf8be2f3f204a9fb962ca32), which already supported DeepSeek, MXFP4 routed experts, sparse MLA, pipeline parallelism and DSpark5. We adapted those components to the **1214 mixed-bit checkpoint** and a **single-host PP2 × TP4** deployment. The [engine integration](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/compare/9dd6571...c519a51) added 73 files and modified 116 under `crates/` and `csrc/`, including tests and build definitions. The changes below describe that baseline, not later upstream releases.
 
+### 2026-12-18 · Concurrent decoding on PP2
+
+- **Keep sampled requests independent.** Rotate prefill chunks without changing decode order. Preserve per-request checkpoint boundaries and keep uncommitted peer suffixes out of prefix planning. Track each sequence’s K5/K6 choice, proposal distribution, anchor and projected seed separately across prelaunch, cancellation and slot reuse.
+- **Overlap two pipeline stages.** [Bound outstanding forwards](crates/onecat-engine/src/pp_worker/dspark_launch.rs) by physical frames, not client count. Carry unfinished work across rounds and drain stale replies before recycling a slot. Two or three clients can use independent single-row trials; no dummy fourth request is needed.
+- **Share the target pass at four clients.** [Pair compatible rows](crates/onecat-engine/src/pp_worker/paired_rows.rs) only after both stages report the required graphs. Keep width-sensitive projections and EXL3 split order consistent with solo verification. [Sample and draft separately](crates/onecat-engine/src/pp_worker/paired_tail.rs) before returning two ordered replies. No change to CUDA, C ABI, model weights or packs. Rebuild **both** stages with the [new Cargo features](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile).
+- **Publish [one-to-four-client benchmarks](docs/1214-concurrency.md).** With four clients, shared generation rose from 206.60 to 246.25 output tok/s versus isolated rows. Includes the earlier non-matching implementation, the repeated control, both paired runs, offline counter analysis and synthetic request generation.
+
 ### After Vision B
 
 - **Resume [rolling prefill around images](docs/1214-vision.md#rolling-prefill-around-images).** An image elsewhere in a prompt no longer serializes all PP2 text chunks. Check both scheduled chunks before reserving KV, keep vision rows on the ordinary path and use image-aware Radix keys when crossing periodic saves. No pack, kernel, ABI or launch changes.

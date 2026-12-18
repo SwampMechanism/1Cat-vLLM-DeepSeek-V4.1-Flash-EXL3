@@ -12,9 +12,13 @@ mod admission;
 mod coordinator;
 mod decode_b1;
 mod dspark;
+mod dspark_launch;
 #[cfg(feature = "pp-sparse-q")]
 mod group_draft;
 mod ib_ring;
+mod paired_rows;
+#[cfg(feature = "pp-c4-target")]
+mod paired_tail;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
@@ -165,8 +169,7 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
                 match collector.collect_next() {
                     Ok(reply) => {
                         if let Some(ref mut sock) = master_tx
-                            && let Err(e) =
-                                write_frame(sock, TAG_TOKENS, &reply.encode_tagged(mb_id))
+                            && let Err(e) = paired_rows::write_reply(sock, mb_id, reply)
                         {
                             error!(
                                 pp_stage,

@@ -5,7 +5,6 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
@@ -17,12 +16,12 @@ use onecat_ops::{
 
 use crate::blocks::require_comm;
 
-use super::DeepseekV41Rank;
 use super::types::{
     CANDIDATE_WINDOW, CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DeepseekV41Layer,
     MlaIndexerWeights, linear_forward_fast,
 };
 use super::verify::{LongIndex, long_index};
+use super::{DeepseekV41Rank, pair_math as ops_linear};
 use crate::pp_timing::{Component, LayerTimer};
 
 // Tile queries at the dispatch width. Graphs use static strides, never live host lengths.
@@ -341,11 +340,13 @@ impl DeepseekV41Rank {
         let page_size_comp = self.block_size / ratio;
         let max_pages_cap = max_blocks_per_seq * page_size_comp;
         let columns = ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1);
-        let max_comp_len = if logits_only && num_seqs == 1 && self.idx_topk == 512 {
-            sampled_score_stride(columns, num_tokens)
-        } else {
-            columns
-        };
+        let width = super::pair_math::width(num_tokens);
+        let max_comp_len =
+            if logits_only && (num_seqs == 1 || width != num_tokens) && self.idx_topk == 512 {
+                sampled_score_stride(columns, width)
+            } else {
+                columns
+            };
         anyhow::ensure!(
             max_comp_len <= max_pages_cap,
             "bounded index scores exceed page capacity"
@@ -412,7 +413,7 @@ impl DeepseekV41Rank {
         };
         ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
 
-        let use_fp16_idx = num_tokens > 8 && self.local_idx_heads == 8;
+        let use_fp16_idx = width > 8 && self.local_idx_heads == 8;
         // Producer, AllReduce and selector run in order on this stream, between
         // the last projection and attention. Only top-k and candidate IDs live
         // past this point. The parallel projection stream uses d_shared_workspace.
@@ -451,7 +452,7 @@ impl DeepseekV41Rank {
         let path = long_index(b1, id, ratio, num_tokens, max_comp_len);
         let mut row_start = 0usize;
         while row_start < total {
-            let rows = (total - row_start).min(chunk);
+            let rows = (total - row_start).min(chunk).min(width as usize);
             let q_ptr = DevicePtr::from_buf_offset(
                 &self.d_idx_q,
                 row_start * (self.local_idx_heads as usize) * (self.idx_dim as usize) * 2,

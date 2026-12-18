@@ -34,6 +34,11 @@ pub(super) struct InFlightSeq {
 
 #[derive(Debug, Clone)]
 pub(super) struct InFlightMb {
+    // Both logical replies of a coalesced target occupy one physical credit.
+    pub(super) paired_with_next: bool,
+    // The FIFO entry owns this exact proposal and producing width across drains.
+    #[cfg(feature = "pp-adaptive-b1")]
+    pub(super) trial: Option<super::adaptive_b1::Trial>,
     pub(super) micro_batch_id: u32,
     pub(super) verify_k: usize,
     pub(super) seqs: Vec<InFlightSeq>,
@@ -64,6 +69,7 @@ pub(crate) struct PpCoordinator {
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
+    pub(super) c4_ready: bool,
     pub(super) dspark_enabled: bool,
     pub(super) spec_dynamic: bool,
     pub(super) staging_base: i32,
@@ -386,6 +392,9 @@ impl PpCoordinator {
                 graph_max_kv_len,
                 captured_buckets: captured_buckets.clone(),
                 captured_verify_shapes,
+                c4_ready: pp_size == 2
+                    && plan.max_concurrency == 4
+                    && all_reports.iter().all(|rep| rep.c4_ready),
                 dspark_enabled,
                 spec_dynamic: plan.spec_dynamic,
                 staging_base,

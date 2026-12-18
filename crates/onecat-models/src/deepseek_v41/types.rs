@@ -200,6 +200,8 @@ pub(super) fn linear_forward_fast(
     ws_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
+    let total = m;
+    let m = super::pair_math::width(total);
     let (eff_ws, eff_ws_bytes) = if is_qpn8_direct(w, m) {
         let packed = qpn8_pack_bytes(m, w.out_features(), w.in_features(), ws_bytes);
         if packed == 0 || ws_ptr.is_null() {
@@ -210,15 +212,25 @@ pub(super) fn linear_forward_fast(
     } else {
         (ws_ptr.as_mut_ptr(), ws_bytes)
     };
-    w.forward(
-        sess,
-        input.as_ptr(),
-        output.as_mut_ptr(),
-        m,
-        eff_ws,
-        eff_ws_bytes,
-        stream,
-    )
+    let project = |a: DevicePtr, c: DeviceMutPtr| {
+        w.forward(
+            sess,
+            a.as_ptr(),
+            c.as_mut_ptr(),
+            m,
+            eff_ws,
+            eff_ws_bytes,
+            stream,
+        )
+    };
+    project(input, output)?;
+    if total != m {
+        project(
+            input.byte_add((m * w.in_features()) as usize * 2),
+            output.byte_add((m * w.out_features()) as usize * 2),
+        )?;
+    }
+    Ok(())
 }
 
 // ============================================================================

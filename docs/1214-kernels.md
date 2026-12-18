@@ -61,7 +61,9 @@ a warp can reuse decoded weights across 2 groups of 8 rows instead of combining 
 [Scratch planning](../csrc/sm70/kernels/moe/moe_exl3.cu#L384) reduces splits before balancing chunks to avoid a tiny tail on a different arithmetic path.
 Activation overwrites dead gate/up inputs. In wide unsplit prefill W2 can reclaim W1/W3 results too, fitting 1,024 rows × 6 slots in 160 MiB at either width.
 
-[Rust](../crates/onecat-models/src/deepseek_v41/moe.rs#L398) normally selects tuning 0, including K5/K6 verification. Eligible [ordinary B1 decode graphs](../crates/onecat-engine/src/pp_worker/decode_b1.rs)
+[Rust](../crates/onecat-models/src/deepseek_v41/moe.rs#L398) normally selects tuning 0, including **single-row** K5/K6 verification.
+In a [paired target pass](1214-concurrency.md#what-changed), `m = 10` or `12`. At `I = 512` tuning 3 keeps the **four** gate/up partials used at `m = 5` or `6`, rather than the two the larger shape would normally select. At `I = 640` both shapes use two.
+Eligible [ordinary B1 decode graphs](../crates/onecat-engine/src/pp_worker/decode_b1.rs)
 at horizons 512/1,024 select tuning 11: 1 token publishes 6 direct tiles without grouping. The [experimental reader](../csrc/sm70/kernels/moe/exl3_volta.cuh) (14) uses
 aligned loads and warp exchange for 2/3/4 bits, scalar reads for 2.5/5 bits. The reference build does not select it.
 
@@ -76,7 +78,7 @@ Rust then runs the TP AllReduce in FP32. Fixed route order does not imply bitwis
 
 ## How the same 6 queries reach history
 
-[MLA](../crates/onecat-models/src/deepseek_v41/mla.rs#L604) precedes the MoE. Its [window ring](../csrc/sm70/kernels/attention/mla_attn_cache.cuh) reserves `128 + max_step` rows per sequence slot:
+[MLA](../crates/onecat-models/src/deepseek_v41/mla.rs#L605) precedes the MoE. Its [window ring](../csrc/sm70/kernels/attention/mla_attn_cache.cuh) reserves `128 + max_step` rows per sequence slot:
 writing a whole step before reading must not evict the accepted tail. Only [latent and index history](../csrc/sm70/kernels/attention/mla_history.cuh) grows by 16-token pages.
 Rank `r` owns rows `4j + r` within each compressed page. A [TP barrier](../crates/onecat-models/src/deepseek_v41/kv.rs#L141) publishes writes before peer reads.
 At 512 latent + 128 index FP16 elements per row, [PP0](../crates/onecat-plan/src/exl3_kv.rs) stores 3 ratio-2 (C2) sources (L2/8/14) × 2 rows = 7,680 bytes per rank per page;
@@ -102,7 +104,7 @@ and selected keys in tiles of 32, with FP32 softmax statistics but FP16 partial 
 A prefix hit needs matching pages and a [window snapshot](../crates/onecat-models/src/deepseek_v41/kv.rs#L204). Engram at L1/14 rebuilds history from a [3-token seed](../crates/onecat-models/src/deepseek_v41/engram_host.rs#L325)
 and shares [split-table reads](../crates/onecat-models/src/deepseek_v41/engram_fast.rs) across ranks. The scheduler leaves a [128-token replay tail](../crates/onecat-engine/src/engine/mod.rs#L201) for DSpark5.
 
-PP1's MXFP4 drafter supplies 5 proposals. [Paired K5/K6 graphs](../crates/onecat-engine/src/pp_worker/adaptive_b1.rs#L242) verify 4 or 5 plus the anchor. On eligible sampled B1 steps,
+PP1's MXFP4 drafter supplies 5 proposals. [Paired K5/K6 graphs](../crates/onecat-engine/src/pp_worker/adaptive_b1.rs#L243) verify 4 or 5 plus the anchor. On eligible sampled B1 steps,
 [16 group winners](../csrc/sm70/kernels/spec_decode/v41_markov_5step.cu#L450) define [proposal masses](../crates/onecat-engine/src/pp_worker/sparse_q.rs#L121). After a draw departs from the greedy path, later proposals are deterministic; proposal 5 always is.
 The verifier needs the full proposal `q`, not just the drawn ID: [rejection](../csrc/sm70/kernels/spec_decode/rejection_sparse.cuh) samples in proportion to `max(p−q, 0)` over the target distribution `p` (top 64).
 [Commit](../crates/onecat-models/src/deepseek_v41/verify.rs#L364) advances C2 and Engram through accepted input rows only. The [persistent Markov synchronization risk](deepseek-v41-1214-sm70.md#markov-synchronization-limitation) remains.

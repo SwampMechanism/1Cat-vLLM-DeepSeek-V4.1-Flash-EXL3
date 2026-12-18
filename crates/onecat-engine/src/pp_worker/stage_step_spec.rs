@@ -41,6 +41,7 @@ pub(super) fn run_verify6_sparse_rejection(
     vocab_size: i32,
     stream: onecat_ops::OnecatStream,
     proposal: Option<&onecat_ops::DeviceBuffer>,
+    logit_row_offset: usize,
     #[cfg(feature = "pp-proposal-shadow")] proposals: &mut super::proposal_shadow::Shadow,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
@@ -71,11 +72,27 @@ pub(super) fn run_verify6_sparse_rejection(
             &step.input.token_ids[..total_verify],
             stream,
         )?;
+        let mut logits = runner.logits_ptr();
+        if logit_row_offset != 0 {
+            anyhow::ensure!(
+                cfg!(feature = "pp-c4-target")
+                    && b == 1
+                    && vk == logit_row_offset
+                    && matches!(vk, 5 | 6)
+                    && sharded
+                    && world_size == 4
+                    && vocab_size == 129_280
+                    && !logits.is_null(),
+                "invalid paired logits extent"
+            );
+            logits =
+                logits.wrapping_byte_add(logit_row_offset * (vocab_size as usize / world_size) * 2);
+        }
         let gathered = st.run_penalties_and_topk_gather(
             rank,
             world_size,
             tp_comm,
-            runner.logits_ptr(),
+            logits,
             sharded,
             step,
             &temps,

@@ -77,6 +77,41 @@ fn prime(s: &mut ContinuousScheduler, id: u64, len: i32) {
     }
 }
 
+#[cfg(feature = "pp-isolated-rows")]
+#[test]
+fn isolated_prompts_keep_solo_chunks_and_rotate_without_starving_decode() {
+    for b in 1..=4 {
+        let mut s = windows(4096, b, 128, WINDOW_CHECKPOINTS);
+        let mut clients = Vec::new();
+        for i in 0..b {
+            let (mut q, rx) = request(100 + i as u64, 400);
+            q.prompt_tokens[0] = 700 + i as i32;
+            q.sampling.max_tokens = 8;
+            clients.push(rx);
+            s.enqueue(q);
+        }
+        let mut starts = vec![Vec::new(); b];
+        let mut first_pass = Vec::new();
+        let mut turns = 0;
+        while s.has_work() {
+            let step = next(&mut s);
+            turns += 1;
+            assert!(turns < 64);
+            if !step.input.is_pure_decode {
+                assert_eq!(step.seqs.len(), 1);
+                let i = (step.seqs[0].seq_id - 100) as usize;
+                if starts[i].is_empty() {
+                    first_pass.push(i);
+                }
+                starts[i].push(step.input.positions[0]);
+            }
+            commit(&mut s, &step);
+        }
+        assert_eq!(first_pass, (0..b).collect::<Vec<_>>());
+        assert!(starts.iter().all(|v| v == &[0, 128, 256, 272]));
+    }
+}
+
 #[test]
 fn pp_window_endpoint_is_before_the_entire_replay_suffix() {
     let s = windows(4096, 1, 4096, WINDOW_CHECKPOINTS);
@@ -221,10 +256,24 @@ fn lpm_followers_and_tight_admission_count_only_joint_blocks() {
     commit(&mut s, &save);
     assert!(!s.is_waiting_on_prefix_leader(&s.waiting[0]));
     let tails = next(&mut s);
-    assert_eq!(tails.input.query_start_loc, [0, 128, 256]);
     assert_eq!(tails.input.reset_state_slots, [1]);
     assert_eq!(tails.restore_gdn_copies, [(0, 1)]);
-    commit(&mut s, &tails);
+    if cfg!(feature = "pp-isolated-rows") {
+        // The follower receives the same 288-token checkpoint, but its
+        // replay must not be concatenated to the leader's replay.
+        assert_eq!(tails.input.query_start_loc, [0, 128]);
+        assert_eq!(tails.seqs[0].seq_id, 2);
+        commit(&mut s, &tails);
+        let leader_tail = next(&mut s);
+        assert_eq!(leader_tail.input.query_start_loc, [0, 128]);
+        assert_eq!(leader_tail.seqs[0].seq_id, 1);
+        assert!(leader_tail.input.reset_state_slots.is_empty());
+        assert!(leader_tail.restore_gdn_copies.is_empty());
+        commit(&mut s, &leader_tail);
+    } else {
+        assert_eq!(tails.input.query_start_loc, [0, 128, 256]);
+        commit(&mut s, &tails);
+    }
     // The leader pins 26 blocks. Nine free blocks fit a shared 8-block tail
     // but not a 24-block prompt with no snapshot at or before its cap (256).
     let (short, _rx3) = request(3, 384);

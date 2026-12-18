@@ -102,7 +102,23 @@ pub(super) fn execute_pp_rank_step(
     } else {
         sb.sampled_horizons
     };
-    let short = sampled_horizon(frame, use_graph_key, horizons);
+    let paired = frame.micro_batch_id == super::paired_rows::PAIR_ID;
+    let short = if paired {
+        anyhow::ensure!(
+            use_graph_key == Some((verify_graph_key(2, verify_k), 2)),
+            "missing paired base shape"
+        );
+        let tier = super::paired_rows::TIERS
+            .into_iter()
+            .find(|&h| step.input.max_kv_len <= h);
+        anyhow::ensure!(
+            tier.is_some_and(|h| graph_cache.has(super::paired_rows::key(h, verify_k))),
+            "missing negotiated C4 graph"
+        );
+        tier
+    } else {
+        sampled_horizon(frame, use_graph_key, horizons)
+    };
     let decode_h = super::decode_b1::resolve(frame, use_graph_key, sb.short_decode_ready);
     let is_prefill = !is_verify && !step.input.is_pure_decode;
     let handoff = async_state.prefill_handoff
@@ -162,7 +178,7 @@ pub(super) fn execute_pp_rank_step(
                 runner.dspark_set_direct_aux_capture(step.input.num_tokens);
             }
         }
-        if runner.is_last_stage() && runner.has_dspark() {
+        if runner.is_last_stage() && runner.has_dspark() && !paired {
             staged_ctx_count =
                 runner.dspark_stage_verify_ctx_meta(&step.input, verify_k, stream)?;
         }
@@ -203,11 +219,17 @@ pub(super) fn execute_pp_rank_step(
     }
     timing.mark(Mark::Prepared, stream);
 
+    // In the singleton PP2 pipeline, rank 0 alone also runs IB. Do not
+    // let the other TP ranks start peer polling on a merely posted receive.
+    let fenced_row = cfg!(feature = "pp-isolated-rows")
+        && runner.is_last_stage()
+        && is_verify
+        && !step.is_pure_greedy()
+        && (step.input.num_seqs == 1 || paired);
     // 2. Upstream IB recv via Rank-0 non-blocking `PpIbRecvWorker` (`pp_recv_stream` + double-
     //    buffered `d_pp_recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
-    //    Zero CPU sync on CUDA-Graph steps: GPU hardware waits on `ev_recv_done[slot]`, copies
-    //    `ring[slot] -> d_pp_recv` (~1 us), and signals `ev_recv_consumed[slot]` so `PpIbRecvWorker`
-    //    immediately posts `ncclRecv` for micro-batch `m+2` into `slot` while `m` computes!
+    //    Graph steps use events to order the ring copy and release each slot for reuse.
+    //    Isolated verification also waits on the host before peers enter the broadcast.
     if !runner.is_first_stage() && rank == 0 {
         let shared = ib_recv_shared.ok_or_else(|| {
             anyhow::anyhow!("rank 0 missing PpIbRecvShared on non-first PP stage")
@@ -218,6 +240,9 @@ pub(super) fn execute_pp_rank_step(
             shared.wait_recv_event_on_compute(slot, stream)?;
             runner.pp_stage_recv_slot_to_graph(slot, xfer_tokens, stream)?;
             shared.record_consumed_on_compute(slot, agen, stream)?;
+            if fenced_row {
+                stream_sync(stream)?;
+            }
         } else {
             // Large/eager step receiving directly into full `d_pp_recv`: drain prior
             // reads of `d_pp_recv` on `compute_stream`, unblock IB receiver, then wait.
@@ -242,7 +267,15 @@ pub(super) fn execute_pp_rank_step(
     match use_graph_key {
         Some((gkey, _)) => {
             let key = decode_h.map_or_else(
-                || short.map_or(gkey, |h| sampled_verify_graph_key(h, verify_k)),
+                || {
+                    short.map_or(gkey, |h| {
+                        if paired {
+                            super::paired_rows::key(h, verify_k)
+                        } else {
+                            sampled_verify_graph_key(h, verify_k)
+                        }
+                    })
+                },
                 super::decode_b1::key,
             );
             graph_cache.launch(timing.graph_key(key, &sb.profiles), stream)?;
@@ -378,6 +411,15 @@ pub(super) fn execute_pp_rank_step(
 
     let b = step.input.num_seqs as usize;
     if is_verify {
+        #[cfg(feature = "pp-c4-target")]
+        if paired {
+            let reply = super::paired_tail::run(
+                rank, world_size, sess, tp_comm, runner, frame, verify_k, vocab_size, stream, sb,
+                gate,
+            )?;
+            async_state.prep_pending = false;
+            return Ok(reply);
+        }
         let total_verify = b * verify_k;
         let (raw_counts, raw_tokens, raw_logprobs, ctx_already_launched) = if step.is_pure_greedy()
         {
@@ -458,6 +500,7 @@ pub(super) fn execute_pp_rank_step(
                 vocab_size,
                 stream,
                 proposal,
+                0,
                 #[cfg(feature = "pp-proposal-shadow")]
                 &mut sb.proposals,
             )?;
@@ -479,6 +522,11 @@ pub(super) fn execute_pp_rank_step(
                 } else {
                     runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_pos, stream)?;
                 }
+            }
+            // All ranks must have completed the target/rejection readback
+            // before any enters the persistent TP4 proposal collective.
+            if fenced_row {
+                gate.wait()?;
             }
             timing.draft(runner, anc_toks.len(), stream);
             let out_n = runner.dspark_enqueue_draft_5(
@@ -512,6 +560,12 @@ pub(super) fn execute_pp_rank_step(
                 sb.proposals.drafted(&anc_pos, &anc_toks, verify_k);
                 async_state.prep_pending = false;
                 drafts
+            } else if fenced_row {
+                // A metadata fence alone does not imply that all peers have
+                // consumed the proposal. Do not advance to the next row yet.
+                stream_sync(stream)?;
+                async_state.prep_pending = false;
+                Vec::new()
             } else {
                 // Zero tail `stream_sync` on Ranks 1..3: `ev_prep_done` guards `h_draft_meta`,
                 // `h_ctx_*`, and `step_io` pinned host buffers at entry to the next micro-batch!
@@ -521,6 +575,9 @@ pub(super) fn execute_pp_rank_step(
         } else {
             Vec::new()
         };
+        if fenced_row {
+            gate.wait()?;
+        }
         return Ok(if rank == 0 {
             StageStepReply::Verify6Dspark {
                 // PP1 votes only for a real paired horizon, not a full fallback.

@@ -2,6 +2,8 @@
 
 [Launch settings](1214-inputs.md#reference-launch) · [Counters and recalculation](1214-data/) · [Implementation comparisons](1214-history.md) · [Image tests](1214-vision.md#synthetic-media-on-b)
 
+**Looking for multiple clients?** The [1–4 client measurements](1214-concurrency.md) used later builds. Their shared-window rates are not single-request decode rates.
+
 All controlled benchmarks below used **1 running build**: the Vision B derivative of 10, using the [Flash 1214 EXL3 2.90 bpw checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw). All benchmark requests were text-only. The server stayed up between workloads; there was no cache flush or repacking. These are measurements of the deployment, not of a new compilation or a comparison against stock OneCat.
 
 | Setting | Value |

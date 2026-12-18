@@ -230,6 +230,8 @@ pub struct ContinuousScheduler {
     pub(super) prefix_replay_tokens: usize,
     /// Active MLA rings and prefix snapshots have separate slot namespaces.
     pub(super) pp_mla_windows: bool,
+    /// Next isolated prefill turn; never reorder `running` (also used by decode and preemption).
+    pp_prefill_cursor: usize,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
@@ -297,6 +299,7 @@ impl ContinuousScheduler {
             uses_ngram_prefix_seed: false,
             prefix_replay_tokens: 1,
             pp_mla_windows: false,
+            pp_prefill_cursor: 0,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
@@ -636,8 +639,16 @@ impl ContinuousScheduler {
         work
     }
 
+    // PP prompts share the same prefix cache regardless of sampling parameters.
+    fn isolated_pp_prefill(&self) -> bool {
+        cfg!(feature = "pp-isolated-rows") && self.pp_mla_windows
+    }
+
     fn schedule_next_inner(&mut self) -> Option<ScheduledWork> {
         self.evict_cancelled();
+        if self.isolated_pp_prefill() && self.running.is_empty() {
+            self.pp_prefill_cursor = 0;
+        }
         self.admit_waiting();
 
         if self.running.is_empty() {
@@ -657,7 +668,10 @@ impl ContinuousScheduler {
                 self.policy.prefill_yields += 1;
                 return Some(work);
             }
-            let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
+            // Keep the decode turn, but don't let measured decode stalls resize a solo chunk.
+            let budget = self
+                .policy
+                .prefill_budget(self.prefill_chunk, mixed && !self.isolated_pp_prefill());
             if let Some(step) = self.build_prefill_step(budget) {
                 self.policy.after_prefill(mixed);
                 return Some(ScheduledWork::Standard(step));

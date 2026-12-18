@@ -9,7 +9,7 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_CONTEXT_WINDOW, DSPA
 use onecat_models::{StepInput, VisionStepInput};
 
 use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, PrefetchedVerifyResult};
-use super::coordinator::{PpCoordinator, is_dsv41_eos};
+use super::coordinator::PpCoordinator;
 use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
@@ -488,7 +488,7 @@ impl PpCoordinator {
 
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
         while let Some(mb) = self.in_flight.pop_front() {
-            let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts, _, _) =
+            let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts, _paired, _groups) =
                 self.read_verify_reply()?;
             if reply_mb_id != mb.micro_batch_id {
                 bail!(
@@ -505,6 +505,16 @@ impl PpCoordinator {
                 &new_drafts,
                 self.vocab_size,
             )?;
+            #[cfg(feature = "pp-adaptive-b1")]
+            if let Some(trial) = &mb.trial {
+                anyhow::ensure!(
+                    vb == 1 && trial.verify_k == mb.verify_k,
+                    "invalid queued B1 trial"
+                );
+                if !mb.seqs[0].retired {
+                    trial.finish(&mut self.spec_slots, _paired, &accepted_tokens)?;
+                }
+            }
             let mut tok_off = 0usize;
             for (s_idx, seq) in mb.seqs.iter().enumerate() {
                 let acc_cnt = accepted_counts[s_idx] as usize;
@@ -522,6 +532,13 @@ impl PpCoordinator {
                     let st = &mut self.spec_slots[seq.slot as usize];
                     st.prune_unreached((seq.pos as usize) + acc_cnt - 1, self.block_size);
                     st.pending_drafts = None;
+                    #[cfg(feature = "pp-sparse-q")]
+                    if mb.trial.is_some() && _paired {
+                        st.save_groups_at(
+                            Some((seq.pos + acc_cnt as i32, acc_slice[acc_cnt - 1], d)),
+                            _groups.clone(),
+                        );
+                    }
                     st.prefetched_result = Some(PrefetchedVerifyResult {
                         verify_k: mb.verify_k,
                         expected_pos: seq.pos,
@@ -577,37 +594,6 @@ impl PpCoordinator {
         let alloc_blks = (step.input.seq_lens[orig_i].max(0) as usize).div_ceil(self.block_size);
         let valid_blks = alloc_blks.min(src_stride);
         &step.input.block_table[orig_i * src_stride..orig_i * src_stride + valid_blks]
-    }
-
-    pub(super) fn can_prelaunch_seq(
-        &self,
-        slot: i32,
-        next_pos: i32,
-        verify_k: usize,
-        acc_slice: &[i32],
-        known_blocks: &[i32],
-    ) -> bool {
-        if slot < 0 || (slot as usize) >= self.spec_slots.len() {
-            return false;
-        }
-        if acc_slice.iter().any(|&t| is_dsv41_eos(t)) {
-            return false;
-        }
-        let draft_k = verify_k.clamp(1, DSPARK_VERIFY_K).saturating_sub(1);
-        if next_pos + (draft_k as i32) >= self.graph_max_kv_len {
-            return false;
-        }
-        let st = &self.spec_slots[slot as usize];
-        if st.pending_drafts.is_none() {
-            return false;
-        }
-        st.can_prelaunch_blocks(
-            next_pos as usize,
-            draft_k,
-            self.block_size,
-            self.staging_per_slot,
-            known_blocks,
-        )
     }
 
     pub(super) fn build_verify_from_specs(

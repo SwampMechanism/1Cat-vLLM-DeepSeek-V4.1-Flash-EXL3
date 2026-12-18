@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Synchronous PP2 B1 only. Decide before dispatch, learn after validation.
+//! PP2 trials for solo and isolated rows. Decide before dispatch, learn after validation.
 //! No extra forwards, random draws, token filtering or DSpark state resets.
 
 use std::time::Instant;
@@ -178,6 +178,7 @@ impl Window {
     }
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct Trial {
     owner: u64,
     slot: usize,
@@ -272,8 +273,16 @@ impl PpCoordinator {
             || !self.in_flight.is_empty()
             || scheduler.running_count() != 1
             || scheduler.waiting_count() != 0
-            || !step.b1_candidate(self.spec_dynamic, &self.captured_verify_shapes)
         {
+            return None;
+        }
+        self.begin_row_trial(step)
+    }
+
+    // Also used for one B1 row of a pipeline. Queuing latency must never
+    // feed its adaptive decision: pp-isolated-rows requires pp-yield-b1.
+    fn begin_row_trial(&self, step: &PpStepWire) -> Option<Trial> {
+        if !step.b1_candidate(self.spec_dynamic, &self.captured_verify_shapes) {
             return None;
         }
         let slot = *step.input.state_slots.first()? as usize;
@@ -297,6 +306,40 @@ impl PpCoordinator {
             drafts,
             started: Instant::now(),
         })
+    }
+
+    #[cfg(feature = "pp-isolated-rows")]
+    pub(super) fn prepare_isolated_trial(
+        &mut self,
+        step: &PpStepWire,
+        row: usize,
+        anchor: (i32, i32),
+        seed: u64,
+        include_resets: bool,
+    ) -> Result<(Option<Trial>, Vec<u32>)> {
+        // A projected step is only used for B1 sampling metadata. Real KV
+        // addressing still goes through build_verify_from_specs, including
+        // staging pages that the scheduler has not yet allocated.
+        let mut projected = self.build_decode_subset_step(step, &[row], include_resets);
+        let (pos, tok) = anchor;
+        projected.input.positions[0] = pos;
+        projected.input.token_ids[0] = tok;
+        projected.input.seq_lens[0] = pos + 1;
+        projected.input.max_kv_len = pos + 1;
+        projected.seeds[0] = seed;
+        let mut trial = self.begin_row_trial(&projected);
+        let q = if let Some(t) = &mut trial {
+            ensure!(
+                self.spec_slots[t.slot]
+                    .pending_drafts
+                    .is_some_and(|(p, id, _)| (p, id) == anchor),
+                "wrong isolated draft anchor"
+            );
+            t.propose(&mut self.spec_slots, &projected, self.vocab_size)?
+        } else {
+            Vec::new()
+        };
+        Ok((trial, q))
     }
 }
 

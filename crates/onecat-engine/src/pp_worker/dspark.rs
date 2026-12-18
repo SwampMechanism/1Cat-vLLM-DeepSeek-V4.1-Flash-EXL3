@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — PP Multi-Step Dispatch & DSpark5 Zero-Bubble Continuous Pipelining.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
@@ -10,7 +11,7 @@ use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_dspark_verify_k};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
-use super::radix_sync::plan_micro_batches;
+use super::dspark_launch::{SampledRound, verify_slices};
 use super::wire::{
     PpStepResult, PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK,
     STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
@@ -18,29 +19,11 @@ use super::wire::{
 };
 
 impl PpCoordinator {
-    /// A prompt must not reuse a verification slot with a live rollback result.
-    pub(super) fn prepare_prompt_slots(&mut self, step: &PpStepWire) -> Result<()> {
-        if !self.in_flight.is_empty() {
-            self.drain_in_flight()?;
-        }
-        for &slot in &step.input.state_slots {
-            if let Some(st) = self.spec_slots.get_mut(slot as usize) {
-                anyhow::ensure!(
-                    st.prefetched_result.is_none(),
-                    "cannot overwrite a live DSpark verification with prefill"
-                );
-                st.clear();
-            }
-        }
-        Ok(())
-    }
-
     /// Executes one PP step and returns `PpStepResult` (`accepted_per_seq`, optional per-seq
     /// `logprobs`, and the actual per-sequence draft widths).
-    /// In DSpark5 mode (`C=1..16`), runs balanced micro-batches (`num_mb = c.min(pp_size.min(4))`)
-    /// across all PP stages with zero-bubble continuous cross-round pipelining (`C >= 4`),
-    /// `#1690` batch-adaptive verify widths (`spec_dynamic`), and zero-extra-RTT RadixCache sync,
-    /// returning all `1..=verify_k` accepted tokens per sequence in strict original sequence order.
+    /// DSpark5 normally balances micro-batches across stages. The isolated PP2 path
+    /// gives each sampled row its own adaptive trial, even when two rows share a
+    /// target forward. Return accepted tokens in scheduler order on both paths.
     /// Steps with active grammar masks or logprobs requests safely fall back to standard 1-token
     /// decode so bitmask enforcement and per-token logprobs stay exact.
     pub(crate) fn execute_step_multi(
@@ -189,11 +172,13 @@ impl PpCoordinator {
 
         // Drain staged KV block allocations ONLY for sequences NOT currently executing in flight.
         for (i, &in_flight) in in_flight_orig_mask.iter().enumerate() {
-            if in_flight {
-                continue;
-            }
             let slot = step.input.state_slots[i];
             if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+                // Applies both to FIFO matches and to results drained across a prefill.
+                self.spec_slots[slot as usize].confirm_prelaunch_seed(&step, i)?;
+                if in_flight {
+                    continue;
+                }
                 let known = self.known_blocks_for_seq(&step, i);
                 let st = &mut self.spec_slots[slot as usize];
                 st.drain_ready_copies(
@@ -206,14 +191,21 @@ impl PpCoordinator {
 
         let mut resets_consumed = false;
 
-        // 3. Synchronized DSpark5 speculative verify path (BOTH greedy AND non-greedy
-        //    `temperature > 0` / penalties via GPU sparse Top-K rejection sampling on Stage 3,
-        //    `C=1..16`) with zero-bubble continuous PP4 pipelining (`C=4 -> 4x B=1`,
-        //    `C=8 -> 4x B=2`, `C=16 -> 4x B=4`) and `#1690` batch-adaptive verify widths.
+        // 3. The last stage verifies greedy and eligible sampled rows.
         // Keep eligible neighbours on DSpark; unrestricted stochastic rows
         // go to the ordinary full-vocabulary sampler, never sparse rejection.
         if use_dspark {
-            let active_verify_k = resolve_dspark_verify_k(b, self.spec_dynamic);
+            let isolated = cfg!(feature = "pp-isolated-rows")
+                && self.pp_size == 2
+                && self.spec_dynamic
+                && scheduler.pp_mla_windows
+                && (1..=4).contains(&b)
+                && !step.all_greedy
+                && step.seeds.len() == b
+                && self.captured_verify_shapes.contains(&(1, 5))
+                && self.captured_verify_shapes.contains(&(1, 6));
+            let active_verify_k =
+                resolve_dspark_verify_k(if isolated { 1 } else { b }, self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -272,27 +264,36 @@ impl PpCoordinator {
                 }
             }
 
-            // Only a fresh, single-row synchronous dispatch can be timed.
-            // K6 eligibility above is unchanged; K5 consumes a prefix of the
-            // very same pending drafts, never a re-draft or a slot reset.
+            // Timed B1 trials remain synchronous. Isolated rows use only yield
+            // (not queue latency) and draw their own Q just before dispatch.
             #[cfg(feature = "pp-adaptive-b1")]
-            let trial = self.begin_b1_trial(&step, scheduler, &verify_indices);
+            let mut solo_trial = if isolated {
+                None
+            } else {
+                self.begin_b1_trial(&step, scheduler, &verify_indices)
+            };
             #[cfg(feature = "pp-sparse-q")]
-            let (trial, mut proposal_q) = {
-                let mut trial = trial;
-                let q = match &mut trial {
-                    Some(t) => t.propose(&mut self.spec_slots, &step, self.vocab_size)?,
-                    None => Vec::new(),
-                };
-                (trial, q)
+            let mut solo_q = match &mut solo_trial {
+                Some(t) => t.propose(&mut self.spec_slots, &step, self.vocab_size)?,
+                None => Vec::new(),
             };
 
             // Collect already in-flight micro-batches in exact FIFO reply order.
             struct RunningMb {
+                #[cfg(feature = "pp-adaptive-b1")]
+                trial: Option<super::adaptive_b1::Trial>,
                 micro_batch_id: u32,
                 verify_k: usize,
                 seqs: Vec<(usize, i32, i32, i32)>, // (orig_i, slot, pos, tok)
             }
+            let pair_c4 = cfg!(feature = "pp-c4-target")
+                && self.c4_ready
+                && self.block_size == 16
+                && isolated
+                && b == 4
+                && self.captured_verify_shapes.contains(&(2, 5))
+                && self.captured_verify_shapes.contains(&(2, 6));
+            let mut pipe = super::paired_rows::Feed::new(isolated, pair_c4, &self.in_flight)?;
             let mut running_mbs: Vec<RunningMb> = Vec::with_capacity(self.pp_size + 1);
             while let Some(mb) = self.in_flight.pop_front() {
                 let mut seqs = Vec::with_capacity(mb.seqs.len());
@@ -308,25 +309,49 @@ impl PpCoordinator {
                     seqs.push((orig_i, seq.slot, seq.pos, seq.tok));
                 }
                 running_mbs.push(RunningMb {
+                    #[cfg(feature = "pp-adaptive-b1")]
+                    trial: mb.trial,
                     micro_batch_id: mb.micro_batch_id,
                     verify_k: mb.verify_k,
                     seqs,
                 });
             }
 
-            // Launch any remaining `verify_indices` as balanced micro-batches:
-            // for `C >= 4 && pp_size > 1`, splits into `C.min(pp_size.min(4))` micro-batches.
+            // The reserved B1 tag selects the graph and Q codec. The ordered
+            // TCP FIFO, not that repeated tag, owns the per-row trial.
             if !verify_indices.is_empty() {
                 let base_mb_id = running_mbs
                     .iter()
+                    .filter(|m| m.micro_batch_id != super::wire::B1_TRIAL_ID)
                     .map(|m| m.micro_batch_id + 1)
                     .max()
                     .unwrap_or(0);
-                let planned = plan_micro_batches(&verify_indices, self.pp_size);
+                let planned = verify_slices(&verify_indices, self.pp_size, isolated);
                 for (mb_idx, mb_slice) in planned.iter().enumerate() {
                     let slice = &mb_slice.seq_indices;
-                    let mb_id = base_mb_id + mb_slice.micro_batch_id;
+                    let mb_id = if isolated {
+                        mb_slice.micro_batch_id
+                    } else {
+                        base_mb_id + mb_slice.micro_batch_id
+                    };
                     let verify_k = active_verify_k;
+                    #[cfg(feature = "pp-adaptive-b1")]
+                    let trial = solo_trial.take();
+                    #[cfg(feature = "pp-sparse-q")]
+                    let proposal_q = std::mem::take(&mut solo_q);
+                    #[cfg(feature = "pp-isolated-rows")]
+                    let (trial, proposal_q) = if isolated {
+                        let i = slice[0];
+                        self.prepare_isolated_trial(
+                            &step,
+                            i,
+                            (step.input.positions[i], step.input.token_ids[i]),
+                            step.seeds[i],
+                            mb_idx == 0 && !resets_consumed,
+                        )?
+                    } else {
+                        (trial, proposal_q)
+                    };
                     #[cfg(feature = "pp-adaptive-b1")]
                     let (mb_id, verify_k) = trial.as_ref().map_or((mb_id, verify_k), |t| {
                         (super::wire::B1_TRIAL_ID, t.verify_k)
@@ -368,7 +393,7 @@ impl PpCoordinator {
                     };
                     let frame = Arc::new(PpWireFrame {
                         #[cfg(feature = "pp-sparse-q")]
-                        proposal_q: std::mem::take(&mut proposal_q),
+                        proposal_q,
                         #[cfg(not(feature = "pp-sparse-q"))]
                         proposal_q: Vec::new(),
                         step: verify_step,
@@ -380,8 +405,10 @@ impl PpCoordinator {
                         kv_copy_dst,
                         prefix_deltas,
                     });
-                    self.send_and_run_stage0(frame)?;
+                    pipe.offer(self, frame)?;
                     running_mbs.push(RunningMb {
+                        #[cfg(feature = "pp-adaptive-b1")]
+                        trial,
                         micro_batch_id: mb_id,
                         verify_k,
                         seqs,
@@ -389,16 +416,54 @@ impl PpCoordinator {
                 }
             }
 
+            pipe.flush(self)?;
             if !running_mbs.is_empty() {
                 // Keep all PP stages continuously saturated when `2..=pp_size` micro-batches are
                 // active and no plain subset interrupts the pipeline.
-                let prelaunch_limit = if self.pp_size >= 2
+                let prelaunch_limit = if isolated {
+                    // Carry the leading pair at C4, otherwise at most one B1 row.
+                    usize::from(b >= 2 && running_mbs.len() == b && plain_indices.is_empty())
+                        * if pair_c4 { 2 } else { 1 }
+                } else if self.pp_size >= 2
                     && (2..=self.pp_size).contains(&running_mbs.len())
                     && plain_indices.is_empty()
                 {
                     running_mbs.len()
                 } else {
                     0
+                };
+
+                let mut sampled = if isolated && prelaunch_limit > 0 && self.block_size == 16 {
+                    SampledRound::admit_rows(
+                        &step,
+                        scheduled,
+                        scheduler,
+                        running_mbs
+                            .iter()
+                            .map(|m| (m.seqs[0].0, m.seqs.len(), m.verify_k)),
+                    )
+                } else if prelaunch_limit == 2
+                    && self.pp_size == 2
+                    && self.spec_dynamic
+                    && self.block_size == 16
+                    && !step.all_greedy
+                    && cfg!(feature = "pp-stable-overlap")
+                    && b == 4
+                    && self.captured_verify_shapes.contains(&(2, active_verify_k))
+                    // Don't extend a partial carry with a different row grouping.
+                    && running_mbs.iter().flat_map(|m| m.seqs.iter().map(|s| s.0)).eq(0..4)
+                {
+                    SampledRound::admit(
+                        &step,
+                        scheduled,
+                        scheduler,
+                        active_verify_k,
+                        running_mbs
+                            .iter()
+                            .map(|m| (m.micro_batch_id, m.seqs.len(), m.verify_k)),
+                    )
+                } else {
+                    None
                 };
 
                 for (mb_idx, mb) in running_mbs.into_iter().enumerate() {
@@ -426,9 +491,16 @@ impl PpCoordinator {
                         self.vocab_size,
                     )?;
                     #[cfg(feature = "pp-adaptive-b1")]
-                    if let Some(trial) = &trial {
+                    if let Some(trial) = &mb.trial {
+                        anyhow::ensure!(
+                            vb == 1 && trial.verify_k == mb.verify_k,
+                            "invalid running B1 trial"
+                        );
                         trial.finish(&mut self.spec_slots, _paired, &accepted_tokens)?;
                     }
+                    // Issue the oldest queued frame after validating a real
+                    // PP1 reply, not merely after the PP0 enqueue returns.
+                    pipe.completed(self)?;
                     let mut tok_off = 0usize;
                     let mut mb_commit_slots = Vec::with_capacity(vb);
                     let mut mb_commit_accept_idx = Vec::with_capacity(vb);
@@ -436,7 +508,9 @@ impl PpCoordinator {
                     let mut mb_kv_dst = Vec::new();
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
-                    let mut can_prelaunch = step.is_pure_greedy() && mb_idx < prelaunch_limit;
+                    let mut can_prelaunch = mb_idx < prelaunch_limit
+                        && (step.is_pure_greedy() || sampled.is_some())
+                        && (!pair_c4 || mb_idx == 0 || pipe.awaiting_partner());
 
                     for (s_idx, &(orig_i, slot, pos, _)) in mb.seqs.iter().enumerate() {
                         draft_widths[orig_i] = mb.verify_k - 1;
@@ -461,7 +535,7 @@ impl PpCoordinator {
                                 );
                                 st.pending_drafts = Some((next_pos, next_tok, d));
                                 #[cfg(feature = "pp-sparse-q")]
-                                if trial.is_some() && vb == 1 && _paired {
+                                if mb.trial.is_some() && vb == 1 && _paired {
                                     st.save_groups(_groups.clone());
                                 }
                             }
@@ -496,31 +570,93 @@ impl PpCoordinator {
                     }
 
                     if can_prelaunch && !next_specs.is_empty() {
-                        let next_step = self.build_verify_from_specs(
+                        let mut predicted = [0u64; 4];
+                        if let Some(round) = &sampled {
+                            for (j, &(orig_i, slot, ..)) in next_specs.iter().enumerate() {
+                                predicted[j] = round.arm(
+                                    &mut self.spec_slots[slot as usize],
+                                    orig_i,
+                                    accepted_counts[j] as usize,
+                                );
+                            }
+                        }
+                        #[cfg(feature = "pp-adaptive-b1")]
+                        let next_trial = None;
+                        let (next_k, next_id, next_q) =
+                            (active_verify_k, mb.micro_batch_id, Vec::new());
+                        #[cfg(feature = "pp-isolated-rows")]
+                        let (next_trial, next_k, next_id, next_q) = if isolated {
+                            let (i, _, pos, tok, _) = next_specs[0];
+                            let (t, q) = self.prepare_isolated_trial(
+                                &step,
+                                i,
+                                (pos, tok),
+                                predicted[0],
+                                false,
+                            )?;
+                            let (k, id) = t.as_ref().map_or((active_verify_k, i as u32), |t| {
+                                (t.verify_k, super::wire::B1_TRIAL_ID)
+                            });
+                            (t, k, id, q)
+                        } else {
+                            (next_trial, next_k, next_id, next_q)
+                        };
+                        let mut next_step = self.build_verify_from_specs(
                             &step,
                             &next_specs,
-                            active_verify_k,
+                            next_k,
                             Vec::new(),
-                            step.step_offset.wrapping_add(1),
+                            if sampled.is_some() {
+                                0 // pp_loop uses per-sequence seeds, Philox indexes j within K.
+                            } else {
+                                step.step_offset.wrapping_add(1)
+                            },
                         )?;
+                        if sampled.is_some() {
+                            next_step
+                                .seeds
+                                .copy_from_slice(&predicted[..next_specs.len()]);
+                        }
                         let next_frame = Arc::new(PpWireFrame {
-                            proposal_q: Vec::new(),
+                            proposal_q: next_q,
                             step: next_step,
                             mode: STEP_MODE_VERIFY6_DSPARK,
-                            micro_batch_id: mb.micro_batch_id,
+                            micro_batch_id: next_id,
                             commit_slots: mb_commit_slots,
                             commit_accept_idx: mb_commit_accept_idx,
                             kv_copy_src: mb_kv_src,
                             kv_copy_dst: mb_kv_dst,
                             prefix_deltas: self.take_prefix_deltas(),
                         });
-                        self.send_and_run_stage0(next_frame)?;
+                        pipe.offer(self, next_frame)?;
+                        if sampled.is_some() {
+                            static SENT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+                            let count = SENT[b].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                            if count == 1 || count.is_multiple_of(64) {
+                                tracing::info!(
+                                    batch = b,
+                                    vb,
+                                    k = next_k,
+                                    isolated,
+                                    mb_idx,
+                                    count,
+                                    "stable sampled PP2 prelaunch"
+                                );
+                            }
+                        }
                         self.in_flight.push_back(InFlightMb {
-                            micro_batch_id: mb.micro_batch_id,
-                            verify_k: active_verify_k,
+                            paired_with_next: false,
+                            #[cfg(feature = "pp-adaptive-b1")]
+                            trial: next_trial,
+                            micro_batch_id: next_id,
+                            verify_k: next_k,
                             seqs: next_in_flight_seqs,
                         });
                     } else {
+                        // A lone prelaunch must not wait for a cancelled partner.
+                        pipe.flush(self)?;
+                        // Don't carry a sampled suffix after an earlier MB stopped.
+                        sampled = None;
                         self.pending_commit_slots.extend(mb_commit_slots);
                         self.pending_commit_accept_idx.extend(mb_commit_accept_idx);
                         self.pending_kv_copy_src.extend(mb_kv_src);
@@ -529,6 +665,8 @@ impl PpCoordinator {
                 }
             }
 
+            pipe.flush(self)?;
+            pipe.finish(&mut self.in_flight)?;
             if !plain_indices.is_empty() {
                 let toks = if plain_indices.len() >= 4 && self.pp_size > 1 {
                     self.run_pipelined_standard_decode(&step, &plain_indices, !resets_consumed)?

@@ -110,7 +110,7 @@ fn only_b1_trials_use_preframed_steps() {
 }
 
 #[cfg(feature = "pp-sparse-q")]
-fn sparse_frame(k: i32, end: i32) -> PpWireFrame {
+pub(in crate::pp_worker) fn sparse_frame(k: i32, end: i32) -> PpWireFrame {
     let mut f = frame(k, end);
     f.step.step_offset = 0;
     // The verify builder sends all seven sampling vectors, even without penalties.

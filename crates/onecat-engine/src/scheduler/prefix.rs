@@ -450,6 +450,13 @@ impl ContinuousScheduler {
                 splits.push(ceil_b);
             }
         }
+        // A peer's uncommitted prompt suffix must neither cut this prefill nor
+        // retroactively add a checkpoint to the peer. Keep real Radix and image splits.
+        if self.isolated_pp_prefill() {
+            splits.sort_unstable();
+            splits.dedup();
+            return splits;
+        }
         let has_hybrid = self.hybrid_cache.is_some();
         for peer in &mut self.running {
             let peer_prompt = &peer.req.prompt_tokens;

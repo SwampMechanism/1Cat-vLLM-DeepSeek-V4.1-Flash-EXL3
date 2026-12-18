@@ -87,7 +87,7 @@ onecat pack --model MODEL --tp 4 --pp 2 --layer-split 20,20 --pp-stage 1 --out N
 
 ## Reference launch
 
-[**Executable reference: `tools/v2/v100-exl3.sh`**](../tools/v2/v100-exl3.sh). These are the material settings from the measured build 10 / Vision B launch. Paths and ports are examples. This is not a system service installer.
+[**Executable reference: `tools/v2/v100-exl3.sh`**](../tools/v2/v100-exl3.sh). The [concurrent profile](1214-concurrency.md) uses the same launch settings as build 10 / Vision B, with [additional build features](deepseek-v41-1214-sm70.md#rebuild-the-measured-profile). The concurrent runs had Vision enabled; `--vision` is a preparation option, not a `serve` flag. Paths and ports are examples. This is not a system service installer.
 
 | Setting | PP0 | PP1 |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ After both plans succeed, start PP0 in terminal 1, then promptly start PP1 in te
 ./tools/v2/v100-exl3.sh serve 1
 ```
 
-Both use `--pp-master 127.0.0.1:29500 --host 127.0.0.1 --port 18000 --served-name deepseek-v4.1-flash --cors-allow-origin none` by default. Only PP0 serves HTTP. Verify graph capture, DSpark5, prefix reuse and KV capacity. Check the [startup logs](deepseek-v41-1214-sm70.md#profile-requirements) for `owner=true` on both stages, `compact=true` on PP1 and the [Vision indicators](1214-vision.md) if applicable. Keep the endpoint private. Avoid competing workloads because of the [Markov limitation](deepseek-v41-1214-sm70.md#markov-synchronization-limitation).
+Both use `--pp-master 127.0.0.1:29500 --host 127.0.0.1 --port 18000 --served-name deepseek-v4.1-flash --cors-allow-origin none` by default. Only PP0 serves HTTP. Verify graph capture, DSpark5, prefix reuse and KV capacity. Check the [startup logs](deepseek-v41-1214-sm70.md#profile-requirements) for `owner=true` on both stages, `compact=true` on PP1 and the [Vision indicators](1214-vision.md) if applicable. For pairing, look for `C4 isolated target graphs ready` on all 8 ranks. A [separate event](1214-concurrency.md#what-changed) confirms actual paired execution. Keep the endpoint private. Avoid competing workloads because of the [Markov limitation](deepseek-v41-1214-sm70.md#markov-synchronization-limitation).
 
 ## Send a request
 

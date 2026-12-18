@@ -82,7 +82,14 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
 
-        for idx in 0..self.running.len() {
+        // Scan past decoders and KV-blocked rows. Stop only after reserving a real chunk.
+        let isolated = self.isolated_pp_prefill();
+        let first = if isolated {
+            self.pp_prefill_cursor.min(self.running.len())
+        } else {
+            0
+        };
+        for idx in (first..self.running.len()).chain(0..first) {
             if !self.running[idx].is_prefilling() || remaining_budget == 0 {
                 continue;
             }
@@ -235,6 +242,10 @@ impl ContinuousScheduler {
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);
+            if isolated {
+                self.pp_prefill_cursor = idx + 1;
+                break;
+            }
         }
 
         if seqs.is_empty() {

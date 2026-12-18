@@ -27,6 +27,7 @@ mod kv;
 mod mla;
 mod mla_proj;
 mod moe;
+mod pair_math;
 mod pp_io;
 mod types;
 mod verify;
