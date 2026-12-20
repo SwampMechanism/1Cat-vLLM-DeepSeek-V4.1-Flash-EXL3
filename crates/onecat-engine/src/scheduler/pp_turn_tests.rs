@@ -71,6 +71,126 @@ fn mixed_pair_keeps_the_decode_owner_and_charges_the_drained_interval_once() {
     assert!(!s.pp_can_look_ahead(&third));
 }
 
+#[cfg(feature = "pp-mixed-bridge")]
+#[test]
+fn mixed_bridge_preserves_prompt_pages_seed_and_one_physical_turn() {
+    use std::time::Duration;
+    let mut s = windows(4096, 2, 1024, WINDOW_CHECKPOINTS);
+    let (mut a, _a_rx) = request(101, 79);
+    a.sampling.temperature = 1.0;
+    a.sampling.top_k = 64;
+    a.sampling.max_tokens = 4;
+    let seed = a.sampling.seed;
+    s.enqueue(a);
+    let start = next(&mut s);
+    commit(&mut s, &start);
+    let (mut b, _b_rx) = request(102, 8192);
+    b.prompt_tokens[0] = 77;
+    s.enqueue(b);
+    let one = next(&mut s);
+    let two = s.reserve_pp_successor(&one).unwrap();
+    let pages = s.kv_pool.block_table(102).unwrap().to_vec();
+    let slot = start.input.state_slots[0];
+    assert!(s.reserve_pp_bridge(&two, |_, _, _, _, _| false).is_none());
+    assert_eq!(s.running[0].kv_len, 79);
+    s.running[0].req.sampling.logprobs = true;
+    assert!(s.reserve_pp_bridge(&two, |_, _, _, _, _| true).is_none());
+    s.running[0].req.sampling.logprobs = false;
+    let d = s
+        .reserve_pp_bridge(&two, |id, owner, pos, tok, blocks| {
+            (id, owner, pos, tok) == (101, slot, 79, 7) && blocks.len() == 5
+        })
+        .unwrap();
+    assert_eq!(
+        d.seqs[0].seed,
+        crate::engine::sampler::derive_seq_seed(seed, 1)
+    );
+    assert_eq!(d.input.positions, [79]);
+    assert_eq!(s.running[1].prompt_processed, 0);
+    s.ack_pp_predecessor(&one, &two).unwrap();
+    let tokenizer = tokenizers::Tokenizer::from_bytes(
+        br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1},"unk_token":"a"}}"#,
+    )
+    .unwrap();
+    // Delivery trims the last accepted ID. Finishing this row shifts the
+    // unacknowledged prompt in the running list, not its slot or cursor.
+    let cs = s
+        .finish_pp_bridge(
+            &d,
+            &[vec![0, 1, 0, 1]],
+            &[4],
+            &tokenizer,
+            Duration::from_micros(12345),
+        )
+        .unwrap();
+    assert_eq!(s.scheduler_telemetry().decode_time_us, 12345);
+    assert_eq!(s.scheduler_telemetry().prefill_yields, 1);
+    assert_eq!(
+        (cs.mtp_rounds, cs.decode_tokens, cs.mtp_verified_tokens),
+        (1, 3, 4)
+    );
+    assert_eq!(s.running.len(), 1);
+    assert_eq!(s.running[0].prompt_processed, 1024);
+    assert_eq!(s.kv_pool.block_table(102).unwrap(), pages);
+    s.observe_pp_turn(&two, Duration::from_millis(900));
+    commit(&mut s, &two);
+    assert_eq!(next(&mut s).input.positions[0], 2048);
+}
+
+#[cfg(feature = "pp-mixed-bridge")]
+#[test]
+fn cancelled_bridge_never_emits_or_releases_the_second_prompt() {
+    let tokenizer = tokenizers::Tokenizer::from_bytes(
+        br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1},"unk_token":"a"}}"#,
+    )
+    .unwrap();
+    for close in [false, true] {
+        let mut s = windows(4096, 2, 1024, WINDOW_CHECKPOINTS);
+        let (mut a, mut rx) = request(101, 79);
+        a.sampling.temperature = 1.0;
+        a.sampling.top_k = 64;
+        a.sampling.max_tokens = 50;
+        let cancel = a.cancel.clone();
+        s.enqueue(a);
+        let start = next(&mut s);
+        commit(&mut s, &start);
+        let (mut b, _b_rx) = request(102, 8192);
+        b.prompt_tokens[0] = 77;
+        s.enqueue(b);
+        let one = next(&mut s);
+        let two = s.reserve_pp_successor(&one).unwrap();
+        let pages = s.kv_pool.block_table(102).unwrap().to_vec();
+        let d = s.reserve_pp_bridge(&two, |_, _, _, _, _| true).unwrap();
+        if close {
+            rx.close();
+        } else {
+            cancel.cancel();
+        }
+        // Even simultaneous cancellation must defer B's release to its ACK.
+        two.seqs[0].cancel.cancel();
+        s.ack_pp_predecessor(&one, &two).unwrap();
+        assert!(
+            s.finish_pp_bridge(
+                &d,
+                &[vec![0, 1]],
+                &[4],
+                &tokenizer,
+                std::time::Duration::from_micros(9000)
+            )
+            .is_none()
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.scheduler_telemetry().decode_time_us, 9000);
+        assert!(s.kv_pool.block_table(101).is_none());
+        assert_eq!(s.take_released_gdn_slots(), d.input.state_slots);
+        assert_eq!(s.kv_pool.block_table(102).unwrap(), pages);
+        assert_eq!(s.running[0].prompt_processed, 1024);
+        commit(&mut s, &two);
+        assert_eq!(s.running_count(), 0);
+        assert_eq!(s.take_released_gdn_slots(), two.input.state_slots);
+    }
+}
+
 #[cfg(feature = "pp-fair-turns")]
 #[test]
 fn mixed_turn_never_steals_a_replay_tail_or_delays_new_arrivals() {

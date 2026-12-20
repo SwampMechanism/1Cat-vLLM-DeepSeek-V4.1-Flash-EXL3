@@ -91,6 +91,7 @@ pub(super) struct StageSamplerBufs {
     pub(super) sampled_horizons: &'static [i32],
     pub(super) sampled_k5_horizons: &'static [i32],
     pub(super) short_decode_ready: bool,
+    pub(super) local_verify_ready: bool,
     pub(super) d_out_tokens: DeviceBuffer,
     pub(super) h_out_tokens: PinnedI32Buf,
 }

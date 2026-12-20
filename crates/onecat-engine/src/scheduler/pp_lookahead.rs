@@ -176,6 +176,89 @@ impl ContinuousScheduler {
         self.build_prefill_from(budget, Some((owner, start)))
     }
 
+    /// The second prompt frame is already reserved, not yet submitted. Borrow
+    /// exactly one independent decoder without scheduling, eviction or admission.
+    /// Hybrid decodes never publish Radix keys; even a full-width acceptance
+    /// must fit without evicting a key or preempting the live prompt.
+    pub(crate) fn reserve_pp_bridge(
+        &mut self,
+        next: &ScheduledStep,
+        ready: impl FnOnce(u64, i32, i32, i32, &[i32]) -> bool,
+    ) -> Option<ScheduledStep> {
+        use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
+        let [prompt] = next.seqs.as_slice() else {
+            return None;
+        };
+        if !cfg!(feature = "pp-mixed-bridge")
+            || self.pp_prompt_frame_limit() != 2
+            || self.hybrid_cache.is_none()
+            || self.kv_pool.has_hicache()
+            || !self.waiting.is_empty()
+            || self.has_active_lane_jobs()
+            || self.mtp_steps != 0
+            || prompt.produces_output
+            || !next.released_gdn_slots.is_empty()
+            || !self.pending_released_gdn_slots.is_empty()
+        {
+            return None;
+        }
+        let idx = self.running.iter().position(|s| !s.is_prefilling())?;
+        let s = &self.running[idx];
+        let req = &s.req;
+        let params = &req.sampling;
+        let available = self
+            .kv_pool
+            .free_blocks()
+            .saturating_sub(self.kv_pool.radix_evictable_blocks());
+        if req.id == prompt.seq_id
+            || s.gdn_slot < 0
+            || next.input.state_slots.contains(&s.gdn_slot)
+            || req.lora_adapter.is_some()
+            || !req.vision_images.is_empty()
+            || req.mrope_positions.is_some()
+            || req.mrope_position_delta != 0
+            || req.token_mask.is_some()
+            || params.logprobs
+            || params.top_logprobs != 0
+            || params.temperature != 1.0
+            || !(2..=64).contains(&params.top_k)
+            || params.has_penalties_or_bias()
+            || s.needs_gdn_reset
+            || s.kv_len.checked_add(DSPARK_VERIFY_K)? > self.max_context
+            || self.extra_kv_blocks_needed(req.id, s.kv_len, DSPARK_VERIFY_K) > available
+            || !ready(
+                req.id,
+                s.gdn_slot,
+                i32::try_from(s.kv_len).ok()?,
+                *s.generated_tokens.last()?,
+                self.kv_pool.block_table(req.id)?,
+            )
+        {
+            return None;
+        }
+        self.build_decode_step(&[idx])
+    }
+
+    /// Called after the first ACK and the one-row verification reply. Never
+    /// evict all cancelled requests here: the second prompt is still live on
+    /// both stages. Charge the exposed decode tail even when nobody receives it.
+    pub(crate) fn finish_pp_bridge(
+        &mut self,
+        decoder: &ScheduledStep,
+        accepted: &[Vec<i32>],
+        widths: &[usize],
+        tokenizer: &impl crate::tokenizer::TokenizerDecode,
+        tail: std::time::Duration,
+    ) -> Option<super::StepCommitStats> {
+        self.observe_step_timing(true, tail.as_micros() as u64);
+        self.policy.prefill_yields += 1;
+        if self.all_step_seqs_cancelled(decoder) {
+            self.commit_aborted_step(decoder);
+            return None;
+        }
+        Some(self.commit_pp_spec_step_with_widths(decoder, accepted, widths, None, tokenizer))
+    }
+
     /// Retire the older prompt-only frame after its FIFO ACK. No sampling or
     /// release (even on disconnect): the newer frame still owns KV.
     /// The last frame always takes the normal commit path after the drain.

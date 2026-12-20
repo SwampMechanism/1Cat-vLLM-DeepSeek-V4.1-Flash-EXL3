@@ -14,8 +14,8 @@ use super::adaptive_verify::{
 };
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step_spec::{
-    record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
-    run_standard_sample, run_verify6_sparse_rejection,
+    StagedSample, can_stage_sample, record_output_tokens_tls, record_prompt_tokens_tls,
+    reset_sparse_slots_tls, run_standard_sample, run_verify6_sparse_rejection, stage_sample,
 };
 use super::stage_worker::timing::Mark;
 use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageSamplerBufs};
@@ -119,6 +119,11 @@ pub(super) fn execute_pp_rank_step(
     } else {
         sampled_horizon(frame, use_graph_key, horizons)
     };
+    let physical = super::adaptive_verify::local_verify_horizon(
+        short,
+        step.input.max_kv_len,
+        sb.local_verify_ready && frame.b1_trial(),
+    );
     let decode_h = super::decode_b1::resolve(frame, use_graph_key, sb.short_decode_ready);
     let is_prefill = !is_verify && !step.input.is_pure_decode;
     let handoff = async_state.prefill_handoff
@@ -151,7 +156,7 @@ pub(super) fn execute_pp_rank_step(
         step_seq,
         frame,
         use_graph_key.map(|_| {
-            short
+            physical
                 .or(decode_h)
                 .unwrap_or_else(|| runner.graph_max_kv_len())
         }),
@@ -203,6 +208,31 @@ pub(super) fn execute_pp_rank_step(
             }
         }
     }
+
+    // Stage the sampler on the same stream as its consumer, before waiting for PP0.
+    // A nonzero staged count implies a last-stage, unpaired DSpark verify.
+    let fast_sample = staged_ctx_count == verify_k
+        && !runner.is_first_stage()
+        && runner.lm_head_is_sharded()
+        && can_stage_sample(frame, sb.h_out_tokens.len);
+    if fast_sample {
+        stage_sample(sess, world_size, step, stream)?;
+    }
+    #[cfg(feature = "pp-sparse-q")]
+    let proposal = if is_verify && runner.is_last_stage() && !paired && !frame.proposal_q.is_empty()
+    {
+        anyhow::ensure!(
+            world_size == 4 && runner.lm_head_is_sharded() && vocab_size == 129_280,
+            "proposal target mismatch"
+        );
+        let q = &sb.group_draft.q;
+        if fast_sample {
+            q.copy_from_host_slice(&frame.proposal_q, stream)?;
+        }
+        Some(q)
+    } else {
+        None
+    };
 
     // Preparation resets the logical C2/Engram slot. Restore the rank-local window
     // afterwards on the same compute stream, before any stage enters forward.
@@ -268,7 +298,7 @@ pub(super) fn execute_pp_rank_step(
         Some((gkey, _)) => {
             let key = decode_h.map_or_else(
                 || {
-                    short.map_or(gkey, |h| {
+                    physical.map_or(gkey, |h| {
                         if paired {
                             super::paired_rows::key(h, verify_k)
                         } else {
@@ -475,18 +505,9 @@ pub(super) fn execute_pp_rank_step(
             (counts, vtoks, Vec::new(), launched_ctx)
         } else {
             #[cfg(feature = "pp-sparse-q")]
-            let proposal = if frame.proposal_q.is_empty() {
-                None
-            } else {
-                anyhow::ensure!(
-                    world_size == 4 && runner.lm_head_is_sharded() && vocab_size == 129_280,
-                    "proposal target mismatch"
-                );
-                sb.group_draft
-                    .q
-                    .copy_from_host_slice(&frame.proposal_q, stream)?;
-                Some(&sb.group_draft.q)
-            };
+            if !fast_sample && let Some(q) = proposal {
+                q.copy_from_host_slice(&frame.proposal_q, stream)?;
+            }
             #[cfg(not(feature = "pp-sparse-q"))]
             let proposal = None;
             let (counts, tokens, logprobs) = run_verify6_sparse_rejection(
@@ -501,10 +522,16 @@ pub(super) fn execute_pp_rank_step(
                 stream,
                 proposal,
                 0,
+                fast_sample.then_some(StagedSample {
+                    ctx_count: staged_ctx_count,
+                    pinned: &mut sb.h_out_tokens,
+                    verify_done: &async_state.ev_verify_done,
+                    ready: &async_state.ev_vtoks_ready,
+                }),
                 #[cfg(feature = "pp-proposal-shadow")]
                 &mut sb.proposals,
             )?;
-            (counts, tokens, logprobs, false)
+            (counts, tokens, logprobs, fast_sample)
         };
 
         let (acc_counts, acc_tokens, anc_toks, anc_pos, anc_slots, ctx_slots, ctx_pos) =

@@ -239,7 +239,7 @@ impl StageSparseState {
         logits_ptr: *const c_void,
         sharded: bool,
         step: &PpStepWire,
-        temps: &[f32],
+        temps_to_upload: Option<&[f32]>,
         csr: &PenaltyHistoryCsr,
         bias_csr: &BiasCsr,
         packed_masks: &PackedBitmaskBatch,
@@ -330,7 +330,9 @@ impl StageSparseState {
                 ops_spec::apply_penalties_and_mask_fp16(&desc, stream)?;
             }
             if run_topk {
-                h2d(self.d_seq[B_TEMP], temps, stream)?;
+                if let Some(temps) = temps_to_upload {
+                    h2d(self.d_seq[B_TEMP], temps, stream)?;
+                }
                 ops_spec::local_topk_fp16(
                     &OnecatLocalTopkDesc {
                         logits: logits_ptr,

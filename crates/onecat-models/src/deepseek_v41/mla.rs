@@ -40,7 +40,9 @@ fn sampled_score_stride(columns: i32, rows: i32) -> i32 {
     if columns <= 512
         || (cfg!(feature = "pp-near-verify")
             && matches!(rows, 5 | 6)
-            && matches!(columns, 4096 | 8192))
+            // 2560 is the C2 stripe of PP0's optional 5120 capture. Both
+            // 2560 and 4096 use the same scalar scorer and TP4 LL reduction.
+            && matches!(columns, 2560 | 4096 | 8192))
     {
         return columns;
     }

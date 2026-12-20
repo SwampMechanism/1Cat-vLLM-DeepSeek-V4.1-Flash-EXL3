@@ -196,6 +196,33 @@ pub(super) fn sampled_horizon(
     captured.iter().copied().find(|&h| x.max_kv_len <= h)
 }
 
+// A local capture only. Never insert this into B1_TIERS: doing so would
+// reset the adaptive yield window and change the proposal policy at 5120.
+pub(super) const LOCAL_VERIFY: i32 = 5120;
+
+pub(super) fn local_verify_horizon(
+    logical: Option<i32>,
+    max_kv_len: i32,
+    ready: bool,
+) -> Option<i32> {
+    if ready && logical == Some(8192) && (1025..=LOCAL_VERIFY).contains(&max_kv_len) {
+        Some(LOCAL_VERIFY)
+    } else {
+        logical
+    }
+}
+
+#[test]
+fn local_capture_does_not_change_adaptive_boundaries() {
+    for (end, physical) in [(1025, 5120), (5119, 5120), (5120, 5120), (5121, 8192)] {
+        assert_eq!(local_verify_horizon(Some(8192), end, true), Some(physical));
+        assert_eq!(local_verify_horizon(Some(8192), end, false), Some(8192));
+        assert_eq!(local_verify_horizon(None, end, true), None);
+    }
+    assert_eq!(local_verify_horizon(Some(1024), 1024, true), Some(1024));
+    assert!(!B1_TIERS.contains(&LOCAL_VERIFY));
+}
+
 /// Shared deterministic resolver used by BOTH the non-blocking IB receiver queue and TP rank
 /// workers so both sides agree on `(base_graph_key, xfer_tokens, is_async_ring)`.
 pub(super) fn resolve_step_graph_and_xfer<FD, FV>(

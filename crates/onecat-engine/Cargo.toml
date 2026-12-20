@@ -38,6 +38,10 @@ pp-c4-target = ["pp-isolated-rows", "onecat-models/pp-c4-target"]
 pp-fair-turns = ["pp-isolated-rows"]
 pp-cold-pipe = ["pp-isolated-rows", "pp-prefill-handoff"]
 pp-mixed-pair = ["pp-cold-pipe", "pp-fair-turns"]
+# One independent sampled verify between the two existing prompt frames.
+pp-mixed-bridge = ["pp-mixed-pair"]
+pp-fast-sample = ["pp-isolated-rows"]
+pp-local-b1 = ["pp-near-verify"]
 pp-agent-cache = ["onecat-plan/pp-agent-cache"]
 pp-near-verify = ["pp-yield-b1", "onecat-models/pp-near-verify"]
 # Only aggregate synthetic calibration requests. This does not sample from q.

@@ -3,7 +3,7 @@
 //! publication: read ACK(n) after submitting n+1, before reserving n+2.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use tracing::info;
@@ -13,7 +13,34 @@ use super::wire::{
     PpStepWire, PpWireFrame, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame,
     write_frame,
 };
-use crate::scheduler::{ContinuousScheduler, ScheduledStep};
+use crate::scheduler::{ContinuousScheduler, ScheduledStep, StepCommitStats};
+use crate::tokenizer::TokenizerDecode;
+
+/// A single ring verify fits between two full-buffer prompt frames. There
+/// are still only two prompt reservations. Neither endpoint may read the
+/// verify reply until the older prompt ACK has been checked. No retry after
+/// submission: the caller aborts the session on any FIFO or worker error.
+pub(crate) struct PromptBridge<'a> {
+    first_end: u32,
+    second: &'a ScheduledStep,
+    wire: Option<PpStepWire>,
+    receipt: Option<(u32, Duration, Instant)>,
+}
+
+impl PromptBridge<'_> {
+    pub(super) fn forward(&mut self, co: &mut PpCoordinator) -> Result<()> {
+        let wire = self
+            .wire
+            .take()
+            .context("prompt successor already issued")?;
+        // PP0 has submitted the verify. Its ring transfer can run while PP1
+        // processes the previous prompt. PP0 now starts the next full frame.
+        let next_end = co.submit_prompt(self.second, wire)?;
+        let waited = co.prompt_ack(self.first_end)?;
+        self.receipt = Some((next_end, waited, Instant::now()));
+        Ok(())
+    }
+}
 
 /// Only submit_prompt tags a single prompt block with its positive end
 /// position. Never advance a full receive into a draft tail or decode step.
@@ -87,15 +114,57 @@ impl PpCoordinator {
         self.stage0_pool.submit_local_step(frame)
     }
 
+    fn prompt_ack(&mut self, expected: u32) -> Result<Duration> {
+        let start = Instant::now();
+        let peer = self.peer_streams.first_mut().context("missing PP1")?;
+        let (tag, reply) = read_frame(peer).context("receiving PP1 prefill ACK")?;
+        check_ack(tag, &reply, expected)?;
+        Ok(start.elapsed())
+    }
+
+    fn mixed_verify(
+        &self,
+        scheduler: &mut ContinuousScheduler,
+        next: &ScheduledStep,
+    ) -> Option<ScheduledStep> {
+        if !cfg!(feature = "pp-mixed-bridge")
+            || !self.can_stream_prompt()
+            || !self.dspark_enabled
+            || !self.spec_dynamic
+            || self.block_size != 16
+            || !self.captured_verify_shapes.contains(&(1, 5))
+            || !self.captured_verify_shapes.contains(&(1, 6))
+        {
+            return None;
+        }
+        scheduler.reserve_pp_bridge(next, |id, slot, pos, tok, blocks| {
+            self.spec_slots.get(slot as usize).is_some_and(|st| {
+                st.owner == Some(id)
+                    && st.prefetched_result.is_none()
+                    && st.prelaunch_seed.is_none()
+                    && st
+                        .pending_drafts
+                        .is_some_and(|(p, t, _)| (p, t) == (pos, tok))
+                    && self.can_prelaunch_seq(slot, pos, 6, &[], blocks)
+            })
+        })
+    }
+
     /// The coordinator is the sole owner of these two ordered FIFOs. On any
     /// error callers abort the PP session, never retry a partially submitted step.
     pub(crate) fn stream_prefill(
         &mut self,
         mut current: ScheduledStep,
         scheduler: &mut ContinuousScheduler,
+        tokenizer: &impl TokenizerDecode,
         wire: impl Fn(&ScheduledStep) -> PpStepWire,
         should_yield: impl Fn() -> bool,
-        mut publish: impl FnMut(&ContinuousScheduler, usize, f64),
+        mut publish: impl FnMut(
+            &ContinuousScheduler,
+            usize,
+            f64,
+            Option<(StepCommitStats, Duration, Duration)>,
+        ),
     ) -> Result<()> {
         ensure!(
             self.can_stream_prompt(),
@@ -112,6 +181,8 @@ impl PpCoordinator {
         let mut tokens = 0usize;
         let mut pp0_wait = 0.0;
         let mut ack_wait = 0.0;
+        let mut bridge_time = Duration::ZERO;
+        let mut bridge_tokens = 0;
         loop {
             // PP0 has retired n's compute and checkpoint writes. A deferred
             // send owns only the egress buffer until the next pack fence;
@@ -134,23 +205,51 @@ impl PpCoordinator {
             };
             // PP0 starts n+1 while PP1 is computing n. Its input size, slot and
             // physical block table come from the scheduler, not synthetic slicing.
+            let mut decoded = None;
             let pending = if let Some(next) = ahead {
-                let id = self.submit_prompt(&next, wire(&next))?;
+                let id = if mixed && let Some(d) = self.mixed_verify(scheduler, &next) {
+                    let step = wire(&d);
+                    ensure!(step.b1_sampling(), "invalid mixed verify row");
+                    let mut bridge = PromptBridge {
+                        first_end: expected,
+                        second: &next,
+                        wire: Some(wire(&next)),
+                        receipt: None,
+                    };
+                    let dispatch = Instant::now();
+                    let out =
+                        self.execute_step_multi(step, true, &d, scheduler, Some(&mut bridge))?;
+                    let (id, waited, ack) = bridge.receipt.context("missing first prompt ACK")?;
+                    ensure!(
+                        self.can_stream_prompt()
+                            && matches!(out.draft_widths.as_slice(), [4 | 5])
+                            && out.accepted_per_seq.len() == 1
+                            && out.logprobs.is_none(),
+                        "unexpected mixed verify result"
+                    );
+                    ack_wait += waited.as_secs_f64();
+                    // Only the exposed tail between replies, not the overlapped
+                    // first prompt, belongs to decode telemetry.
+                    bridge_time = ack.elapsed();
+                    decoded = Some((d, out, dispatch.elapsed()));
+                    id
+                } else {
+                    self.submit_prompt(&next, wire(&next))?
+                };
                 Some((next, id))
             } else {
                 None
             };
-            let t = Instant::now();
-            let peer = self.peer_streams.first_mut().context("missing PP1")?;
-            let (tag, reply) = read_frame(peer).context("receiving PP1 prefill ACK")?;
-            check_ack(tag, &reply, expected)?;
-            ack_wait += t.elapsed().as_secs_f64();
+            if decoded.is_none() {
+                ack_wait += self.prompt_ack(expected)?.as_secs_f64();
+            }
             let n = if let Some((next, _)) = &pending {
                 scheduler.ack_pp_predecessor(&current, next)?
             } else {
                 // Charge a complete drained pair once, never sum overlapped stages.
                 if mixed && !should_yield() {
-                    scheduler.observe_pp_turn(&current, started.elapsed());
+                    scheduler
+                        .observe_pp_turn(&current, started.elapsed().saturating_sub(bridge_time));
                 }
                 // Only a drain may canonicalize KV pages or release the active slot.
                 let (stats, emissions) = scheduler.commit_step_fast(&current, &[]);
@@ -162,13 +261,36 @@ impl PpCoordinator {
                 }
                 stats.prefill_tokens
             };
+            // Publish the independent decoder now, not after PP1 finishes the
+            // second frame. The first ACK has already retired its reservation;
+            // the second prompt's pages and checkpoint stay private until drain.
+            let charged = if decoded.is_some() {
+                bridge_time
+            } else {
+                Duration::ZERO
+            };
+            let verified = decoded.and_then(|(d, out, latency)| {
+                let delivered = scheduler.finish_pp_bridge(
+                    &d,
+                    &out.accepted_per_seq,
+                    &out.draft_widths,
+                    tokenizer,
+                    charged,
+                );
+                if scheduler.active_generated_len(d.seqs[0].seq_id).is_none() {
+                    self.release_finished_slot(d.input.state_slots[0]);
+                }
+                let stats = delivered?;
+                bridge_tokens = stats.decode_tokens;
+                Some((stats, charged, latency))
+            });
             frames += 1;
             tokens += n;
             let now = Instant::now();
-            let elapsed = now.duration_since(last);
+            let elapsed = now.duration_since(last).saturating_sub(charged);
             scheduler.observe_step_timing(false, elapsed.as_micros() as u64);
             scheduler.observe_prefill(n, elapsed.as_secs_f64());
-            publish(scheduler, n, elapsed.as_secs_f64());
+            publish(scheduler, n, elapsed.as_secs_f64(), verified);
             last = now;
             let Some((next, id)) = pending else { break };
             current = next;
@@ -179,6 +301,8 @@ impl PpCoordinator {
             tokens,
             depth = frames.min(2),
             mixed,
+            bridge_tokens,
+            bridge_tail_us = bridge_time.as_micros() as u64,
             wall_s = started.elapsed().as_secs_f64(),
             pp0_wait_s = pp0_wait,
             pp1_ack_wait_s = ack_wait,

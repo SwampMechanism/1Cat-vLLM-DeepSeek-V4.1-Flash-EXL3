@@ -1,10 +1,10 @@
 # DeepSeek V4.1 Flash on 8× V100: routed EXL3, PP2 × TP4
 
-[Kernel walkthrough](1214-kernels.md) · [Build](#rebuild-the-measured-profile) · [Pack and launch](1214-inputs.md) · [Concurrent requests](1214-concurrency.md) · [Single-client measurements](1214-results.md)
+[Kernel walkthrough](1214-kernels.md) · [Build](#rebuild-the-measured-profile) · [Pack and launch](1214-inputs.md) · [Stream latency and matched decode](1214-streaming.md) · [Concurrent requests](1214-concurrency.md) · [Single-client measurements](1214-results.md)
 
 This is an experimental V2 profile for a **specific 1214 derivative**, not a conversion of a dense checkpoint or a general EXL3 loader. Only the **backbone routed experts** use mixed-rate EXL3 MUL1. Keep the other backbone weights, shared path and the separate DSpark5 sidecar in their checkpoint formats. The measured run used FP16 KV, native sparse attention with `index_topk=512`, and dynamic sampled verification. The sampling parameter `top_k=64` is unrelated to the attention budget.
 
-The tested code was developed from `9dd65715389f0fa4dcf8be2f3f204a9fb962ca32`. Do not copy it over a newer DCP implementation. The **whole-model** comparisons below are within this development line, not against upstream, other quantizations or other engines. The earlier operator-only comparison is labelled separately. The tested input averages 2.90 bits per routed weight (codes only), not per model weight. Neither the checkpoint nor any prebuilt artifacts are included.
+The fork started at `9dd65715389f0fa4dcf8be2f3f204a9fb962ca32`. The current port integrates [1CatRT `b5c907b`](https://github.com/1CatAI/1CatRT/commit/b5c907b03fac8e86cfd7f466c75d5e164a747d94) with the 1214 runner. Do not copy this runner over a different DCP implementation. The **whole-model** comparisons below are within this development line, not against upstream, other quantizations or other engines. The earlier operator-only comparison is labelled separately. The tested input averages 2.90 bits per routed weight (codes only), not per model weight. Neither the checkpoint nor any prebuilt artifacts are included.
 
 ## From checkpoint to a serving model
 
@@ -30,11 +30,11 @@ The starting point was a V2 checkout with a DeepSeek runner but **no routed EXL3
 
 ### Markov synchronization limitation
 
-This reference retains the original non-cooperative, persistent Markov grid rendezvous in `csrc/sm70/kernels/spec_decode/v41_markov_5step.cu`. Upstream [#1893](https://github.com/1CatAI/1Cat-vLLM/pull/1893) reports a PP4 failure under concurrent NCCL work and separates scan and reduction using kernel boundaries. That report is not a reproduction on this PP2 deployment. Do not drop the upstream file into this fork: its grouped winners and proposal data are consumed by the verifier. Port both phases with that contract intact, check progress under contention, then requalify proposals, acceptance, rollback and timing. The results here predate that work.
+The ungrouped default build uses the split scan and reduction from upstream [#1893](https://github.com/1CatAI/1CatRT/pull/1893). The **grouped profile below** still uses the [persistent Markov grid](../csrc/sm70/kernels/spec_decode/v41_markov_persistent.cuh) and its non-cooperative rendezvous. The upstream PP4 hang under concurrent NCCL work was not reproduced on this PP2 host. The split path is not a drop-in replacement: it must carry group winners and their proposal masses through both phases. Progress under contention is not established.
 
 ## Rebuild the measured profile
 
-This is the 1CatRT `b5c907b` port (ABI 20316), with [Vision B](1214-vision.md). Historical text builds did not include Vision. Benchmark tables in this guide are historical, not measurements of this port. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
+Use **ABI 20316** for the current G3 profile, including [Vision](1214-vision.md). ABI 20313 and the older tables describe earlier builds. See the [matched M5 → G3 measurements](1214-streaming.md) for results on the port. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
 
 From the repository root, set `OUT` to a new absolute path **outside the checkout**. Populate the Cargo cache once if needed. The subsequent build runs offline. Use the feature and CMake flags below, not a default release.
 
@@ -55,9 +55,10 @@ export CARGO_TARGET_DIR="$OUT/target" ONECAT_SM70_LIB_DIR="$OUT/build"
 export LD_LIBRARY_PATH="$OUT/build:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 feat=onecat-models/mla-compact-prefill,onecat-models/engram-fast-prep,onecat-models/mla-parallel-verify
 feat+=,onecat-engine/pp-prefill-handoff,onecat-engine/pp-sparse-q,onecat-engine/pp-long-paired
-feat+=,onecat-engine/pp-compact-verify,onecat-engine/pp-owner-verify,onecat-engine/pp-graph-profile
+feat+=,onecat-engine/pp-compact-verify,onecat-engine/pp-owner-verify
 feat+=,onecat-engine/pp-stable-overlap,onecat-engine/pp-isolated-rows,onecat-engine/pp-c4-target
 feat+=,onecat-engine/pp-near-verify,onecat-engine/pp-mixed-pair,onecat-engine/pp-agent-cache
+feat+=,onecat-engine/pp-mixed-bridge,onecat-engine/pp-fast-sample,onecat-engine/pp-local-b1
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DONECAT_TARGET_FAST=ON -DONECAT_GRAPH_TIMERS=ON -DONECAT_PROPOSAL_SHADOW=ON \
@@ -72,7 +73,7 @@ cli=$OUT/target/release/onecat
 ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram1214"
 ```
 
-`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. The final line adds sampled verification at 8,192 tokens, fair turns and two-frame mixed prefill, and additional MLA snapshot slots subject to the full KV capacity requirement. Optional diagnostics `onecat-engine/pp-q-profile` and `onecat-engine/pp-c1-timing` are separate builds, not enabled here. These are Cargo features, **not** additional `serve` flags. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
+`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. The final line enables an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. Native graph timer support stays on; the Cargo features `pp-graph-profile`, `pp-q-profile` and `pp-c1-timing` are off. These are Cargo features, **not** additional `serve` flags. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
 
 **For deployment, continue to [prepare the inputs](1214-inputs.md#external-inputs).** A regular workspace build does not create the offline example automatically.
 

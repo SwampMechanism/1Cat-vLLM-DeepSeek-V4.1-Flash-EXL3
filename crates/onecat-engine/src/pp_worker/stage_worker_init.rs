@@ -313,6 +313,7 @@ pub(super) fn stage_rank_init(
         sampled_horizons: &[],
         sampled_k5_horizons: &[],
         short_decode_ready: false,
+        local_verify_ready: false,
         d_out_tokens: tp.check(
             sess.alloc_zeroed(max_out_tokens * 4, stream)
                 .context("allocating PP output tokens"),
@@ -558,6 +559,40 @@ pub(super) fn stage_rank_init(
         if rank == 0 {
             info!(pp_stage=config.pp_stage, ready, horizons=?HORIZONS, "PP short ordinary decode graphs");
         }
+    }
+    // Only the C2 stages below the split can reduce the physical stride
+    // without crossing the 8192-column scoring threshold. PP1 keeps its
+    // normal graph. Require the vote for BOTH widths before switching any.
+    if cfg!(feature = "pp-local-b1")
+        && config.pp_stage == 0
+        && plan.pp_size == 2
+        && bounded
+        && adaptive_b1
+        && !capture_failed
+        && world_size == 4
+        && plan
+            .exl3_partition
+            .as_ref()
+            .is_some_and(|p| !p.ep && p.split == 20)
+        && sampler_bufs.sampled_k5_horizons.contains(&8192)
+    {
+        let h = super::adaptive_verify::LOCAL_VERIFY;
+        let mut ready = true;
+        for k in [DSPARK_VERIFY_K, B1_SHORT_K] {
+            let key = sampled_verify_graph_key(h, k);
+            let prepared = runner.prepare_verify_capture(sess, 1, k, stream);
+            let captured = capture(&mut runner, key, prepared, Some(h), None);
+            runner.end_verify_capture();
+            if !captured? || !tp.all(graph_cache.has(key)) {
+                ready = false;
+                break;
+            }
+        }
+        sampler_bufs.local_verify_ready = ready;
+        info!(
+            pp_stage = config.pp_stage,
+            rank, ready, h, "PP local verify graphs"
+        );
     }
     if rank == 0 && cfg!(feature = "pp-verify-horizons") {
         info!(pp_stage = config.pp_stage, horizons = ?sampler_bufs.sampled_horizons,

@@ -9,7 +9,10 @@ use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 use onecat_models::{DeepseekV41Rank, ModelRunner};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
-use onecat_ops::{Comm, DeviceMutPtr, OnecatSampleDesc, Session, stream_sync};
+use onecat_ops::{
+    Comm, DeviceMutPtr, Event, OnecatSampleDesc, OnecatStream, Session, stream_sync,
+    stream_wait_event,
+};
 
 use crate::request::TokenLogprobInfo;
 
@@ -24,8 +27,83 @@ use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
     expand_row_temperatures, pack_pp_bias_csr, pack_pp_bitmask_batch,
 };
-use super::stage_worker::StageSamplerBufs;
-use super::wire::{PpStepWire, pad_slice};
+use super::stage_worker::{PinnedI32Buf, StageSamplerBufs};
+use super::wire::{PpStepWire, PpWireFrame, pad_slice};
+
+pub(super) fn can_stage_sample(frame: &PpWireFrame, pinned_len: usize) -> bool {
+    let step = &frame.step;
+    // b1_trial also checks the sampling policy, masks, bias, penalties and logprobs.
+    cfg!(all(
+        feature = "pp-fast-sample",
+        not(feature = "pp-proposal-shadow")
+    )) && frame.b1_trial()
+        && step.penalty_csr.is_none()
+        && step.seeds.len() == 1
+        && step.top_ps.len() == 1
+        && step.min_ps.len() == 1
+        && matches!(step.input.max_q_len, 5 | 6)
+        && step.input.token_ids.len() == step.input.max_q_len as usize
+        && pinned_len > step.input.token_ids.len()
+}
+
+pub(super) fn stage_sample(
+    sess: &Session,
+    world_size: usize,
+    step: &PpStepWire,
+    stream: OnecatStream,
+) -> Result<()> {
+    with_sparse_state(|guard| {
+        let k = step.input.token_ids.len();
+        let st = StageSparseState::ensure(guard, sess, world_size, 1, k, 0, 0, 0, 0)?;
+        h2d(st.d_draft_tokens, &step.input.token_ids, stream)?;
+        // Use frame-owned singletons, not temporary padded vectors. The
+        // worker retains the frame through the readback fence.
+        h2d(st.d_seq[B_TEMP], &step.temperatures, stream)?;
+        h2d(st.d_seeds, &step.seeds, stream)?;
+        h2d(st.d_seq[B_TOPP], &step.top_ps, stream)?;
+        h2d(st.d_seq[B_TOPK], &step.top_ks, stream)?;
+        h2d(st.d_seq[B_MINP], &step.min_ps, stream)
+    })
+}
+
+pub(super) struct StagedSample<'a> {
+    pub(super) ctx_count: usize,
+    pub(super) pinned: &'a mut PinnedI32Buf,
+    pub(super) verify_done: &'a Event,
+    pub(super) ready: &'a Event,
+}
+
+impl StagedSample<'_> {
+    fn readback(
+        self,
+        st: &StageSparseState,
+        sess: &Session,
+        runner: &DeepseekV41Rank,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        // B1: one count followed by all K token positions. Commit uses only the
+        // staged context rows, not the rejection outputs or the host decision.
+        let (counts, tokens) = self.pinned.as_mut_slice()[..=self.ctx_count].split_at_mut(1);
+        self.verify_done.record(stream)?;
+        runner.dspark_launch_staged_ctx_commit(sess, self.ctx_count, stream)?;
+        let copy = sess.copy_stream();
+        stream_wait_event(copy, self.verify_done)?;
+        let transfer = (|| -> Result<()> {
+            d2h(counts, st.d_seq[B_ACNT], copy)?;
+            d2h(tokens, st.d_acc_tokens, copy)?;
+            self.ready.record(copy)?;
+            self.ready.sync()?;
+            Ok(())
+        })();
+        if let Err(error) = transfer {
+            // Even if the second copy or the event failed, retire the first DMA
+            // before releasing the pinned slice and the TLS device storage.
+            let _ = stream_sync(copy);
+            return Err(error);
+        }
+        Ok((counts.to_vec(), tokens.to_vec()))
+    }
+}
 
 pub(super) type VerifySampleOut = (Vec<i32>, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
 
@@ -42,6 +120,7 @@ pub(super) fn run_verify6_sparse_rejection(
     stream: onecat_ops::OnecatStream,
     proposal: Option<&onecat_ops::DeviceBuffer>,
     logit_row_offset: usize,
+    staged: Option<StagedSample<'_>>,
     #[cfg(feature = "pp-proposal-shadow")] proposals: &mut super::proposal_shadow::Shadow,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
@@ -51,27 +130,38 @@ pub(super) fn run_verify6_sparse_rejection(
     let want_lp = step.requests_logprobs();
     let max_top_lp = step.max_top_logprobs();
     let total_verify = b * vk;
-    let temps = pad_slice(&step.temperatures, b, 0.0);
+    let temps = staged
+        .is_none()
+        .then(|| pad_slice(&step.temperatures, b, 0.0));
     let bias_csr = pack_pp_bias_csr(&step.logit_bias, b);
     let packed_masks = pack_pp_bitmask_batch(&step.token_mask_bitmasks, b, vk, vocab_size as usize);
     with_sparse_state(|guard| {
         let csr = build_step_csr(guard, step, b);
-        let st = StageSparseState::ensure(
-            guard,
-            sess,
-            world_size,
-            b,
-            total_verify,
-            csr.ids.len(),
-            bias_csr.ids.len(),
-            packed_masks.num_masked_rows,
-            packed_masks.bitmask_words,
-        )?;
-        h2d(
-            st.d_draft_tokens,
-            &step.input.token_ids[..total_verify],
-            stream,
-        )?;
+        let st = if staged.is_some() {
+            // No intervening sampler runs on this rank thread. Slot resets only
+            // touch history; never replace the pool containing the staged inputs.
+            guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing staged sampler"))?
+        } else {
+            let st = StageSparseState::ensure(
+                guard,
+                sess,
+                world_size,
+                b,
+                total_verify,
+                csr.ids.len(),
+                bias_csr.ids.len(),
+                packed_masks.num_masked_rows,
+                packed_masks.bitmask_words,
+            )?;
+            h2d(
+                st.d_draft_tokens,
+                &step.input.token_ids[..total_verify],
+                stream,
+            )?;
+            st
+        };
         let mut logits = runner.logits_ptr();
         if logit_row_offset != 0 {
             anyhow::ensure!(
@@ -95,7 +185,7 @@ pub(super) fn run_verify6_sparse_rejection(
             logits,
             sharded,
             step,
-            &temps,
+            temps.as_deref(),
             &csr,
             &bias_csr,
             &packed_masks,
@@ -108,7 +198,9 @@ pub(super) fn run_verify6_sparse_rejection(
         let tp_size = if sharded { world_size as i32 } else { 1 };
         let emit_lp = rank == 0 && want_lp && total_verify > 0;
         if sharded || rank == 0 {
-            st.upload_filter_params(step, b, stream)?;
+            if staged.is_none() {
+                st.upload_filter_params(step, b, stream)?;
+            }
             let desc = OnecatSpecRejectionTopkDesc {
                 gathered_packed: gathered,
                 draft_tokens: st.d_draft_tokens as *const i32,
@@ -174,7 +266,8 @@ pub(super) fn run_verify6_sparse_rejection(
             Vec::new()
         };
         if emit_lp && max_top_lp > 0 {
-            let row_temps = expand_row_temperatures(&temps, vk);
+            let row_temps =
+                expand_row_temperatures(temps.as_deref().unwrap_or(&step.temperatures), vk);
             h2d(st.d_spec_row_temps, &row_temps, stream)?;
             let row_seeds: Vec<_> = step
                 .seeds
@@ -208,14 +301,31 @@ pub(super) fn run_verify6_sparse_rejection(
             && world_size == 4
             && b == 1
             && proposals.enqueue(runner, vk, gathered, stream)?;
-        let mut counts = vec![0i32; b];
-        let mut tokens = vec![0i32; total_verify];
-        d2h(&mut counts, st.d_seq[B_ACNT] as *const c_void, stream)?;
-        d2h(&mut tokens, st.d_acc_tokens as *const c_void, stream)?;
-        if emit_lp {
-            d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
-        }
-        stream_sync(stream)?;
+        let (mut counts, tokens) = if let Some(staged) = staged {
+            let result = staged.readback(st, sess, runner, stream)?;
+            if rank == 0 {
+                use std::sync::atomic::{AtomicU8, Ordering};
+                static SEEN: AtomicU8 = AtomicU8::new(0);
+                let sparse = proposal.is_some();
+                let bit = 1 << (2 * (vk - 5) + usize::from(sparse));
+                if SEEN.load(Ordering::Relaxed) & bit == 0
+                    && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+                {
+                    tracing::info!(vk, sparse, "PP staged sampled readback completed");
+                }
+            }
+            result
+        } else {
+            let mut counts = vec![0i32; b];
+            let mut tokens = vec![0i32; total_verify];
+            d2h(&mut counts, st.d_seq[B_ACNT], stream)?;
+            d2h(&mut tokens, st.d_acc_tokens, stream)?;
+            if emit_lp {
+                d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
+            }
+            stream_sync(stream)?;
+            (counts, tokens)
+        };
         anyhow::ensure!(
             proposal.is_none() || (counts.len() == 1 && (1..=vk as i32).contains(&counts[0])),
             "invalid sparse q result"
@@ -286,7 +396,7 @@ pub(super) fn run_standard_sample(
             runner.logits_ptr(),
             sharded,
             step,
-            &temps,
+            Some(&temps),
             &csr,
             &bias_csr,
             &packed_masks,
@@ -402,4 +512,32 @@ pub(super) fn run_standard_sample(
         }
         Ok(Vec::new())
     })
+}
+
+#[cfg(all(test, feature = "pp-sparse-q"))]
+#[test]
+fn staged_sample_requires_plain_trial_and_space_for_count() {
+    use crate::pp_worker::pipeline_tests::pipeline_b1_tests::sparse_frame;
+
+    let enabled = cfg!(feature = "pp-fast-sample") && !cfg!(feature = "pp-proposal-shadow");
+    for k in [5, 6] {
+        let mut f = sparse_frame(k, 512);
+        let capacity = k as usize + 1;
+        assert_eq!(can_stage_sample(&f, capacity), enabled);
+        assert!(!can_stage_sample(&f, capacity - 1));
+        f.proposal_q.clear();
+        assert_eq!(can_stage_sample(&f, capacity), enabled);
+        f.step.min_ps.clear();
+        assert!(!can_stage_sample(&f, capacity));
+        f.step.min_ps.push(0.0);
+        f.step.penalty_csr = Some(Default::default());
+        assert!(!can_stage_sample(&f, capacity));
+        f.step.penalty_csr = None;
+        f.step.want_logprobs = vec![true];
+        assert!(!can_stage_sample(&f, capacity));
+        f.step.want_logprobs.clear();
+        f.micro_batch_id = super::paired_rows::PAIR_ID;
+        assert!(!can_stage_sample(&f, capacity));
+    }
+    assert!(!can_stage_sample(&sparse_frame(4, 512), 7));
 }

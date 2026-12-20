@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::sampled_score_stride;
 
+#[cfg(feature = "pp-near-verify")]
+#[test]
+fn local_verify_stripe_keeps_scalar_score_and_vector_reduction() {
+    for rows in [5, 6] {
+        for n in [5120 / 2, 8192 / 2] {
+            let stride = sampled_score_stride(n, rows);
+            assert_eq!(stride, n);
+            assert!(stride < 8192);
+            assert_eq!((rows * stride) % 16, 0);
+            assert!(rows * stride <= 4 * 6 * 80 * 256);
+        }
+    }
+}
+
 #[test]
 fn short_graph_stride_preserves_reduction_and_fits_pages() {
     for rows in [1, 5, 6] {

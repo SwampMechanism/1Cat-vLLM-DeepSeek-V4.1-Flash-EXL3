@@ -2,6 +2,14 @@
 
 ## DeepSeek V4.1 Flash EXL3 on Volta
 
+### 2026-12-20 · Streaming latency (G3)
+
+- Interleave one eligible DSpark verification with two PP2 prompt chunks. Retire replies in FIFO order, keep the second reservation live through cancellation and charge overlapping work once.
+- Stage single-request sampling before PP1 waits for activations. Let PP0 use a shorter local graph without changing the logical K5/K6 decision. Enable TCP_NODELAY on accepted connections.
+- [Matched streaming measurements](docs/1214-streaming.md): the worst gap in ten mixed pairs fell from 942 to 632 ms. More gaps exceeded 250 ms. Single-request decode throughput was essentially unchanged. Use the [G3 build features](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile) on both stages.
+
+### 2026-12-20 · 1CatRT port (M5)
+
 - Port the [original fork changes through `d32c64a`](CHANGELOG.1214.md#deepseek-v41-flash-exl3-on-volta) to 1CatRT `b5c907b`. Native and Rust ABI **20316** includes the upstream 20303 descriptors, coordinated replication for weight loading and a build capability check for grouped proposals. Never mix CLI, PP stages or native libraries across builds.
 - Carry over prompt turns, paired mixed prefill, capacity-bounded MLA window reuse, and optional `pp-q-profile` / `pp-c1-timing` counters. Use agent-specific checkpoint retention with upstream restore pinning and prefer reclaiming detached KV tails under pressure. Other caches keep the upstream state-cost policy.
 - For the MXFP4 drafter's 576-channel top-3 path, reduce W2 in route order rather than warp arrival order. The packed format and target EXL3 kernel are unchanged.

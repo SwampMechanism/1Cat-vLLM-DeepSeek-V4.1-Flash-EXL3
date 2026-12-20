@@ -388,6 +388,9 @@ async fn serve_listener(listener: TcpListener, app: Router, ops: Arc<OpsState>) 
     // reference). Probing the weak handle after a normal SIGTERM would look fatal.
     let (failed, mut failure) = tokio::sync::oneshot::channel();
     axum::serve(listener, app)
+        // SSE writes are small; don't hold the next token behind a delayed
+        // ACK for the previous burst. This does not change event framing.
+        .tcp_nodelay(true)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = shutdown_signal_with_drain(Arc::clone(&ops)) => {}

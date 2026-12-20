@@ -32,6 +32,7 @@ impl PpCoordinator {
         allow_dspark: bool,
         scheduled: &crate::scheduler::ScheduledStep,
         scheduler: &crate::scheduler::ContinuousScheduler,
+        bridge: Option<&mut super::stream_prefill::PromptBridge<'_>>,
     ) -> Result<PpStepResult> {
         #[cfg(feature = "pp-c1-timing")]
         self.c1.enter(
@@ -425,6 +426,13 @@ impl PpCoordinator {
             }
 
             pipe.flush(self)?;
+            if let Some(between) = bridge {
+                anyhow::ensure!(
+                    isolated && b == 1 && running_mbs.len() == 1,
+                    "mixed prompt bridge lost its single verify"
+                );
+                between.forward(self)?;
+            }
             if !running_mbs.is_empty() {
                 // Keep all PP stages continuously saturated when `2..=pp_size` micro-batches are
                 // active and no plain subset interrupts the pipeline.

@@ -54,6 +54,7 @@ pub(super) fn run(
             stream,
             Some(&sb.group_draft.q),
             i * k,
+            None,
             #[cfg(feature = "pp-proposal-shadow")]
             &mut sb.proposals,
         )?;

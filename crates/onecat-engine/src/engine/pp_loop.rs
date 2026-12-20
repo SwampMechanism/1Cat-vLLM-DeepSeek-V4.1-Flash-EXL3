@@ -237,13 +237,35 @@ pub(super) fn pp_coordinator_loop(
             let result = pp_coord.stream_prefill(
                 scheduled,
                 &mut scheduler,
+                &tokenizer,
                 |step| make_wire(step).0,
                 || {
                     shared.shutdown.load(Ordering::Acquire)
                         || shared.has_incoming.load(Ordering::Acquire)
                         || shared.has_control.load(Ordering::Acquire)
                 },
-                |sched, tokens, seconds| {
+                |sched, tokens, seconds, verified| {
+                    if let Some((cs, tail, latency)) = verified {
+                        // The exposed tail is for non-overlapping accounting,
+                        // not throughput: delivery waited for the full reply.
+                        if !latency.is_zero() && cs.decode_tokens > 0 {
+                            last_decode_tps = cs.decode_tokens as f64 / latency.as_secs_f64();
+                        }
+                        total_completion_tokens += cs.decode_tokens as u64;
+                        mtp_rounds += cs.mtp_rounds as u64;
+                        mtp_accepted_tokens += cs.mtp_accepted_tokens as u64;
+                        spec_telemetry.record_spec_batch(
+                            cs.mtp_rounds,
+                            cs.mtp_draft_proposed,
+                            cs.mtp_rounds,
+                            cs.mtp_draft_proposed,
+                            cs.mtp_draft_accepted,
+                            cs.mtp_draft_delivered,
+                            cs.mtp_verified_tokens,
+                            cs.mtp_accepted_tokens,
+                            tail.as_micros() as u64,
+                        );
+                    }
                     total_prompt_tokens += tokens as u64;
                     if seconds > 0.0 {
                         last_prefill_tps = tokens as f64 / seconds;
@@ -268,6 +290,7 @@ pub(super) fn pp_coordinator_loop(
                 failed = true;
                 break;
             }
+            flush_newly_held_prefills(&mut scheduler, &pp_coord);
             continue;
         }
 
@@ -277,7 +300,7 @@ pub(super) fn pp_coordinator_loop(
             accepted_per_seq,
             logprobs,
             draft_widths,
-        } = match pp_coord.execute_step_multi(wire, allow_dspark, &scheduled, &scheduler) {
+        } = match pp_coord.execute_step_multi(wire, allow_dspark, &scheduled, &scheduler, None) {
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
