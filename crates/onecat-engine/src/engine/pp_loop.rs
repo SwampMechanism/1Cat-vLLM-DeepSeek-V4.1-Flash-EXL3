@@ -5,19 +5,21 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
 use crate::scheduler::{ContinuousScheduler, ScheduledStep, ScheduledWork};
+use crate::tokenizer::OnecatTokenizer;
 
+use super::pd_api::{flush_newly_held_prefills, handle_pp_control_cmd};
 use super::single_node_control::CoordinatorExitGuard;
+use super::types::take_control_cmd;
 use super::{SharedState, update_stats};
 
 pub(super) fn pp_coordinator_loop(
     mut scheduler: ContinuousScheduler,
     shared: Arc<SharedState>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<OnecatTokenizer>,
     mut pp_coord: PpCoordinator,
     captured_buckets: Vec<usize>,
     graph_max_kv_len: i32,
@@ -35,9 +37,15 @@ pub(super) fn pp_coordinator_loop(
     let mut spec_telemetry = super::telemetry::SpecTelemetryStats::default();
 
     loop {
+        while let Some(cmd) = take_control_cmd(&shared) {
+            handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
+        }
         {
             let mut inc = shared.incoming.lock();
-            if inc.is_empty() && !scheduler.has_work() {
+            if inc.is_empty()
+                && !scheduler.has_work()
+                && !shared.has_control.load(Ordering::Acquire)
+            {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -63,6 +71,9 @@ pub(super) fn pp_coordinator_loop(
             if scheduler.running_count() == 0 && scheduler.waiting_count() > 0 {
                 let _ = scheduler.reject_unadmittable_waiting();
             }
+            for slot in scheduler.take_released_gdn_slots() {
+                pp_coord.release_finished_slot(slot);
+            }
             update_stats(
                 &shared,
                 &scheduler,
@@ -79,12 +90,17 @@ pub(super) fn pp_coordinator_loop(
             continue;
         };
 
-        let ScheduledWork::Standard(scheduled) = work else {
+        let ScheduledWork::Standard(mut scheduled) = work else {
             error!("MTP round scheduled unexpectedly on PP coordinator");
             failed = true;
             break;
         };
 
+        // Release speculative histories before slot reuse, including when a
+        // cancellation and a new admission happen in the same scheduling turn.
+        for slot in scheduled.released_gdn_slots.drain(..) {
+            pp_coord.release_finished_slot(slot);
+        }
         let make_wire = |scheduled: &ScheduledStep| {
             let graph_bucket = if scheduled.input.is_pure_decode
                 && scheduled.input.max_kv_len <= graph_max_kv_len
@@ -225,6 +241,7 @@ pub(super) fn pp_coordinator_loop(
                 || {
                     shared.shutdown.load(Ordering::Acquire)
                         || shared.has_incoming.load(Ordering::Acquire)
+                        || shared.has_control.load(Ordering::Acquire)
                 },
                 |sched, tokens, seconds| {
                     total_prompt_tokens += tokens as u64;
@@ -268,12 +285,16 @@ pub(super) fn pp_coordinator_loop(
                 break;
             }
         };
-        let step_s = t_step.elapsed().as_secs_f64();
+        let elapsed = t_step.elapsed();
+        let step_s = elapsed.as_secs_f64();
+        if cfg!(feature = "pp-fair-turns") && pp_coord.is_two_stage() {
+            scheduler.observe_pp_turn(&scheduled, elapsed);
+        }
 
         let is_dspark_round = draft_widths.iter().any(|&width| width > 0);
         let has_multi_token = is_dspark_round || accepted_per_seq.iter().any(|v| v.len() > 1);
         let commit_stats = if scheduled.input.is_pure_decode && has_multi_token {
-            let cs = scheduler.commit_pp_spec_step(
+            let cs = scheduler.commit_pp_spec_step_with_widths(
                 &scheduled,
                 &accepted_per_seq,
                 &draft_widths,
@@ -336,6 +357,7 @@ pub(super) fn pp_coordinator_loop(
             }
             cs
         };
+        flush_newly_held_prefills(&mut scheduler, &pp_coord);
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             if scheduler.active_generated_len(meta.seq_id).is_none()
                 && let Some(&slot) = scheduled.input.state_slots.get(i)
@@ -347,7 +369,12 @@ pub(super) fn pp_coordinator_loop(
         total_prompt_tokens += commit_stats.prefill_tokens as u64;
         total_completion_tokens += commit_stats.decode_tokens as u64;
         if step_s > 0.0 {
+            scheduler.observe_step_timing(
+                scheduled.input.is_pure_decode,
+                (step_s * 1e6).round() as u64,
+            );
             if commit_stats.prefill_tokens > 0 {
+                scheduler.observe_prefill(commit_stats.prefill_tokens, step_s);
                 last_prefill_tps = commit_stats.prefill_tokens as f64 / step_s;
             }
             if commit_stats.decode_tokens > 0 {

@@ -14,8 +14,8 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
     OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeExl3ForwardDesc,
-    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
-    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
+    OnecatMoeMxfp4LatentDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
+    OnecatMoeNvfp4SoftcapDesc, OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
 };
 
 // ============================================================================
@@ -298,6 +298,15 @@ pub fn moe_mxfp4_qpn_forward_overlap_fp32(
 #[inline]
 pub fn moe_exl3_forward_fp32(desc: &OnecatMoeExl3ForwardDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_exl3_forward_fp32(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_mxfp4_qpn_latent_forward(
+    desc: &OnecatMoeMxfp4LatentDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_mxfp4_qpn_latent_forward(desc, stream) })?;
     Ok(())
 }
 

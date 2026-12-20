@@ -44,23 +44,32 @@ fn collect_stream(
     events.extend(parser.finish_with_stop(finish, matched_stop));
 
     let mut content = String::new();
-    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut calls: Vec<(String, String, bool)> = Vec::new();
     for ev in events {
         match ev {
             ParsedEvent::Content(c) => content.push_str(&c),
             ParsedEvent::ToolStart { index, name, .. } => {
                 while calls.len() <= index {
-                    calls.push((String::new(), String::new()));
+                    calls.push((String::new(), String::new(), false));
                 }
                 calls[index].0 = name;
             }
             ParsedEvent::ToolArgsDelta { index, delta } => {
                 calls[index].1.push_str(&delta);
             }
-            ParsedEvent::Reasoning(_) | ParsedEvent::ToolComplete { .. } => {}
+            ParsedEvent::ToolComplete { index } => {
+                if let Some(slot) = calls.get_mut(index) {
+                    slot.2 = true;
+                }
+            }
+            ParsedEvent::Reasoning(_) => {}
         }
     }
-    (content, calls, parser.had_truncated_tool_call())
+    let completed = calls
+        .into_iter()
+        .filter_map(|(n, a, done)| done.then_some((n, a)))
+        .collect();
+    (content, completed, parser.had_truncated_tool_call())
 }
 
 #[test]
@@ -613,9 +622,12 @@ fn rsi_0033_qwen4_disabled_thinking_strips_orphan_leading_close_tag_with_api_par
         .filter_map(Value::as_i64)
         .collect();
     assert_eq!(all_token_ids, vec![248_069, 762, 25_365, 12, 17, 248_046]);
-    let last = chunks.last().expect("final chunk");
-    assert_eq!(last["choices"][0]["finish_reason"], "stop");
-    assert_eq!(last["usage"]["completion_tokens"], 6);
+    let finish_chunk = &chunks[chunks.len() - 2];
+    assert_eq!(finish_chunk["choices"][0]["finish_reason"], "stop");
+    assert!(finish_chunk["usage"].is_null());
+    let usage_chunk = chunks.last().expect("standalone usage chunk");
+    assert_eq!(usage_chunk["choices"], serde_json::json!([]));
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 6);
 
     // 2. Non-streaming `parse_complete` matches exact streamed content with `reasoning == None`.
     let non_stream = parse_complete(ParserFamily::Qwen4, "</think>RETRY-2", false, false, false);

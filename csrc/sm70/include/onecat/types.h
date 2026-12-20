@@ -22,7 +22,10 @@ extern "C" {
 // 20312: add no-launch TP4 MLA owner validation; no layout change.
 // 20313: sampled TP4 consumer admits H=98304. Earlier libraries reject
 // that collective after the stage-wide vote; require a matched pair.
-#define ONECAT_ABI_VERSION 20313u
+// 20314: 1CatRT 2.0.0 plus PP2 MLA history/window, EXL3 and sparse proposals.
+// 20315: upstream 20303 descriptors and APIs (including Mistral) plus PP2 extensions.
+// 20316: coordinated weight replication and grouped proposal capability query.
+#define ONECAT_ABI_VERSION 20316u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -80,7 +83,8 @@ typedef enum OnecatKvCodec {
   ONECAT_KV_FP16 = 0,
   ONECAT_KV_INT8_PER_TOKEN_HEAD = 1,
   ONECAT_KV_FP8_E4M3 = 2,
-  ONECAT_KV_NVFP4_PLANAR = 3
+  ONECAT_KV_NVFP4_PLANAR = 3,
+  ONECAT_KV_TQ4_NC = 4
 } OnecatKvCodec;
 
 typedef enum OnecatQuantLayout {
@@ -100,7 +104,8 @@ typedef enum OnecatQuantLayout {
 
 typedef enum OnecatMoeActivation {
   ONECAT_MOE_ACT_SWIGLU = 0,
-  ONECAT_MOE_ACT_GEGLU = 1
+  ONECAT_MOE_ACT_GEGLU = 1,
+  ONECAT_MOE_ACT_CLAMPED_RELU2 = 2
 } OnecatMoeActivation;
 
 typedef struct OnecatDeviceInfo {

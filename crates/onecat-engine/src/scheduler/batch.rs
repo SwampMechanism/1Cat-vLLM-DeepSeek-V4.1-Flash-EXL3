@@ -7,35 +7,13 @@ use std::time::Instant;
 use onecat_models::{StepInput, VisionStepInput};
 use tracing::warn;
 
-use crate::request::{FinishReason, SamplingParams, TokenMaskProvider, TokenOutput};
+use crate::request::{FinishReason, SamplingParams, TokenOutput};
 
+use super::pd_handoff::{ForcedSingleTokenMask, take_pd_decode_engram_seed};
 use super::{
     ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, WaitingRequest, pack_block_tables,
     vision_prefix,
 };
-
-/// Single-token deterministic bitmask used during Jump-Forward multi-token ingest so the GPU
-/// samples exact `forced.last()` at the final position (keeping MTP/DFlash2 sync bit-exact).
-struct ForcedSingleTokenMask(i32);
-
-impl TokenMaskProvider for ForcedSingleTokenMask {
-    fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
-        let mut mask = vec![0u8; vocab_size];
-        if self.0 >= 0 && (self.0 as usize) < vocab_size {
-            mask[self.0 as usize] = 1;
-        }
-        Some(mask)
-    }
-
-    fn allowed_token_bitmask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u32>> {
-        let mut bits = vec![0u32; vocab_size.div_ceil(32)];
-        if self.0 >= 0 && (self.0 as usize) < vocab_size {
-            let idx = self.0 as usize;
-            bits[idx >> 5] |= 1u32 << (idx & 31);
-        }
-        Some(bits)
-    }
-}
 
 impl ContinuousScheduler {
     pub(super) fn build_prefill_step(&mut self, budget: usize) -> Option<ScheduledStep> {
@@ -47,11 +25,8 @@ impl ContinuousScheduler {
     pub(super) fn build_prefill_from(
         &mut self,
         budget: usize,
-        single_start: Option<usize>,
+        continuation: Option<(usize, usize)>,
     ) -> Option<ScheduledStep> {
-        if single_start.is_some() && self.running.len() != 1 {
-            return None;
-        }
         let mut token_ids = Vec::new();
         let mut positions = Vec::new();
         let mut slot_mapping = Vec::new();
@@ -81,22 +56,28 @@ impl ContinuousScheduler {
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
-
-        // Scan past decoders and KV-blocked rows. Stop only after reserving a real chunk.
-        let isolated = self.isolated_pp_prefill();
-        let first = if isolated {
-            self.pp_prefill_cursor.min(self.running.len())
-        } else {
-            0
+        // A rolling successor is only for the same admitted owner. Other
+        // rows cannot consume this reservation, even after cursor rotation.
+        let (prefill_order, tail_reserve) = match continuation {
+            Some((owner, end)) => {
+                let seq = self.running.get(owner)?;
+                if !seq.is_prefilling() || seq.kv_len != end {
+                    return None;
+                }
+                (vec![owner], 0)
+            }
+            None => self.prefill_order_and_reserve(budget),
         };
-        for idx in (first..self.running.len()).chain(0..first) {
-            if !self.running[idx].is_prefilling() || remaining_budget == 0 {
-                continue;
+        for idx in prefill_order {
+            if remaining_budget == 0 {
+                break;
             }
             let seq_id = self.running[idx].req.id;
-            let start = single_start.unwrap_or(self.running[idx].prompt_processed);
+            let start = continuation.map_or(self.running[idx].prompt_processed, |(_, end)| end);
             let prompt_len = self.running[idx].req.prompt_tokens.len();
-            let left = prompt_len.checked_sub(start)?;
+            let left = prompt_len
+                .saturating_sub(start)
+                .saturating_sub(tail_reserve);
             let chunk = self.choose_prefill_chunk(idx, start, left, remaining_budget);
             if chunk == 0 || !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
@@ -109,15 +90,15 @@ impl ContinuousScheduler {
 
             let end = start + chunk;
             let produces_output = end == prompt_len;
-            let generated_prefix = if produces_output && self.running[idx].req.token_mask.is_some()
-            {
-                self.detok_states
-                    .get(&seq_id)
-                    .map(|d| d.decoded_text.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let generated_prefix =
+                if produces_output && let Some(mask) = &self.running[idx].req.token_mask {
+                    self.detok_states
+                        .get(&seq_id)
+                        .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
             {
                 let seq = &mut self.running[idx];
                 let seq_step_base = token_ids.len();
@@ -235,6 +216,7 @@ impl ContinuousScheduler {
                     generated_prefix,
                     jump_forward_tokens: Vec::new(),
                     cancel: seq.req.cancel.clone(),
+                    needs_penalty_seed: false,
                 });
             }
 
@@ -242,7 +224,7 @@ impl ContinuousScheduler {
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);
-            if isolated {
+            if self.isolated_pp_prefill() {
                 self.pp_prefill_cursor = idx + 1;
                 break;
             }
@@ -252,9 +234,7 @@ impl ContinuousScheduler {
             return None;
         }
 
-        // Intermediate prefill chunks where no sequence finishes its prompt never emit a token;
-        // leaving `logit_token_indices` empty lets rank workers skip the FP16 LM head, argmax /
-        // sampling, D2H readback, and the redundant mid-chunk `stream_sync`.
+        // Intermediate prefill chunks emit no token; skip LM head, sampling, and mid-chunk sync.
         if seqs.iter().all(|s| !s.produces_output) {
             logit_token_indices.clear();
         }
@@ -347,7 +327,7 @@ impl ContinuousScheduler {
             let decoded_prefix = self
                 .detok_states
                 .get(&seq.req.id)
-                .map(|d| d.decoded_text.as_str())
+                .map(|d| d.mask_prefix(mask.as_ref()))
                 .unwrap_or("");
             let raw = mask.forced_tokens(decoded_prefix, self.vocab_size);
             if raw.len() < 2 {
@@ -472,6 +452,7 @@ impl ContinuousScheduler {
                     seed: seq.req.sampling.seed,
                     logprobs: seq.req.sampling.logprobs,
                     top_logprobs: seq.req.sampling.top_logprobs,
+                    session_id: seq.req.sampling.session_id,
                     ..SamplingParams::default()
                 };
                 seqs.push(ScheduledSeqMeta {
@@ -488,6 +469,7 @@ impl ContinuousScheduler {
                     generated_prefix: String::new(),
                     jump_forward_tokens: forced,
                     cancel: seq.req.cancel.clone(),
+                    needs_penalty_seed: false,
                 });
             }
 
@@ -557,7 +539,8 @@ impl ContinuousScheduler {
         if idx >= self.running.len() {
             return;
         }
-        let victim = self.running.remove(idx);
+        let victim = self.remove_running(idx);
+        self.policy.record_preemption();
         warn!(
             seq_id = victim.req.id,
             "KV pressure: preempting sequence back to waiting queue"
@@ -589,7 +572,7 @@ impl ContinuousScheduler {
         if idx >= self.running.len() {
             return;
         }
-        let victim = self.running.remove(idx);
+        let victim = self.remove_running(idx);
         let seq_id = victim.req.id;
         warn!(
             seq_id,
@@ -621,6 +604,7 @@ impl ContinuousScheduler {
             completion_tokens: victim.generated_tokens.len(),
             logprob_info: None,
             matched_stop: None,
+            telemetry: None,
         });
     }
 
@@ -659,10 +643,11 @@ impl ContinuousScheduler {
         let mut query_start_loc = Vec::with_capacity(num_seqs + 1);
         let mut state_slots = Vec::with_capacity(num_seqs);
         let mut logit_token_indices = Vec::with_capacity(num_seqs);
+        let mut engram_prefix_seeds = Vec::with_capacity(num_seqs);
+        let mut has_engram_seed = false;
         let mut rope_pos_deltas = Vec::with_capacity(num_seqs);
         let mut has_rope_delta = false;
         let mut seqs = Vec::with_capacity(num_seqs);
-        let mut block_tables_tmp: Vec<Vec<i32>> = Vec::with_capacity(num_seqs);
 
         query_start_loc.push(0);
         let mut max_kv_len = 0i32;
@@ -675,10 +660,10 @@ impl ContinuousScheduler {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let generated_prefix = if self.running[idx].req.token_mask.is_some() {
+            let generated_prefix = if let Some(mask) = &self.running[idx].req.token_mask {
                 self.detok_states
                     .get(&seq_id)
-                    .map(|d| d.decoded_text.clone())
+                    .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -715,6 +700,12 @@ impl ContinuousScheduler {
                 state_slots.push(seq.gdn_slot);
                 max_kv_len = max_kv_len.max(total_kv);
 
+                let (seed3, seed_active) = take_pd_decode_engram_seed(seq, pos);
+                has_engram_seed |= seed_active;
+                engram_prefix_seeds.push(seed3);
+                let needs_penalty_seed = seq.needs_penalty_seed;
+                seq.needs_penalty_seed = false;
+
                 seqs.push(ScheduledSeqMeta {
                     seq_id,
                     seed: crate::engine::sampler::derive_seq_seed(
@@ -729,12 +720,13 @@ impl ContinuousScheduler {
                     generated_prefix,
                     jump_forward_tokens: Vec::new(),
                     cancel: seq.req.cancel.clone(),
+                    needs_penalty_seed,
                 });
             }
 
-            let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
-            max_blocks = max_blocks.max(bt.len());
-            block_tables_tmp.push(bt);
+            if let Some(bt) = self.kv_pool.block_table(seq_id) {
+                max_blocks = max_blocks.max(bt.len());
+            }
         }
 
         if seqs.is_empty() {
@@ -742,7 +734,12 @@ impl ContinuousScheduler {
         }
 
         let actual_seqs = seqs.len();
-        let block_table = pack_block_tables(&block_tables_tmp, max_blocks);
+        let mut block_table = vec![-1i32; actual_seqs * max_blocks];
+        for (row, meta) in seqs.iter().enumerate() {
+            if let Some(bt) = self.kv_pool.block_table(meta.seq_id) {
+                block_table[row * max_blocks..row * max_blocks + bt.len()].copy_from_slice(bt);
+            }
+        }
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
@@ -768,7 +765,11 @@ impl ContinuousScheduler {
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
-                engram_prefix_seeds: Vec::new(),
+                engram_prefix_seeds: if has_engram_seed {
+                    engram_prefix_seeds
+                } else {
+                    Vec::new()
+                },
                 vision_inputs: Vec::new(),
                 mrope_positions: None,
                 rope_pos_deltas: if has_rope_delta {

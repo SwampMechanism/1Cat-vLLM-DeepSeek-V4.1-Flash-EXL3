@@ -14,6 +14,9 @@ mod tests;
 pub(super) const PAIR_ID: u32 = B1_TRIAL_ID | 1;
 const WORDS: usize = 160;
 const PACKET: usize = 162;
+#[cfg(feature = "pp-near-verify")]
+pub(super) const TIERS: [i32; 4] = [512, 1024, 8192, 32768];
+#[cfg(not(feature = "pp-near-verify"))]
 pub(super) const TIERS: [i32; 3] = [512, 1024, 32768];
 pub(super) fn key(h: i32, k: usize) -> u64 {
     ((h as u64) << 32) | super::adaptive_verify::verify_graph_key(2, k)

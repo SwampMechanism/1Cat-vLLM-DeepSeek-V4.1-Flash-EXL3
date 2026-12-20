@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CPU scheduler contract for PP-local MLA windows. No runner or tokenizer required.
 
-use onecat_kv::{CheckpointTier, PagedKvPool};
+use onecat_kv::{CheckpointTier, HybridCheckpointLevel, PagedKvPool};
 use onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
 use onecat_plan::exl3::WINDOW_CHECKPOINTS;
 use onecat_vision::RgbImage;
@@ -25,6 +25,7 @@ fn windows(blocks: usize, active: usize, chunk: usize, snapshots: usize) -> Cont
         0,
         Vec::new(),
     )
+    .with_pp_stages(2)
     .with_prefix_replay(DSPARK_CONTEXT_WINDOW)
     .with_pp_mla_windows(snapshots)
 }
@@ -62,6 +63,16 @@ fn next(s: &mut ContinuousScheduler) -> ScheduledStep {
 fn commit(s: &mut ContinuousScheduler, step: &ScheduledStep) {
     let _ = s.commit_step_fast(step, &vec![7; step.seqs.len()]);
 }
+
+#[cfg(any(feature = "pp-fair-turns", feature = "pp-cold-pipe"))]
+#[path = "pp_turn_tests.rs"]
+mod pp_turn_tests;
+
+#[path = "pp_policy_tests.rs"]
+mod policy_tests;
+
+#[path = "pp_window_turnover_tests.rs"]
+mod turnover_tests;
 
 fn pins(s: &ContinuousScheduler, hash: u64) -> u32 {
     let hc = s.hybrid_cache.as_ref().unwrap();
@@ -117,7 +128,8 @@ fn pp_window_endpoint_is_before_the_entire_replay_suffix() {
     let s = windows(4096, 1, 4096, WINDOW_CHECKPOINTS);
     for len in [1usize, 128, 143, 144, 145, 159, 160, 384, 385, 32_783] {
         let end = len.saturating_sub(128) / 16 * 16;
-        let (targets, periodic) = s.plan_hybrid_checkpoints(len, 16, 0, &[32, end + 16]);
+        let (targets, periodic, splits) = s.plan_hybrid_checkpoints(len, 16, 0, &[32, end + 16]);
+        assert!(splits.iter().all(|&t| t <= end && targets.contains(&t)));
         assert_eq!(targets.last().copied().unwrap_or(0), end);
         for t in targets {
             assert!(t > 0 && t.is_multiple_of(16) && t <= end);
@@ -243,7 +255,8 @@ fn preemption_releases_the_pin_and_readmission_cannot_overwrite_its_source() {
 
 #[test]
 fn lpm_followers_and_tight_admission_count_only_joint_blocks() {
-    let mut s = windows(35, 2, 1024, WINDOW_CHECKPOINTS);
+    // Leave nine available blocks after the release watermark for one decoder.
+    let mut s = windows(37, 2, 1024, WINDOW_CHECKPOINTS);
     let (mut leader, _rx1) = request(1, 416);
     leader.sampling.max_tokens = 2;
     let (mut follower, _rx2) = request(2, 416);
@@ -274,8 +287,9 @@ fn lpm_followers_and_tight_admission_count_only_joint_blocks() {
         assert_eq!(tails.input.query_start_loc, [0, 128, 256]);
         commit(&mut s, &tails);
     }
-    // The leader pins 26 blocks. Nine free blocks fit a shared 8-block tail
-    // but not a 24-block prompt with no snapshot at or before its cap (256).
+    // The leader pins 26 blocks; the watermark reserves two. Nine remaining
+    // blocks fit a shared 8-block tail but not a cold 24-block prompt.
+    assert_eq!(s.kv_blocks_free(), 11);
     let (short, _rx3) = request(3, 384);
     let (same, _rx4) = request(4, 416);
     assert!(!s.can_admit_request(&short));
@@ -641,7 +655,10 @@ fn rolling_pp_adjacent_saves_keep_only_acknowledged_slots_on_cancel() {
 
 #[test]
 fn rolling_pp_drains_before_adjacent_saves_compete_for_the_last_slot() {
-    let mut s = windows(1024, 1, 1024, 8);
+    // Retain all seven linear parents as endpoints for this slot-pressure case.
+    // The default release policy would evict a Superseded parent first.
+    let mut s =
+        windows(1024, 1, 1024, 8).with_hybrid_checkpoint_level(HybridCheckpointLevel::Chunked);
     for id in 1..=7 {
         prime(&mut s, id, 128 + 16 * id as i32);
     }
@@ -654,10 +671,21 @@ fn rolling_pp_drains_before_adjacent_saves_compete_for_the_last_slot() {
     commit(&mut s, &save);
     let replay = next(&mut s);
     assert_eq!(replay.input.seq_lens, [9056]);
-    // Only the just-published periodic slot should be evicted, not an endpoint.
-    assert_eq!(replay.save_gdn_copies, save.save_gdn_copies);
+    // T21 reserves an interior checkpoint only at >=16 slots. Stock #1980
+    // reserves one already at eight slots and a single active sequence.
+    let agent = cfg!(feature = "pp-agent-cache");
+    if agent {
+        assert_eq!(replay.save_gdn_copies, save.save_gdn_copies);
+    } else {
+        assert_ne!(replay.save_gdn_copies[0].1, save.save_gdn_copies[0].1);
+    }
     commit(&mut s, &replay);
-    assert_eq!(s.hybrid_cache.as_ref().unwrap().endpoint_count(), 8);
+    let hc = s.hybrid_cache.as_ref().unwrap();
+    assert_eq!(hc.contains(save.pending_gdn_saves[0].3), !agent);
+    assert_eq!(
+        (hc.periodic_count(), hc.endpoint_count()),
+        if agent { (0, 8) } else { (1, 7) }
+    );
 }
 
 #[test]

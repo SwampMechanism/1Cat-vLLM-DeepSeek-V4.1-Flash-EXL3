@@ -254,6 +254,9 @@ fn inferred_mia_half_bits_all_tp_global_rotation_and_dedup() {
     src.header["__metadata__"] = json!({"format":"pt"});
     src.write(&tmp.0, 2);
     fs::write(tmp.0.join(INDEX), src.index().to_string()).unwrap();
+    for path in [tmp.0.clone(), tmp.0.join(INDEX), tmp.0.join(FILE)] {
+        assert!(crate::is_exl3_source(&path).unwrap());
+    }
     for tp in [1, 2, 4, 8] {
         let out = tmp.0.join(format!("tp{tp}"));
         let opts = HfPackOptions {
@@ -287,6 +290,82 @@ fn inferred_mia_half_bits_all_tp_global_rotation_and_dedup() {
         assert_eq!(summary.arena_bytes, max_arena);
         assert_eq!(start, I);
     }
+}
+
+#[test]
+fn prepacked_stage_reuses_opaque_banks_and_native_vision_with_release_preflight() {
+    let tmp = Temp::new();
+    let mut src = Source::new(2, MIA);
+    let bias = "layers.0.ffn.gate.bias_vl";
+    src.add(bias, "F32", &[E], &[0; 4 * E]);
+    src.add("model.visual.norm.weight", "BF16", &[H], &[0; 2 * H]);
+    src.write(&tmp.0, 2);
+    let out = tmp.0.join("pp0");
+    let opts = HfPackOptions {
+        tp_size: 4,
+        pp_size: 2,
+        ..Default::default()
+    };
+    pack_hf_safetensors_with_options(&tmp.0, &out, &opts).unwrap();
+    assert!(crate::is_exl3_stage(&out).unwrap());
+    crate::validate_onecw_pack_for_plan(&out, 4, 2).unwrap();
+    let path = out.join("rank0.1cw");
+    assert!(!crate::is_exl3_source(&path).unwrap());
+    let resolve = |options: &HfPackOptions| {
+        crate::resolve_or_prepare_pack_dir_with_options(&path, None, None, options)
+    };
+    assert_eq!(resolve(&opts).unwrap(), out);
+    let wrong = HfPackOptions {
+        tp_size: 2,
+        ..opts.clone()
+    };
+    assert!(resolve(&wrong).unwrap_err().to_string().contains("--tp 4"));
+    let overlay = HfPackOptions {
+        dspark_dir: Some(tmp.0.clone()),
+        ..opts
+    };
+    assert!(
+        resolve(&overlay)
+            .unwrap_err()
+            .to_string()
+            .contains("pre-packed .1cw")
+    );
+    for rank in 0..4 {
+        let f = OnecwFile::open(&out.join(format!("rank{rank}.1cw"))).unwrap();
+        for (name, dtype) in [(bias, "fp32"), ("visual.norm.weight", "fp16")] {
+            let tensor = f.tensor(name).unwrap();
+            assert_eq!(tensor.dtype, dtype);
+            assert!(tensor.replicated);
+            assert_eq!(f.read_tensor_bytes(name).unwrap().is_some(), rank == 0);
+        }
+        let shared = f
+            .tensor("layers.0.ffn.shared_experts.gate_up_proj.weight")
+            .unwrap();
+        assert_eq!(shared.layout, "fp8_block32");
+        let codes = f.tensor("layers.0.ffn.experts.exl3.codes").unwrap();
+        assert_eq!(codes.layout, EXL3_MUL1_LAYOUT);
+    }
+}
+
+#[test]
+fn raw_probe_ignores_draft_and_shared_keys_but_defers_to_a_present_plan() {
+    let tmp = Temp::new();
+    let mut src = Source::new(0, MIA);
+    for key in [
+        "mtp.0.ffn.experts.0.w1.trellis",
+        "layers.0.ffn.shared_experts.w1.suh",
+    ] {
+        src.add(key, "F16", &[1], &[0; 2]);
+    }
+    src.write(&tmp.0, 1);
+    assert!(!crate::is_exl3_source(&tmp.0).unwrap());
+    fs::write(tmp.0.join(PLAN_FILE), digit_plan().to_string()).unwrap();
+    assert!(crate::is_exl3_source(&tmp.0).unwrap());
+    // This is a routing hint, not permission to publish a malformed bank.
+    assert!(
+        pack_hf_safetensors_with_options(&tmp.0, &tmp.0.join("out"), &HfPackOptions::default())
+            .is_err()
+    );
 }
 
 #[test]

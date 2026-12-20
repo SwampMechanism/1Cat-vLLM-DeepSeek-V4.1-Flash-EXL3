@@ -315,4 +315,51 @@ mod tests {
         assert!(ver_lps[2].is_none());
         assert_eq!(ver_lps[3].as_ref().unwrap().top_logprobs, vec![(30, -0.5)]);
     }
+
+    #[test]
+    fn shortlist_classification_and_slot_penalty_history_isolation() {
+        use crate::engine::sampler::{Shortlist, shortlist_for};
+        use crate::pp_worker::{stage_sparse_state::build_step_csr, wire::SlotPenaltyHistory};
+        use crate::scheduler::PenaltyHistoryCsr;
+        use std::sync::Arc;
+        let mut step = dummy_step_for_pack(1);
+        for (t, p, k, m, expected) in [
+            (1.0, 1.0, -1, 0.0, Shortlist::Full),
+            (1.0, 0.95, -1, 0.0, Shortlist::CheckNucleus),
+            (1.0, 1.0, -1, 0.005, Shortlist::CheckNucleus),
+            (1.0, 0.95, -1, 0.05, Shortlist::CheckNucleus),
+            (1.0, 0.95, -1, 1.0, Shortlist::Full),
+            (1.0, 1.0, 100, 0.0, Shortlist::Full),
+            (1.0, 1.0, 64, 0.0, Shortlist::Bounded),
+            (0.0, 1.0, -1, 0.0, Shortlist::Bounded),
+        ] {
+            assert_eq!(shortlist_for(t, p, k, m), expected);
+            // PP cannot depend on a peer's host coverage check. Its wire path
+            // uses the complete vocabulary for every unbounded sampled row.
+            step.all_greedy = false;
+            step.temperatures = vec![t];
+            step.top_ks = vec![k];
+            step.top_ps = vec![p];
+            step.min_ps = vec![m];
+            assert_eq!(step.sparse_batch(), expected == Shortlist::Bounded);
+        }
+        // An authoritative CSR is per scheduled row, not the previous occupant's history.
+        let mut history = SlotPenaltyHistory::default();
+        history.record_outputs(&[0], &[999]);
+        history.reset_slots(&[0]);
+        step.input.token_ids = vec![77];
+        history.record_prompt(&step);
+        assert_eq!(history.build_csr(&[0]), (vec![0, 1], vec![77], vec![0]));
+        step.penalty_csr = Some(Arc::new(PenaltyHistoryCsr {
+            offsets: vec![0, 2],
+            ids: vec![11, 22],
+            counts: vec![0, 3],
+        }));
+        let csr = build_step_csr(&None, &step, 1);
+        assert_eq!(csr.offsets, [0, 2]);
+        assert_eq!(csr.ids, [11, 22]);
+        assert_eq!(csr.counts, [0, 3]);
+        history.reset_slots(&[0]);
+        assert_eq!(history.build_csr(&[0]), (vec![0, 0], vec![], vec![]));
+    }
 }

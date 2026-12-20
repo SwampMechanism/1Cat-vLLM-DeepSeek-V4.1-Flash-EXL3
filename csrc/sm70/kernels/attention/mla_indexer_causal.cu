@@ -542,11 +542,18 @@ __global__ __launch_bounds__(128, 3) void v41_mla_index_score_partial_kernel(
     if (tid < kKB) {
       const int32_t col = col_base + tid;
       if (col < stride) {
-        out_row[col] = s_valid[tid]
-                           ? (((s_partial[0][tid] + s_partial[1][tid]) +
-                               s_partial[2][tid]) +
-                              s_partial[3][tid])
-                           : 0.0f;
+        float score = s_valid[tid] ? (((s_partial[0][tid] + s_partial[1][tid]) +
+                                       s_partial[2][tid]) + s_partial[3][tid])
+                                   : 0.0f;
+        if constexpr (Compact) {
+          // Compact uses LL. Match the +0 seed of a dense FP32 RS+AG
+          // reduction on rank zero only, including a row of all -0 scores.
+          const size_t packets = size_t(gridDim.x) * max_comp_len / 4;
+          if (history.rank == 0 && packets > onecat::comm::kLlArMaxPayloadU4) {
+            score = __fadd_rn(0.f, score);
+          }
+        }
+        out_row[col] = score;
       }
     }
     __syncthreads();
@@ -1339,12 +1346,13 @@ OnecatStatus onecat_attn_mla_index_reduce_candidates_fp16(
   const int cap = std::min(width, d->max_pages_cap);
   const size_t count = size_t(rows) * kCandidateWindow + scalar_suffix(rows, width);
   const size_t bytes = count * sizeof(uint16_t);
-  // Decline before enqueueing anything. Only LOCAL_P2P has the TP4 reduction
-  // contract above: has_nvlink_p2p alone can also be true for NCCL.
-  if (!stream || comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+  // LOCAL_P2P LL and RS+AG both sum ranks in order. Exclude one-shot
+  // for compact and dense alike. LOCAL_P2P now includes direct PCIe;
+  // require the NVLink mesh as well, not just a working transport.
+  if (!stream || comm->backend != onecat::comm::CommBackend::LOCAL_P2P || !comm->has_nvlink_p2p ||
       comm->world_size != 4 || !comm->p2p_group || !comm->p2p_group->all_p2p ||
       rows > 65535 || cap <= kCandidateWindow || !scratch || scratch_bytes < bytes ||
-      count <= onecat::comm::kOneShotMaxElems || bytes <= onecat::comm::kLlArMaxBytes ||
+      count <= onecat::comm::kOneShotMaxElems ||
       ((uintptr_t(d->scores) | uintptr_t(scratch)) & 15u)) {
     return ONECAT_ERR_UNSUPPORTED;
   }

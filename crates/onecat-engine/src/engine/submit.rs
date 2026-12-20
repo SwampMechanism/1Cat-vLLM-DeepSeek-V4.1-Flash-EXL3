@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 
+/// Derives HuggingFace `mrope_position_deltas = max_coord + 1 - seq_len` from prompt 3D M-RoPE
+/// coordinates for backward-compatible callers of `submit_multimodal_mrope`.
+fn derive_mrope_position_delta(positions: &[[i32; 3]]) -> i32 {
+    if positions.is_empty() {
+        return 0;
+    }
+    let max_coord = positions
+        .iter()
+        .flat_map(|p| p.iter().copied())
+        .max()
+        .unwrap_or(0);
+    max_coord + 1 - positions.len() as i32
+}
+
 #[inline]
 fn is_rejecting_incoming(shared: &SharedState) -> bool {
     shared.sleeping.load(Ordering::Acquire)
@@ -129,7 +143,7 @@ impl OnecatEngine {
             handles.push(GenerationHandle::new(id, rx, cancel));
         }
         if !reqs.is_empty() {
-            let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+            self.enqueue_batch_or_pd(reqs);
         }
         handles
     }
@@ -194,6 +208,12 @@ impl OnecatEngine {
             None,
         )
     }
+    /// Returns `true` when every rank (or Stage 0 in PP mode) loaded an executable vision tower.
+    #[inline]
+    pub fn has_vision_tower(&self) -> bool {
+        self.has_vision_tower
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_with_lora(
         &self,
@@ -209,6 +229,7 @@ impl OnecatEngine {
         let (tx, rx) = tokio_mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         if is_rejecting_incoming(&self.shared)
+            || (!vision_images.is_empty() && !self.has_vision_tower)
             || lora_adapter.as_ref().is_some_and(|a| !self.loras.owns(a))
         {
             cancel.cancel();
@@ -228,7 +249,9 @@ impl OnecatEngine {
             cancel: cancel.clone(),
             tx,
         };
-        let _ = enqueue_if_accepting(&self.shared, req);
+        if let Some(local_req) = self.pd_orchestrator.try_dispatch_decode(req) {
+            let _ = enqueue_if_accepting(&self.shared, local_req);
+        }
         GenerationHandle::new(id, rx, cancel)
     }
 
@@ -252,6 +275,7 @@ impl OnecatEngine {
             return handles;
         }
         let rejecting = is_rejecting_incoming(&self.shared)
+            || (!vision_images.is_empty() && !self.has_vision_tower)
             || lora_adapter.as_ref().is_some_and(|a| !self.loras.owns(a));
         if rejecting {
             for _ in choices {
@@ -276,7 +300,7 @@ impl OnecatEngine {
             &mut reqs,
             &mut handles,
         );
-        let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+        self.enqueue_batch_or_pd(reqs);
         handles
     }
 
@@ -331,8 +355,24 @@ impl OnecatEngine {
                 &mut handles,
             );
         }
-        let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+        self.enqueue_batch_or_pd(reqs);
         handles
+    }
+
+    fn enqueue_batch_or_pd(&self, reqs: Vec<GenerateRequest>) {
+        if !self.pd_orchestrator.is_decode_client_active() {
+            let _ = enqueue_batch_if_accepting(&self.shared, reqs);
+            return;
+        }
+        let mut local_fallback = Vec::new();
+        for req in reqs {
+            if let Some(r) = self.pd_orchestrator.try_dispatch_decode(req) {
+                local_fallback.push(r);
+            }
+        }
+        if !local_fallback.is_empty() {
+            let _ = enqueue_batch_if_accepting(&self.shared, local_fallback);
+        }
     }
 }
 

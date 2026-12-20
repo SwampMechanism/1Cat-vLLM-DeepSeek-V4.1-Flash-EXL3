@@ -362,9 +362,11 @@ int main(int argc, char** argv) {
       }
     }
   } else if (compact) {
-    run_compact(9, 16385, 16385);       // First long row, just above LL cutoff.
+    run_compact(9, 16385, 16385);       // First long row above one-shot size.
     run_compact(17, 155007, 155007);    // All partial lengths, 7 scalar lanes.
     run_compact(55, 155003, 155001);    // Multi-chunk, clipped scalar suffix.
+    run_compact(60, 32768, 32768);      // Compact exactly 1920 KiB LL; dense RS+AG.
+    run_compact(61, 32768, 32768);      // First aligned compact size above LL.
     run_compact(216, 155000, 155000);   // Multi-chunk, no scalar tail.
   } else {
     verify_gathers();

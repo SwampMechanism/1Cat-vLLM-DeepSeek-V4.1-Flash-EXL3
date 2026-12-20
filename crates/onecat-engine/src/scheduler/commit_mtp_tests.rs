@@ -7,7 +7,9 @@ use onecat_plan::ModelFamily;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
-use crate::request::{CancellationToken, FinishReason, GenerateRequest, SamplingParams};
+use crate::request::{
+    CancellationToken, FinishReason, GenerateRequest, SamplingParams, TokenLogprobInfo,
+};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
 fn mtp_test_tokenizer() -> Tokenizer {
@@ -283,7 +285,8 @@ fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
     let ScheduledWork::Standard(d) = sched_pp.schedule_next().unwrap() else {
         panic!();
     };
-    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], &[4], None, &tok);
+    let cs_pp =
+        sched_pp.commit_pp_spec_step_with_widths(&d, &[vec![20, 21, 23, 24, 25]], &[4], None, &tok);
     assert_eq!(cs_pp.mtp_draft_proposed, 4);
     assert_eq!(cs_pp.mtp_draft_accepted, 4);
     assert_eq!(cs_pp.mtp_draft_delivered, 2);
@@ -319,6 +322,77 @@ fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
         ),
         (0, 0, 0)
     );
+}
+
+#[test]
+fn pp_mixed_verify_widths_commit_only_delivered_pages_and_first_token_logprobs() {
+    let tok = mtp_test_tokenizer();
+    let mut sched = ContinuousScheduler::new(
+        PagedKvPool::new(12, 16, false),
+        3,
+        3,
+        64,
+        128,
+        false,
+        0,
+        0,
+        vec![127],
+    );
+    let mut clients = Vec::new();
+    for id in 1..=3 {
+        let (req, rx) = make_mtp_req(id, vec![1; 15], 16);
+        clients.push(rx);
+        sched.enqueue(req);
+    }
+    let ScheduledWork::Standard(prompt) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    sched.commit_step(&prompt, &[10; 3], &tok);
+    let ScheduledWork::Standard(d) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    let lp = TokenLogprobInfo {
+        logprob: -0.25,
+        top_logprobs: vec![],
+    };
+    let cs = sched.commit_pp_spec_step_with_widths(
+        &d,
+        &[vec![11], vec![12, 13], vec![14, 127, 15]],
+        &[0, 4, 5],
+        Some(&[None, Some(lp), None]),
+        &tok as &dyn crate::tokenizer::TokenizerDecode,
+    );
+    assert_eq!((cs.decode_tokens, cs.finished_seqs), (5, 1));
+    assert_eq!((cs.mtp_rounds, cs.mtp_draft_proposed), (2, 9));
+    assert_eq!((cs.mtp_verified_tokens, cs.mtp_accepted_tokens), (5, 4));
+    assert_eq!((cs.mtp_draft_accepted, cs.mtp_draft_delivered), (3, 3));
+    assert_eq!(sched.kv_pool.seq_len(1), 16);
+    assert_eq!(sched.kv_pool.seq_len(2), 17);
+    assert_eq!(sched.kv_pool.block_table(3), None);
+    assert_eq!(sched.scheduler_telemetry().itl_samples, 3);
+    assert_eq!(sched.detok_states[&1].spec_steps, 0);
+    assert_eq!(sched.detok_states[&2].draft_tokens, 4);
+    let eos = std::iter::from_fn(|| clients[2].try_recv().ok())
+        .last()
+        .unwrap();
+    let tel = eos.telemetry.unwrap();
+    assert_eq!(
+        (
+            tel.num_spec_steps,
+            tel.num_draft_tokens,
+            tel.num_accepted_draft_tokens
+        ),
+        (1, 5, 2)
+    );
+    assert_eq!(clients[1].try_recv().unwrap().token_id, 10);
+    let first = clients[1].try_recv().unwrap();
+    assert_eq!(first.logprob_info.unwrap().logprob, -0.25);
+    assert!(clients[1].try_recv().unwrap().logprob_info.is_none());
+    let ScheduledWork::Standard(next) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    assert_eq!(next.input.positions, [16, 17]);
+    assert_eq!(next.input.token_ids, [11, 13]);
 }
 
 #[test]
@@ -448,4 +522,134 @@ fn rsi_0049_draft_proposed_accepted_delivered_and_cancelled_seq_accounting() {
     assert_eq!(cs_cancel.mtp_rounds, 0);
     assert_eq!(cs_cancel.mtp_draft_proposed, 0);
     assert_eq!(cs_cancel.mtp_draft_accepted, 0);
+    assert!(!cs_cancel.rolled_back_kv_blocks);
+    assert!(cs_cancel.freed_gdn_slots);
+}
+
+#[test]
+fn mtp_commit_tracks_rolled_back_kv_blocks_and_freed_gdn_slots() {
+    let tok = mtp_test_tokenizer();
+    let kv = PagedKvPool::new(32, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 3, 3, vec![127])
+        .with_model_family(ModelFamily::Mistral5)
+        .with_spec_dynamic(false);
+
+    // 1. Fast path rejection crossing a block boundary (kv_len 3 -> 7 allocated -> rolled back to 4).
+    let (req1, _rx1) = make_mtp_req(100, vec![1, 2, 3], 32);
+    let cancel1 = req1.cancel.clone();
+    sched.enqueue(req1);
+    let ScheduledWork::Standard(p1) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    sched.commit_step(&p1, &[10], &tok);
+
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    let (cs1, sync1, def1) =
+        sched.commit_mtp_round_fast(&r1, &[20, 21, 22], &[99, 21, 22, 23], Some(1));
+    sched.flush_emissions(def1, &tok);
+    assert!(sync1.is_some());
+    assert_eq!(cs1.finished_seqs, 0);
+    assert!(cs1.rolled_back_kv_blocks);
+    assert!(cs1.freed_gdn_slots);
+
+    // 2. Full accept K=3 (kv_len 4 -> 8): zero KV blocks rolled back, physical GDN slots still freed.
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    let (cs2, sync2, def2) =
+        sched.commit_mtp_round_fast(&r2, &[20, 21, 22], &[20, 21, 22, 23], Some(1));
+    sched.flush_emissions(def2, &tok);
+    assert!(sync2.is_some());
+    assert_eq!(cs2.finished_seqs, 0);
+    assert!(!cs2.rolled_back_kv_blocks);
+    assert!(cs2.freed_gdn_slots);
+
+    // 3. Rejection within the same block (kv_len 8 -> 12 -> 9 stays on 3 blocks): no KV block freed.
+    let ScheduledWork::MtpRound(r3) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 3");
+    };
+    let (cs3, sync3, def3) =
+        sched.commit_mtp_round_fast(&r3, &[20, 21, 22], &[99, 21, 22, 23], Some(1));
+    sched.flush_emissions(def3, &tok);
+    assert!(sync3.is_some());
+    assert_eq!(cs3.finished_seqs, 0);
+    assert!(!cs3.rolled_back_kv_blocks);
+    assert!(cs3.freed_gdn_slots);
+
+    // 4. Cancelled sequence in flight still flags recycled candidate GDN slots.
+    let ScheduledWork::MtpRound(r4) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 4");
+    };
+    cancel1.cancel();
+    sched.evict_cancelled();
+    let (cs4, sync4, _def4) =
+        sched.commit_mtp_round_fast(&r4, &[20, 21, 22], &[20, 21, 22, 23], Some(1));
+    assert!(sync4.is_none());
+    assert_eq!(cs4.mtp_rounds, 0);
+    assert!(!cs4.rolled_back_kv_blocks);
+    assert!(cs4.freed_gdn_slots);
+
+    // 5. Synchronous stop_strings commit path also flags KV block rollback and freed GDN slots.
+    let (mut req2, _rx2) = make_mtp_req(101, vec![1, 2, 3], 32);
+    req2.sampling.stop_strings = vec!["STOP".to_string()];
+    sched.enqueue(req2);
+    let ScheduledWork::Standard(p2) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill 2");
+    };
+    sched.commit_step(&p2, &[10], &tok);
+    let ScheduledWork::MtpRound(r5) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 5");
+    };
+    assert!(r5.has_stop_strings);
+    let (cs5, sync5) = sched.commit_mtp_round(&r5, &[20, 21, 23], &[30, 21, 23, 24], Some(1), &tok);
+    assert!(sync5.is_some());
+    assert_eq!(cs5.finished_seqs, 0);
+    assert!(cs5.rolled_back_kv_blocks);
+    assert!(cs5.freed_gdn_slots);
+}
+
+#[test]
+fn issue_1944_scheduler_attaches_per_request_spec_and_timing_telemetry_on_eos() {
+    let tok = mtp_test_tokenizer();
+    let kv = PagedKvPool::new(32, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 3, 3, vec![127])
+        .with_model_family(ModelFamily::Qwen4Moe)
+        .with_spec_dynamic(false);
+
+    let (req, mut rx) = make_mtp_req(202, vec![1, 2, 3], 32);
+    sched.enqueue(req);
+    let ScheduledWork::Standard(p1) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    sched.commit_step(&p1, &[10], &tok);
+    let t0 = rx.try_recv().unwrap();
+    assert!(t0.telemetry.is_none());
+
+    // Round 1: propose 3 drafts, accept 2 (tokens [20, 21] + bonus 22).
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    let (_, _, def1) = sched.commit_mtp_round_fast(&r1, &[20, 21, 23], &[20, 21, 22, 24], Some(1));
+    sched.flush_emissions(def1, &tok);
+    for _ in 0..3 {
+        assert!(rx.try_recv().unwrap().telemetry.is_none());
+    }
+
+    // Round 2: propose 3 drafts ([25, 127, 26]), accept 2 drafts ([25, 127]) hitting EOS at pos 1.
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    let (_, _, def2) =
+        sched.commit_mtp_round_fast(&r2, &[25, 127, 26], &[25, 127, 27, 28], Some(1));
+    sched.flush_emissions(def2, &tok);
+    assert!(rx.try_recv().unwrap().telemetry.is_none());
+    let last = rx.try_recv().unwrap();
+    assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+    let tel = last.telemetry.expect("terminal token must carry telemetry");
+    assert_eq!(tel.num_spec_steps, 2);
+    assert_eq!(tel.num_draft_tokens, 6);
+    assert_eq!(tel.num_accepted_draft_tokens, 4);
+    assert!(tel.prefill_s >= 0.0 && tel.decode_s >= 0.0 && tel.ttft_s >= tel.prefill_s);
 }

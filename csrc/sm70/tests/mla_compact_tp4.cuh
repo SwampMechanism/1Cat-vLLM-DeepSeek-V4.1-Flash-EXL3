@@ -83,7 +83,7 @@ void run_compact(int rows, int width, int cap) {
     };
     declined(desc[r], packed * sizeof(half) - 1);
     auto small = desc[r];
-    small.num_rows = 8;  // LL/one-shot boundary.
+    small.num_rows = 8;  // Last excluded one-shot-sized tile.
     declined(small, packed * sizeof(half));
     small = desc[r];
     small.max_pages_cap = window;
@@ -138,7 +138,8 @@ void run_compact(int rows, int width, int cap) {
         if (key >= length) continue;
         const size_t p = size_t(i) * width + key;
         const size_t q = p >= count - tail ? packed - (count - p) : size_t(i) * window + j;
-        const float sensitive = p >= count - tail ? -1.f : -1.f + 0x1p-10f;
+        // LL, RS+AG and scalar tails all use serial rank order in 1CatRT.
+        constexpr float sensitive = -1.f;
         if (std::memcmp(&values[p], &reduced[q], sizeof(half)) != 0 ||
             (i == rows - 1 && __half2float(values[p]) != sensitive) ||
             !std::isfinite(__half2float(reduced[q]))) {

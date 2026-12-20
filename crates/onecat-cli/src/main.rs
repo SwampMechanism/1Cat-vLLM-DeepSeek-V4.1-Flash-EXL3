@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
+// 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
 mod audit_ptx;
 mod bench;
@@ -7,18 +7,19 @@ mod bench_report;
 mod cache_cmd;
 mod cli_args;
 mod doctor;
+mod engram_cmd;
+mod preflight;
 mod verify_ci;
 mod verify_prefix;
 mod verify_prefix_fixture;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig};
+use onecat_plan::{EngineConfig, KvCodecKind};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -30,9 +31,13 @@ use crate::cache_cmd::{
 };
 use crate::cli_args::{
     CacheAction, Cli, Commands, parse_lora_spec, resolve_bench_max_concurrency,
-    resolve_bench_max_context,
+    resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 use crate::doctor::run_doctor;
+use crate::engram_cmd::run_engram;
+use crate::preflight::{
+    PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
+};
 use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
@@ -54,6 +59,12 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
+        Commands::Engram {
+            model,
+            out,
+            layers,
+            no_verify,
+        } => run_engram(&model, &out, &layers, no_verify),
         Commands::Pack {
             model,
             out,
@@ -158,7 +169,7 @@ async fn main() -> Result<()> {
         Commands::Plan {
             model,
             pack_dir,
-            cache_dir,
+            cache_dir: _,
             dflash2_dir,
             dspark_dir,
             embed_from,
@@ -177,70 +188,33 @@ async fn main() -> Result<()> {
             no_spec_dynamic,
             no_strict,
             json,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
-            let (external_dflash2, external_mtp) = match dflash2_dir.as_deref() {
-                Some(dir) if is_external_dflash2_dir(dir) => (true, false),
-                Some(_) => (false, true),
-                None => (false, false),
+            let overlays = PackOverlayArgs {
+                dflash2_dir,
+                dspark_dir,
+                embed_from,
+                prepack_qpn2: true,
             };
-            let external_dspark = dspark_dir.is_some();
-            let (effective_model_dir, resolved_pack) = if model.is_dir()
-                && model.join("config.json").is_file()
-            {
-                let pack = pack_dir.unwrap_or_else(|| {
-                    if model.join("rank0.1cw").is_file() || model.join("stage_info.json").is_file()
-                    {
-                        model.clone()
-                    } else {
-                        Default::default()
-                    }
-                });
-                (model, pack)
-            } else if let Some(ref p) = pack_dir {
-                let m = if p.join("config.json").is_file() {
-                    p.clone()
-                } else {
-                    model
-                };
-                (m, p.clone())
-            } else {
-                let (m, p, _) = resolve_model_and_pack(
-                    &model,
-                    None,
-                    cache_dir.as_deref(),
-                    None,
-                    resolved_tp,
-                    pp,
-                    pp_stage,
-                    PackOverlayArgs {
-                        dflash2_dir,
-                        dspark_dir,
-                        embed_from,
-                        prepack_qpn2: true,
-                    },
-                )?;
-                (m, p)
-            };
+            let pre = preflight_model_and_overlays(&PreflightInput {
+                model: &model,
+                pack_dir: pack_dir.as_deref(),
+                tp: resolved_tp,
+                pp,
+                pp_stage,
+                plan_only: true,
+                overlays: &overlays,
+            })?;
             let defaults = EngineConfig::default();
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(
-                    mtp_steps,
-                    &resolved_pack,
-                    if external_dflash2 {
-                        7
-                    } else {
-                        defaults.mtp_steps
-                    },
-                )?,
-                model_path: effective_model_dir,
-                pack_dir: resolved_pack,
                 tp_size: resolved_tp,
                 pp_size: pp,
                 pp_stage,
                 devices,
                 max_context: max_context.unwrap_or(0),
-                max_concurrency,
+                max_concurrency: resolve_explicit_or_auto_concurrency(max_concurrency)?,
                 prefill_chunk,
                 kv_codec: KvCodecKind::parse_str(&kv_codec)?,
                 gpu_memory_util,
@@ -251,14 +225,8 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             let hw = probe_all_devices()?;
-            let mut model_cfg = ModelConfig::from_engine_config(&cfg)?;
-            if cfg.pack_dir.as_os_str().is_empty() {
-                model_cfg.has_dflash2 |= external_dflash2;
-                if external_mtp || external_dspark {
-                    model_cfg.mtp_num_hidden_layers = model_cfg.mtp_num_hidden_layers.max(1);
-                }
-            }
-            let plan = onecat_engine::resolve_execution_plan(&cfg, &hw, &model_cfg)?;
+            let plan =
+                resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -301,12 +269,52 @@ async fn main() -> Result<()> {
             seed,
             prefix_mode,
             spec_gpu_timing,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
                 resolve_bench_max_context(max_context, &prefill_lens, decode_steps)?;
+            let parsed_kv_codec = KvCodecKind::parse_str(&kv_codec)?;
             let tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
+            let overlays = PackOverlayArgs {
+                dflash2_dir,
+                dspark_dir,
+                embed_from,
+                prepack_qpn2: !no_repack_qpn2,
+            };
+            let pre = preflight_model_and_overlays(&PreflightInput {
+                model: &model,
+                pack_dir: pack_dir.as_deref(),
+                tp,
+                pp,
+                pp_stage,
+                plan_only: false,
+                overlays: &overlays,
+            })?;
+            let defaults = EngineConfig::default();
+            if pre.estimate_before_pack {
+                let pre_cfg = EngineConfig {
+                    tp_size: tp,
+                    pp_size: pp,
+                    pp_stage,
+                    devices: devices.clone(),
+                    max_context: resolved_max_context,
+                    max_concurrency: resolved_max_concurrency,
+                    prefill_chunk,
+                    kv_codec: parsed_kv_codec,
+                    gpu_memory_util,
+                    strict_plan: !no_strict,
+                    enable_cudagraph: !no_cudagraph,
+                    repack_qpn2_on_load: !no_repack_qpn2,
+                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    spec_dynamic: !no_spec_dynamic,
+                    ..defaults.clone()
+                };
+                let hw = probe_all_devices()?;
+                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+            }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -316,14 +324,8 @@ async fn main() -> Result<()> {
                     tp,
                     pp,
                     pp_stage,
-                    PackOverlayArgs {
-                        dflash2_dir,
-                        dspark_dir,
-                        embed_from,
-                        prepack_qpn2: !no_repack_qpn2,
-                    },
+                    overlays,
                 )?;
-            let defaults = EngineConfig::default();
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
@@ -337,7 +339,7 @@ async fn main() -> Result<()> {
                 max_context: resolved_max_context,
                 max_concurrency: resolved_max_concurrency,
                 prefill_chunk,
-                kv_codec: KvCodecKind::parse_str(&kv_codec)?,
+                kv_codec: parsed_kv_codec,
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
@@ -347,7 +349,10 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
+                    cfg,
+                    sched_policy,
+                );
             }
             let bench_sampling = onecat_engine::SamplingParams {
                 temperature,
@@ -370,6 +375,7 @@ async fn main() -> Result<()> {
                     bench_sampling,
                     prefix_mode,
                     spec_gpu_timing,
+                    scheduler_policy: sched_policy,
                 },
             )
             .await
@@ -396,6 +402,7 @@ async fn main() -> Result<()> {
             gpu_memory_util,
             min_sm_clock,
             default_greedy,
+            default_chat_template_kwargs,
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
@@ -412,12 +419,60 @@ async fn main() -> Result<()> {
             max_queue_depth,
             request_timeout_s,
             lora,
+            pd_prefill,
+            pd_min_prompt,
+            scheduler,
         } => {
+            let sched_policy = scheduler.into_policy_config()?;
+            let default_chat_template_kwargs = default_chat_template_kwargs
+                .as_deref()
+                .map(cli_args::parse_default_chat_template_kwargs)
+                .transpose()?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
                 .collect::<Result<Vec<_>>>()?;
+            let parsed_kv_codec = KvCodecKind::parse_str(&kv_codec)?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
+            let overlays = PackOverlayArgs {
+                dflash2_dir,
+                dspark_dir,
+                embed_from,
+                prepack_qpn2: !no_repack_qpn2,
+            };
+            let pre = preflight_model_and_overlays(&PreflightInput {
+                model: &model,
+                pack_dir: pack_dir.as_deref(),
+                tp: resolved_tp,
+                pp,
+                pp_stage,
+                plan_only: false,
+                overlays: &overlays,
+            })?;
+            let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
+            let defaults = EngineConfig::default();
+            if pre.estimate_before_pack {
+                let pre_cfg = EngineConfig {
+                    tp_size: resolved_tp,
+                    pp_size: pp,
+                    pp_stage,
+                    devices: devices.clone(),
+                    max_context: max_context.unwrap_or(0),
+                    max_concurrency: resolved_max_concurrency,
+                    prefill_chunk,
+                    kv_codec: parsed_kv_codec,
+                    gpu_memory_util,
+                    strict_plan: !no_strict,
+                    enable_cudagraph: !no_cudagraph,
+                    min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
+                    repack_qpn2_on_load: !no_repack_qpn2,
+                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    spec_dynamic: !no_spec_dynamic,
+                    ..defaults.clone()
+                };
+                let hw = probe_all_devices()?;
+                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+            }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -427,14 +482,8 @@ async fn main() -> Result<()> {
                     resolved_tp,
                     pp,
                     pp_stage,
-                    PackOverlayArgs {
-                        dflash2_dir,
-                        dspark_dir,
-                        embed_from,
-                        prepack_qpn2: !no_repack_qpn2,
-                    },
+                    overlays,
                 )?;
-            let defaults = EngineConfig::default();
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
@@ -446,9 +495,9 @@ async fn main() -> Result<()> {
                 pp_master,
                 devices,
                 max_context: max_context.unwrap_or(0),
-                max_concurrency,
+                max_concurrency: resolved_max_concurrency,
                 prefill_chunk,
-                kv_codec: KvCodecKind::parse_str(&kv_codec)?,
+                kv_codec: parsed_kv_codec,
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
@@ -462,7 +511,10 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
-                return onecat_engine::pp_worker::run_pp_worker(cfg);
+                return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
+                    cfg,
+                    sched_policy,
+                );
             }
             let resolved_otel_endpoint =
                 otel_endpoint.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -479,7 +531,10 @@ async fn main() -> Result<()> {
                 allowed_local_media_path,
                 allow_private_media_urls,
             );
-            let engine = Arc::new(OnecatEngine::start(cfg)?);
+            let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
+                cfg,
+                sched_policy,
+            )?);
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;
                 tracing::info!(
@@ -507,14 +562,19 @@ async fn main() -> Result<()> {
                 otel_endpoint: resolved_otel_endpoint,
                 default_max_tokens: default_max_tokens.filter(|&n| n > 0),
                 default_greedy,
+                default_chat_template_kwargs,
                 cors_allow_origin: cors_origin,
                 media_policy,
+                pd_prefill_peers: pd_prefill,
+                pd_min_prompt_tokens: pd_min_prompt,
                 ..onecat_serve::ServeOpsConfig::default()
             };
             onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
         }
         Commands::Router {
             workers,
+            prefill,
+            decode,
             host,
             port,
             api_key,
@@ -526,6 +586,8 @@ async fn main() -> Result<()> {
         } => {
             let router_cfg = onecat_serve::RouterConfig {
                 workers,
+                prefill_workers: prefill,
+                decode_workers: decode,
                 host,
                 port,
                 api_key: api_key.filter(|s| !s.trim().is_empty()),
@@ -539,42 +601,4 @@ async fn main() -> Result<()> {
             onecat_serve::router::serve_router(router_cfg).await
         }
     }
-}
-
-/// Distinguishes a DFlash2 overlay directory from a standalone MTP (`dmtp`) directory for `plan`.
-fn is_external_dflash2_dir(dir: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) else {
-        return true;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return true;
-    };
-    if val.get("dflash_config").is_some()
-        || val
-            .get("architectures")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .any(|s| s.to_ascii_lowercase().contains("dflash"))
-            })
-    {
-        return true;
-    }
-    let text = val.get("text_config").unwrap_or(&val);
-    let looks_like_mtp = text.get("mtp_num_hidden_layers").is_some()
-        || text.get("num_nextn_predict_layers").is_some()
-        || text.get("num_mtp_layers").is_some()
-        || val.get("mtp_num_hidden_layers").is_some()
-        || val.get("num_nextn_predict_layers").is_some()
-        || val.get("num_mtp_layers").is_some()
-        || val
-            .get("architectures")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .any(|s| s.to_ascii_lowercase().contains("mtp"))
-            });
-    !looks_like_mtp
 }

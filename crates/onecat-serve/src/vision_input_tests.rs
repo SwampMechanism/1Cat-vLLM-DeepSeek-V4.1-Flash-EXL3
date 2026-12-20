@@ -67,9 +67,11 @@ fn test_vision_meta() -> VisionModelMetadata {
         min_pixels: 32 * 32,
         max_pixels: 1280 * 32 * 32,
         max_image_tokens: 0,
+        max_image_edge: 0,
         vision_start_token_id: 248053,
         vision_end_token_id: 248054,
         image_token_id: 248056,
+        image_break_token_id: -1,
     }
 }
 
@@ -678,8 +680,9 @@ async fn test_audio_url_ssrf_rejection_and_oversized_wav_rejection() {
     server.abort();
 }
 
-fn deepseek_meta() -> VisionModelMetadata {
-    VisionModelMetadata {
+#[test]
+fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
+    let meta = VisionModelMetadata {
         arch: VisionArch::DeepSeekVl,
         patch_size: 14,
         temporal_patch_size: 1,
@@ -687,27 +690,19 @@ fn deepseek_meta() -> VisionModelMetadata {
         min_pixels: 544 * 544,
         max_pixels: 1024 * 42 * 42,
         max_image_tokens: 1024,
+        max_image_edge: 0,
         vision_start_token_id: -1,
         vision_end_token_id: -1,
         image_token_id: 129_264,
-    }
-}
-
-#[test]
-fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
-    let meta = deepseek_meta();
+        image_break_token_id: -1,
+    };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
-    let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
-    let prep = expand_media_prompt_with(
-        &text,
-        vec![DecodedMedia::Image {
-            image: img_wide,
-            bounds: VisionPixelBounds::default(),
-        }],
-        &meta,
-        VisionPixelBounds::default(),
-        |seg| Ok(seg.bytes().map(i32::from).collect()),
-    )
+    let image = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
+    let bounds = VisionPixelBounds::default();
+    let media = vec![DecodedMedia::Image { image, bounds }];
+    let prep = expand_media_prompt_with(&text, media, &meta, bounds, |seg| {
+        Ok(seg.bytes().map(i32::from).collect())
+    })
     .unwrap();
     assert!(
         prep.mrope_positions.is_empty(),
@@ -724,60 +719,78 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
     expected.extend([129_264; 212]);
     expected.extend("Left or right?".bytes().map(i32::from));
     assert_eq!(prep.prompt_tokens, expected);
+    assert_eq!(
+        prep.prompt_tokens.iter().filter(|&&t| t == 129_264).count(),
+        212
+    );
 }
 
 #[test]
-fn deepseek_grid_matches_native_tower_with_custom_cap_and_ratio() {
-    use onecat_vision::deepseek_vit::{DeepseekV41VisionConfig, prepare_deepseek_v41_patches};
-
-    let cfg = DeepseekV41VisionConfig {
-        max_image_tokens: 128,
-        max_wh_ratio: Some(1),
-        ..Default::default()
+fn validate_media_support_rejects_image_and_video_when_no_vision_tower_loaded() {
+    let mk_img = |u: &str| ImagePart {
+        url: Some(u.to_string()),
+        media_type: None,
+        decoded_bytes: None,
+        raw_bytes: None,
+        base64_data: None,
     };
-    let mut meta = deepseek_meta();
-    meta.max_image_tokens = cfg.max_image_tokens;
-    let image = RgbImage::solid(840, 420, [1, 2, 3]).unwrap();
-    let grid = prepare_deepseek_v41_patches(&image, &cfg).unwrap().grid;
-    let bounds = VisionPixelBounds::default();
-    let prep = expand_media_prompt(
-        VISION_PLACEHOLDER,
-        vec![DecodedMedia::Image { image, bounds }],
-        &meta,
-        bounds,
-        VisionAdmission {
-            max_wh_ratio: cfg.max_wh_ratio,
-        },
-        |_| Ok(Vec::new()),
-    )
-    .unwrap();
-    assert_eq!(prep.prompt_tokens, vec![129_264; grid.num_tokens]);
-    assert_eq!(prep.vision_images[0].image.width, 840);
-    assert_eq!(prep.vision_images[0].token_offset, 0);
+    let img = MediaPart::Image {
+        part: mk_img("https://example.com/a.png"),
+        bounds: VisionPixelBounds::default(),
+    };
+    let vid = MediaPart::Video {
+        frames: vec![mk_img("https://example.com/f0.png")],
+        bounds: VisionPixelBounds::default(),
+    };
+    assert!(validate_media_support(&[], false, "text-only-model").is_ok());
+    assert!(validate_media_support(std::slice::from_ref(&img), true, "vlm-model").is_ok());
+    let err_img = validate_media_support(&[img], false, "text-only-model").unwrap_err();
+    assert!(err_img.to_string().contains("vision_unsupported"));
+    let err_vid = validate_media_support(&[vid], false, "text-only-model").unwrap_err();
+    assert!(err_vid.to_string().contains("vision_unsupported"));
 }
 
 #[test]
-fn deepseek_rejects_bad_media_before_submission() {
-    let meta = deepseek_meta();
-    let bounds = VisionPixelBounds::default();
-    let expand = |text: &str, item, overrides| {
-        expand_media_prompt_with(text, vec![item], &meta, overrides, |_| Ok(Vec::new()))
+fn test_mistral5_pixtral_2d_grid_and_unlimited_images() {
+    let meta = VisionModelMetadata {
+        arch: onecat_vision::VisionArch::MistralPixtral,
+        patch_size: 14,
+        temporal_patch_size: 1,
+        merge_size: 2,
+        min_pixels: 28 * 28,
+        max_pixels: 1540 * 1540,
+        max_image_tokens: 0,
+        max_image_edge: 1540,
+        vision_start_token_id: -1,
+        vision_end_token_id: 13,
+        image_token_id: 10,
+        image_break_token_id: 12,
     };
-    let image = RgbImage::solid(8, 8, [0; 3]).unwrap();
-    let video = DecodedMedia::Video {
-        frames: vec![image.clone()],
+    let bounds = VisionPixelBounds::default();
+    let tok = |seg: &str| Ok(seg.bytes().map(i32::from).collect());
+    // 56x84 image -> 2x3 merged grid -> [10,10,10,12, 10,10,10,13] (8 prompt tokens, 0 vision_start).
+    let text = format!("Hi{VISION_PLACEHOLDER}!");
+    let img = DecodedMedia::Image {
+        image: RgbImage::solid(84, 56, [12, 34, 56]).unwrap(),
         bounds,
     };
-    assert!(expand(VISION_PLACEHOLDER, video, bounds).is_err());
-    let item = DecodedMedia::Image { image, bounds };
-    assert!(expand(VIDEO_PLACEHOLDER, item.clone(), bounds).is_err());
-    assert!(expand("no placeholder", item.clone(), bounds).is_err());
-    let overrides = VisionPixelBounds {
-        min_pixels: Some(42 * 42),
-        ..bounds
-    };
-    assert!(expand(VISION_PLACEHOLDER, item, overrides).is_err());
-    let image = RgbImage::solid(16_384, 1, [0; 3]).unwrap();
-    let strip = DecodedMedia::Image { image, bounds };
-    assert!(expand(VISION_PLACEHOLDER, strip, bounds).is_err());
+    let prep = expand_media_prompt_with(&text, vec![img], &meta, bounds, tok).unwrap();
+    assert_eq!(prep.mrope_position_delta, 0);
+    assert_eq!(prep.vision_images[0].grid_thw, Some([1, 2, 3]));
+    assert_eq!(prep.vision_images[0].num_vision_tokens, 8);
+    assert_eq!(
+        &prep.prompt_tokens[2..10],
+        &[10, 10, 10, 12, 10, 10, 10, 13]
+    );
+    // 20 images in one request: zero image count cap.
+    let text20 = (0..20).map(|_| VISION_PLACEHOLDER).collect::<String>();
+    let imgs20 = (0..20)
+        .map(|i| DecodedMedia::Image {
+            image: RgbImage::solid(28, 28, [i as u8, 0, 0]).unwrap(),
+            bounds,
+        })
+        .collect();
+    let prep20 = expand_media_prompt_with(&text20, imgs20, &meta, bounds, tok).unwrap();
+    assert_eq!(prep20.vision_images.len(), 20);
+    assert_eq!(prep20.prompt_tokens.len(), 40);
 }

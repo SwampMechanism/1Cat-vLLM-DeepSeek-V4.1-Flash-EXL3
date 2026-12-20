@@ -6,10 +6,13 @@
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::lm_head as ops_lm_head;
+use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatBoundedLmHeadDesc, OnecatDtype, OnecatLmHeadQpnDesc,
-    OnecatNvfp4ArgmaxRemapDesc, OnecatQuantLayout, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatBoundedLmHeadDesc, OnecatDtype, OnecatGemmInt8Qpn8Desc,
+    OnecatLmHeadQpnDesc, OnecatLogitSoftcapDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatQuantLayout,
+    OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -18,6 +21,88 @@ use super::lm_head::UnifiedLmHead;
 use super::{is_unsupported, require_comm};
 
 impl UnifiedLmHead {
+    /// Masks padded tail vocabulary columns `[unpadded_vocab_size..vocab_size)` to `-inf` in
+    /// `self.d_logits` when this rank owns any tail rows (no-op for unpadded models and low ranks).
+    #[inline]
+    pub fn mask_padded_tail_fp16(&self, num_rows: i32, stream: OnecatStream) -> Result<()> {
+        let u = self.unpadded_vocab_size;
+        if u <= 0 || u >= self.vocab_size || num_rows <= 0 || (!self.sharded && self.rank != 0) {
+            return Ok(());
+        }
+        let (local_vocab, vocab_offset) = if self.sharded {
+            (self.vocab_local, self.vocab_offset)
+        } else {
+            (self.vocab_size, 0)
+        };
+        if vocab_offset + local_vocab <= u {
+            return Ok(());
+        }
+        ops_spec::logit_softcap_mask_fp16(
+            &OnecatLogitSoftcapDesc {
+                logits: self.d_logits.as_mut_ptr(),
+                num_rows,
+                local_vocab_size: local_vocab,
+                vocab_offset,
+                unpadded_vocab_size: u,
+                softcap: 0.0,
+                logits_fp32: false,
+            },
+            stream,
+        )
+    }
+
+    /// Applies optional `softcap * tanh(x / softcap)` and unpadded vocab tail mask on `d_logits`,
+    /// then updates `d_local_max_{vals,ids}` when `vocab_owned()` (TP-sharded or TP=1).
+    pub fn apply_softcap_mask_and_local_argmax(
+        &self,
+        num_rows: i32,
+        softcap: f32,
+        run_local_argmax: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if num_rows <= 0 || !self.is_active() || (!self.sharded && self.rank != 0) {
+            return Ok(());
+        }
+        let u = if self.unpadded_vocab_size > 0 {
+            self.unpadded_vocab_size
+        } else {
+            self.vocab_size
+        };
+        let (local_vocab, vocab_offset) = if self.sharded {
+            (self.vocab_local, self.vocab_offset)
+        } else {
+            (self.vocab_size, 0)
+        };
+        let needs_mask = u < self.vocab_size && vocab_offset + local_vocab > u;
+        if softcap > 0.0 || needs_mask {
+            ops_spec::logit_softcap_mask_fp16(
+                &OnecatLogitSoftcapDesc {
+                    logits: self.d_logits.as_mut_ptr(),
+                    num_rows,
+                    local_vocab_size: local_vocab,
+                    vocab_offset,
+                    unpadded_vocab_size: u,
+                    softcap: softcap.max(0.0),
+                    logits_fp32: false,
+                },
+                stream,
+            )?;
+        }
+        if run_local_argmax && self.vocab_owned() {
+            ops_lm_head::local_argmax_fp16(
+                DevicePtr::from_buf(&self.d_logits),
+                DeviceMutPtr::from_buf(&self.d_local_max_vals),
+                DeviceMutPtr::from_buf(&self.d_local_max_ids),
+                num_rows,
+                self.vocab_local,
+                self.vocab_offset,
+                stream,
+            )?;
+            self.mark_local_argmax_ready();
+        }
+        Ok(())
+    }
+
     /// Runs Qwen3.5/3.8 lossless `BoundedW8A8` Target Verify greedy argmax (`M <= 40`),
     /// falling back transparently to exact FP16 `project_and_local_argmax` + `finish_greedy_argmax`.
     #[allow(clippy::too_many_arguments)]
@@ -197,10 +282,7 @@ impl UnifiedLmHead {
     ) -> Result<()> {
         if self.tp_size > 1 {
             let comm_ref = require_comm(comm, "packed greedy argmax")?;
-            if (self.tp_size == 2 || self.tp_size == 4)
-                && num_rows <= 512
-                && comm_ref.has_nvlink_p2p()
-            {
+            if (self.tp_size == 2 || self.tp_size == 4) && num_rows <= 512 {
                 match ops_comm::top1x_argmax(
                     comm_ref,
                     DevicePtr::from_buf(&self.d_local_argmax_packed),
@@ -257,7 +339,8 @@ impl UnifiedLmHead {
         if self.vocab_owned()
             && num_rows > 0
             && num_rows <= 64
-            && matches!(self.hidden_size, 2048 | 2560)
+            && self.hidden_size >= 1024
+            && (self.hidden_size % 128) == 0
             && let (Some(pw4), Some(fp16_ptr)) =
                 (self.qpn4_draft.as_ref(), self.weight.as_fp16_ptr())
         {
@@ -353,10 +436,11 @@ impl UnifiedLmHead {
         if self.vocab_owned()
             && num_rows > 0
             && num_rows <= 64
-            && matches!(self.hidden_size, 2048 | 2560)
+            && self.hidden_size >= 1024
+            && (self.hidden_size % 128) == 0
         {
             if let Some(ref hot) = self.hot_qpn_draft {
-                if num_rows <= 16 || self.hidden_size == 2560 {
+                if num_rows <= 16 || self.hidden_size >= 2560 {
                     ops_lm_head::lm_head_int4_qpn4_hot_argmax_sm70(
                         &OnecatLmHeadQpnDesc {
                             input: lm_input.as_ptr(),
@@ -404,7 +488,7 @@ impl UnifiedLmHead {
                     stream,
                 );
             }
-            if (num_rows <= 16 || self.hidden_size == 2560)
+            if (num_rows <= 16 || self.hidden_size >= 2560)
                 && let Some(ref pw4) = self.qpn4_draft
             {
                 ops_lm_head::lm_head_int4_qpn4_argmax_sm70(
@@ -474,6 +558,152 @@ impl UnifiedLmHead {
             true,
             ws_ptr,
             ws_bytes,
+            stream,
+        )
+    }
+
+    /// Returns `true` when INT4-QPN4 coarse + exact FP16 Stage-2 certified local argmax is ready.
+    #[inline]
+    pub fn has_qpn4_certify(&self) -> bool {
+        self.vocab_owned() && self.qpn4_draft.is_some() && self.weight.as_fp16_ptr().is_some()
+    }
+
+    /// Projects `[num_rows, hidden_size]` into local `d_local_max_vals` / `d_local_max_ids` via
+    /// INT4-QPN4 Stage-1 + exact FP16 Stage-2 certification (64 cands/rank = 256 global on TP4).
+    /// Returns `Ok(true)` when executed; `Ok(false)` when caller should run exact FP16 fallback.
+    pub fn project_qpn4_certify_local_argmax(
+        &self,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        if self.vocab_owned()
+            && (1..=512).contains(&num_rows)
+            && let (Some(pw4), Some(fp16_ptr)) =
+                (self.qpn4_draft.as_ref(), self.weight.as_fp16_ptr())
+        {
+            ops_lm_head::lm_head_int4_qpn4_certify_fp16_sm70(
+                &OnecatLmHeadQpnDesc {
+                    input: lm_input.as_ptr(),
+                    codes: pw4.codes.as_ptr(),
+                    scales_f16: pw4.scales_f16.as_ptr(),
+                    fp16_weight: fp16_ptr.as_ptr(),
+                    out_vals: DeviceMutPtr::from_buf(&self.d_local_max_vals)
+                        .as_typed_mut_ptr::<f32>(),
+                    out_ids: DeviceMutPtr::from_buf(&self.d_local_max_ids)
+                        .as_typed_mut_ptr::<i32>(),
+                    m: num_rows,
+                    n: self.vocab_local,
+                    k: self.hidden_size,
+                    vocab_offset: self.vocab_offset,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            self.mark_local_argmax_ready();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Projects `[num_rows, hidden_size]` into `self.d_logits` using prepacked INT8-QPN8 HMMA884
+    /// (47 dB SQNR, 2x smaller HBM traffic for speculative draft logits), falling back to exact
+    /// FP16 `project_logits_only` when QPN8 is unavailable or `num_rows > 512`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_qpn8_logits_only(
+        &self,
+        sess: &Session,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        hmma_max_m: i32,
+        min_hmma_vocab: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.vocab_owned()
+            && (1..=512).contains(&num_rows)
+            && let Some(pw8) = self.qpn8_target.as_ref()
+        {
+            let mut outs = [self.d_logits.as_mut_ptr()];
+            let n_list = [self.vocab_local];
+            ops_linear::gemm_int8_qpn8_sm70(
+                &OnecatGemmInt8Qpn8Desc {
+                    a: lm_input.as_ptr(),
+                    codes: pw8.codes.as_ptr(),
+                    scales_f16: pw8.scales_f16.as_ptr(),
+                    outputs: outs.as_mut_ptr(),
+                    n_list: n_list.as_ptr(),
+                    num_outs: 1,
+                    m: num_rows,
+                    k: self.hidden_size,
+                    alpha: 1.0,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            return Ok(());
+        }
+        self.project_logits_only(
+            sess,
+            lm_input,
+            num_rows,
+            ws_ptr,
+            ws_bytes,
+            hmma_max_m,
+            min_hmma_vocab,
+            stream,
+        )
+    }
+
+    /// Projects `[num_rows, hidden_size]` into `self.d_logits` using prepacked INT4-QPN4 HMMA884
+    /// (2x smaller HBM traffic than QPN8 for speculative draft logits, zero extra VRAM since
+    /// `qpn4_draft` is already packed for certified target verify), falling back to QPN8 / FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_qpn4_logits_only(
+        &self,
+        sess: &Session,
+        lm_input: DevicePtr,
+        num_rows: i32,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        hmma_max_m: i32,
+        min_hmma_vocab: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.vocab_owned()
+            && (1..=512).contains(&num_rows)
+            && (self.vocab_local % 32) == 0
+            && (self.hidden_size % 64) == 0
+            && let Some(pw4) = self.qpn4_draft.as_ref()
+        {
+            let mut outs = [self.d_logits.as_mut_ptr()];
+            let n_list = [self.vocab_local];
+            ops_linear::gemm_int4_qpn4_sm70(
+                &OnecatGemmInt8Qpn8Desc {
+                    a: lm_input.as_ptr(),
+                    codes: pw4.codes.as_ptr(),
+                    scales_f16: pw4.scales_f16.as_ptr(),
+                    outputs: outs.as_mut_ptr(),
+                    n_list: n_list.as_ptr(),
+                    num_outs: 1,
+                    m: num_rows,
+                    k: self.hidden_size,
+                    alpha: 1.0,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            return Ok(());
+        }
+        self.project_qpn8_logits_only(
+            sess,
+            lm_input,
+            num_rows,
+            ws_ptr,
+            ws_bytes,
+            hmma_max_m,
+            min_hmma_vocab,
             stream,
         )
     }

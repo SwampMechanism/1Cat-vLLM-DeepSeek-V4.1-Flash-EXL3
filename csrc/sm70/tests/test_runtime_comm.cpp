@@ -166,7 +166,8 @@ bool test_abi_and_error() {
       static_cast<uint32_t>(ONECAT_CAP_FP8_EMULATED) |
       static_cast<uint32_t>(ONECAT_CAP_LORA_BGMV) |
       static_cast<uint32_t>(ONECAT_CAP_MOE_GEGLU) |
-      static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE);
+      static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE) |
+      static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
   CHECK_TRUE((bi.caps_mask & expected_caps) == expected_caps,
              "expected SM70 backend capability bits missing");
   std::printf("[PASS] test_abi_and_error (ABI=%u, arch=%s, lib=%s, caps=0x%x)\n",
@@ -216,6 +217,10 @@ bool test_device_session_events(int32_t dev_count) {
   CHECK_OK(onecat_memset_async(dev_buf, 0x5A, kBytes, hi_stream));
   CHECK_OK(onecat_event_record(ev_end, hi_stream));
   CHECK_OK(onecat_event_sync(ev_end));
+
+  bool ev_ready = false;
+  CHECK_OK(onecat_event_query(ev_end, &ev_ready));
+  CHECK_TRUE(ev_ready, "synced event must report ready");
 
   float us = -1.0f;
   CHECK_OK(onecat_event_elapsed_us(ev_start, ev_end, &us));
@@ -557,6 +562,26 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
   std::printf("  Testing Local P2P Comm with world_size=%d (nvlink_p2p=%s)\n",
               W, onecat_comm_has_nvlink_p2p(comms[0]) ? "true" : "false");
 
+  // A direct PCIe transport must not advertise NVLink-only operations.
+  for (int r = 0; r < W; ++r) {
+    OnecatDeviceInfo info{};
+    CHECK_OK(onecat_device_query(r, &info));
+    const uint32_t peers = ((1u << W) - 1u) & ~(1u << r);
+    if ((info.nvlink_peers_mask & peers) != peers) {
+      CHECK_TRUE(!onecat_comm_has_nvlink_p2p(comms[r]),
+                 "partial NVLink mesh advertised as full");
+      void* slot0[3]{};
+      void* slot1[3]{};
+      uint32_t* gen = nullptr;
+      int32_t size = 0, rank = 0;
+      int64_t capacity = 0;
+      CHECK_TRUE(onecat_comm_get_direct_push_mailbox(
+                     comms[r], slot0, slot1, &gen, &size, &rank, &capacity) ==
+                     ONECAT_ERR_UNSUPPORTED,
+                 "NVLink DirectPush exposed on PCIe");
+    }
+  }
+
   // Helper to run rank-parallel collective lambdas.
   auto run_all_ranks = [&](auto&& fn) -> bool {
     std::atomic<bool> ok{true};
@@ -584,6 +609,18 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                                  &bufs[static_cast<size_t>(r)]));
     }
 
+    // A zero-sized participant must fail with its peers, not silently leave
+    // a pending host barrier or a polling device kernel. Reuse the same group.
+    if (W > 1 && onecat_comm_has_nvlink_p2p(comms[0])) {
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   return onecat_comm_broadcast_weights(comms[r], bufs[r], r ? 0 : 8,
+                                                         streams[r]) != ONECAT_OK;
+                 }), "replication accepted inconsistent extents");
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   return onecat_comm_broadcast_weights(comms[r], nullptr, 0,
+                                                         streams[r]) == ONECAT_OK;
+                 }), "empty replication after mismatch failed");
+    }
     // Test broadcasting from root = 0 AND (if W > 1) root = W - 1!
     std::vector<int32_t> roots = {0};
     if (W > 1) {
@@ -608,6 +645,20 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
         }
       }
 
+      if (root == 0) {
+        CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                     return onecat_comm_broadcast_weights(comms[r], bufs[r], kBcastBytes,
+                                                           streams[r]) == ONECAT_OK &&
+                            onecat_stream_sync(streams[r]) == ONECAT_OK;
+                   }), "coordinated replication failed");
+        std::vector<uint32_t> copy(n_u32);
+        for (int32_t r = 1; r < W; ++r) {
+          CHECK_OK(onecat_memcpy_d2h_async(copy.data(), bufs[r], kBcastBytes, streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(copy == h_root, "coordinated replication byte mismatch");
+          CHECK_OK(onecat_memset_async(bufs[r], 0, kBcastBytes, streams[r]));
+        }
+      }
       const bool ok = run_all_ranks([&](int32_t r) {
         if (onecat_comm_broadcast(comms[static_cast<size_t>(r)],
                                   bufs[static_cast<size_t>(r)], kBcastBytes,
@@ -671,6 +722,77 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
         "  [BENCH] NVLink Broadcast 64 MiB (%d GPUs): %.1f us | eff %.2f GB/s "
         "| agg P2P %.2f GB/s\n",
         W, dt * 1e6, eff_gbps, agg_gbps);
+
+    // Verify 4-byte (<16B) single-token broadcast & top1x_argmax are CUDA-Graph safe
+    // on BOTH NVLink P2P and host-mapped zero-copy PCIe LL comm!
+    if (W == 2 || W == 4) {
+      std::vector<void*> d_tok(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_pk(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_out(static_cast<size_t>(W), nullptr);
+      std::vector<OnecatGraphCache> gc(static_cast<size_t>(W), nullptr);
+      constexpr int32_t kRows = 8;
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_vram_alloc(sessions[r], 4, &d_tok[r]));
+        CHECK_OK(onecat_vram_alloc(sessions[r], kRows * 8, &d_pk[r]));
+        CHECK_OK(onecat_vram_alloc(sessions[r], kRows * 4, &d_out[r]));
+        CHECK_OK(onecat_graph_cache_create(sessions[r], &gc[r]));
+      }
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   if (onecat_graph_begin_capture(gc[r], streams[r]) != ONECAT_OK)
+                     return false;
+                   if (onecat_comm_broadcast(comms[r], d_tok[r], 4, 0, streams[r]) !=
+                       ONECAT_OK)
+                     return false;
+                   if (onecat_comm_top1x_argmax(
+                           comms[r], d_pk[r], static_cast<int32_t*>(d_out[r]),
+                           kRows, streams[r]) != ONECAT_OK)
+                     return false;
+                   return onecat_graph_end_capture(gc[r], 77u, streams[r]) ==
+                          ONECAT_OK;
+                 }),
+                 "4B broadcast + top1x_argmax CUDA Graph capture failed");
+      for (int iter = 0; iter < 16; ++iter) {
+        const int32_t exp_tok = 42000 + iter;
+        for (int32_t r = 0; r < W; ++r) {
+          const int32_t init_tok = (r == 0) ? exp_tok : -1;
+          CHECK_OK(onecat_memcpy_h2d_async(d_tok[r], &init_tok, 4, streams[r]));
+          uint32_t pk[kRows * 2];
+          for (int32_t row = 0; row < kRows; ++row) {
+            const float val = (r == (row + iter) % W) ? 10.0f : static_cast<float>(r);
+            uint32_t vbits = 0;
+            std::memcpy(&vbits, &val, sizeof(vbits));
+            pk[row * 2] = vbits;
+            pk[row * 2 + 1] = static_cast<uint32_t>(r * 1000 + row);
+          }
+          CHECK_OK(onecat_memcpy_h2d_async(d_pk[r], pk, sizeof(pk), streams[r]));
+        }
+        CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                     return onecat_graph_launch(gc[r], 77u, streams[r]) ==
+                            ONECAT_OK;
+                   }),
+                   "4B broadcast + top1x_argmax CUDA Graph replay failed");
+        for (int32_t r = 0; r < W; ++r) {
+          int32_t got_tok = 0;
+          int32_t got_ids[kRows] = {};
+          CHECK_OK(onecat_memcpy_d2h_async(&got_tok, d_tok[r], 4, streams[r]));
+          CHECK_OK(
+              onecat_memcpy_d2h_async(got_ids, d_out[r], sizeof(got_ids), streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(got_tok == exp_tok, "4B graph broadcast token mismatch");
+          for (int32_t row = 0; row < kRows; ++row) {
+            const int32_t win_r = (row + iter) % W;
+            CHECK_TRUE(got_ids[row] == win_r * 1000 + row,
+                       "graph top1x_argmax winner mismatch");
+          }
+        }
+      }
+      for (int32_t r = 0; r < W; ++r) {
+        onecat_graph_cache_destroy(gc[r]);
+        onecat_vram_free(sessions[r], d_out[r]);
+        onecat_vram_free(sessions[r], d_pk[r]);
+        onecat_vram_free(sessions[r], d_tok[r]);
+      }
+    }
 
     for (int32_t r = 0; r < W; ++r) {
       onecat_vram_free(sessions[static_cast<size_t>(r)],
@@ -747,8 +869,8 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                  "P2P AllReduce FP16 exceeded FP64 reference tolerance");
 
       // Also verify in-place single-host-thread sequential launch (proves
-      // host-free device barrier!).
-      if (onecat_comm_has_nvlink_p2p(comms[0]) || W == 1) {
+      // host-free device barrier on BOTH NVLink P2P and host-mapped PCIe!).
+      {
         for (int32_t r = 0; r < W; ++r) {
           CHECK_OK(onecat_memcpy_h2d_async(d_out[static_cast<size_t>(r)],
                                            h_in[static_cast<size_t>(r)].data(),
@@ -914,6 +1036,54 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     }
   }
 
+  // TP4 in-place AllGather. Each source uses 4 MiB chunks. A short
+  // fifth chunk reuses the third chunk's staging slot while other CTAs may
+  // still be reading it. Distinguish sources, offsets and successive calls.
+  if (W == 4) {
+    constexpr size_t kHidden = 10240;
+    constexpr size_t kMaxCount = 4096 * kHidden / 4;
+    std::vector<void*> buffers(4);
+    for (int r = 0; r < W; ++r) {
+      CHECK_OK(onecat_vram_alloc(sessions[r], W * kMaxCount * sizeof(uint16_t),
+                                 &buffers[r]));
+    }
+    std::vector<uint16_t> expected(W * kMaxCount);
+    std::vector<uint16_t> actual(W * kMaxCount);
+    for (size_t rows : {4096u, 4080u, 2032u}) {
+      const size_t count = rows * kHidden / 4;
+      const size_t bytes = count * sizeof(uint16_t);
+      for (int trial = 0; trial < 4; ++trial) {
+        for (int r = 0; r < W; ++r) {
+          auto* src = expected.data() + r * count;
+          for (size_t i = 0; i < count; ++i) {
+            src[i] =
+                static_cast<uint16_t>(1 + (4 * r + trial) * 1024 + i % 1021);
+          }
+          auto* dst = static_cast<uint16_t*>(buffers[r]) + r * count;
+          CHECK_OK(onecat_memcpy_h2d_async(dst, src, bytes, streams[r]));
+        }
+        CHECK_TRUE(run_all_ranks([&](int r) {
+                     auto* src = static_cast<uint16_t*>(buffers[r]) + r * count;
+                     return onecat_comm_all_gather(comms[r], src, buffers[r],
+                                                   count, ONECAT_DTYPE_FP16,
+                                                   streams[r]) == ONECAT_OK;
+                   }),
+                   "in-place AllGather failed");
+        for (int r = 0; r < W; ++r) {
+          CHECK_OK(onecat_memcpy_d2h_async(actual.data(), buffers[r], W * bytes,
+                                           streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(std::equal(expected.begin(), expected.begin() + W * count,
+                                actual.begin()),
+                     "in-place AllGather staging slot mismatch");
+        }
+      }
+    }
+    for (int r = 0; r < W; ++r) {
+      onecat_vram_free(sessions[r], buffers[r]);
+    }
+  }
+
   // --- 8d. Fused P2P AllReduce + Residual Add + RMSNorm (Standard & Gemma) ---
   {
     const float eps = 1e-6f;
@@ -1060,6 +1230,177 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     }
   }
 
+  // Test 7c2: 1-stage push Sandwich-RMSNorm (H=6656, M=16, post_gemma + next_gemma + K16 twin).
+  if ((W == 2 || W == 4) && onecat_comm_has_nvlink_p2p(comms[0])) {
+    const int32_t hidden_size = 6656;
+    const int32_t num_tokens = 16;
+    const float post_eps = 1e-8f;
+    const float next_eps = 1e-5f;
+    const size_t total_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size);
+    const size_t act_bytes = total_elems * sizeof(uint16_t);
+    const size_t w_bytes = static_cast<size_t>(hidden_size) * sizeof(uint16_t);
+
+    for (bool next_gemma : {true, false}) {
+      std::vector<uint16_t> h_post_w(static_cast<size_t>(hidden_size));
+      std::vector<uint16_t> h_next_w(static_cast<size_t>(hidden_size));
+      for (int32_t d = 0; d < hidden_size; ++d) {
+        h_post_w[static_cast<size_t>(d)] =
+            float_to_fp16(0.15f * std::sin(static_cast<float>(d) * 0.011f));
+        h_next_w[static_cast<size_t>(d)] = float_to_fp16(
+            (next_gemma ? 0.1f : 1.0f) +
+            0.12f * std::cos(static_cast<float>(d) * 0.013f));
+      }
+      std::vector<uint16_t> h_res(total_elems);
+      for (size_t i = 0; i < total_elems; ++i) {
+        h_res[i] =
+            float_to_fp16(0.4f * std::cos(static_cast<float>(i % 521) * 0.019f));
+      }
+      std::vector<std::vector<uint16_t>> h_hid(
+          static_cast<size_t>(W), std::vector<uint16_t>(total_elems));
+      std::vector<void*> d_hid(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_res(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_pw(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_nw(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_k16(static_cast<size_t>(W), nullptr);
+      for (int32_t r = 0; r < W; ++r) {
+        const size_t ru = static_cast<size_t>(r);
+        CHECK_OK(onecat_vram_alloc(sessions[ru], act_bytes, &d_hid[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], act_bytes, &d_res[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], w_bytes, &d_pw[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], w_bytes, &d_nw[ru]));
+        CHECK_OK(onecat_vram_alloc(sessions[ru], act_bytes, &d_k16[ru]));
+        for (size_t i = 0; i < total_elems; ++i) {
+          h_hid[ru][i] = float_to_fp16(
+              0.25f * std::sin(static_cast<float>(i % 739) * 0.017f +
+                               static_cast<float>(r) * 0.4f));
+        }
+        CHECK_OK(onecat_memcpy_h2d_async(d_hid[ru], h_hid[ru].data(), act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_res[ru], h_res.data(), act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_pw[ru], h_post_w.data(), w_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_nw[ru], h_next_w.data(), w_bytes,
+                                         streams[ru]));
+      }
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+      }
+
+      std::vector<double> ref_res(total_elems, 0.0);
+      std::vector<double> ref_out(total_elems, 0.0);
+      for (int32_t t = 0; t < num_tokens; ++t) {
+        std::vector<double> ar(static_cast<size_t>(hidden_size), 0.0);
+        double sq1 = 0.0;
+        for (int32_t d = 0; d < hidden_size; ++d) {
+          const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+          double acc = 0.0;
+          for (int32_t r = 0; r < W; ++r) {
+            acc += static_cast<double>(
+                fp16_to_float(h_hid[static_cast<size_t>(r)][idx]));
+          }
+          ar[static_cast<size_t>(d)] = acc;
+          sq1 += acc * acc;
+        }
+        const double inv1 =
+            1.0 / std::sqrt(sq1 / static_cast<double>(hidden_size) +
+                            static_cast<double>(post_eps));
+        double sq2 = 0.0;
+        for (int32_t d = 0; d < hidden_size; ++d) {
+          const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+          const double pw =
+              static_cast<double>(fp16_to_float(h_post_w[static_cast<size_t>(d)])) +
+              1.0;
+          const double post = ar[static_cast<size_t>(d)] * inv1 * pw;
+          const double rn =
+              static_cast<double>(fp16_to_float(h_res[idx])) + post;
+          ref_res[idx] = rn;
+          sq2 += rn * rn;
+        }
+        const double inv2 =
+            1.0 / std::sqrt(sq2 / static_cast<double>(hidden_size) +
+                            static_cast<double>(next_eps));
+        for (int32_t d = 0; d < hidden_size; ++d) {
+          const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+          const double nw =
+              static_cast<double>(fp16_to_float(h_next_w[static_cast<size_t>(d)])) +
+              (next_gemma ? 1.0 : 0.0);
+          ref_out[idx] = ref_res[idx] * inv2 * nw;
+        }
+      }
+
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   const size_t ru = static_cast<size_t>(r);
+                   OnecatCommSandwichNormDesc sd{};
+                   sd.hidden_inout = d_hid[ru];
+                   sd.residual_inout = d_res[ru];
+                   sd.post_norm_weight = d_pw[ru];
+                   sd.next_norm_weight = d_nw[ru];
+                   sd.k16_output = d_k16[ru];
+                   sd.num_tokens = num_tokens;
+                   sd.hidden_size = hidden_size;
+                   sd.post_eps = post_eps;
+                   sd.next_eps = next_eps;
+                   sd.post_gemma_style = true;
+                   sd.next_gemma_style = next_gemma;
+                   sd.recv_only = false;
+                   return onecat_comm_1stage_push_sandwich_norm_fp16(
+                              comms[ru], &sd, streams[ru]) == ONECAT_OK;
+                 }),
+                 "1-stage push sandwich norm failed");
+
+      double max_res_err = 0.0;
+      double max_out_err = 0.0;
+      std::vector<uint16_t> got_hid(total_elems);
+      std::vector<uint16_t> got_res(total_elems);
+      std::vector<uint16_t> got_k16(total_elems);
+      for (int32_t r = 0; r < W; ++r) {
+        const size_t ru = static_cast<size_t>(r);
+        CHECK_OK(onecat_stream_sync(streams[ru]));
+        CHECK_OK(onecat_memcpy_d2h_async(got_hid.data(), d_hid[ru], act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_d2h_async(got_res.data(), d_res[ru], act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_memcpy_d2h_async(got_k16.data(), d_k16[ru], act_bytes,
+                                         streams[ru]));
+        CHECK_OK(onecat_stream_sync(streams[ru]));
+        for (int32_t t = 0; t < num_tokens; ++t) {
+          for (int32_t d = 0; d < hidden_size; ++d) {
+            const size_t idx = static_cast<size_t>(t) * hidden_size + d;
+            max_res_err = std::max(
+                max_res_err,
+                std::fabs(static_cast<double>(fp16_to_float(got_res[idx])) -
+                          ref_res[idx]));
+            max_out_err = std::max(
+                max_out_err,
+                std::fabs(static_cast<double>(fp16_to_float(got_hid[idx])) -
+                          ref_out[idx]));
+            const size_t k16_idx =
+                (static_cast<size_t>(d >> 4) * static_cast<size_t>(num_tokens) +
+                 static_cast<size_t>(t)) *
+                    16u +
+                static_cast<size_t>(d & 15);
+            CHECK_TRUE(got_k16[k16_idx] == got_hid[idx],
+                       "1-stage push sandwich norm K16 twin mismatch");
+          }
+        }
+        onecat_vram_free(sessions[ru], d_hid[ru]);
+        onecat_vram_free(sessions[ru], d_res[ru]);
+        onecat_vram_free(sessions[ru], d_pw[ru]);
+        onecat_vram_free(sessions[ru], d_nw[ru]);
+        onecat_vram_free(sessions[ru], d_k16[ru]);
+      }
+      CHECK_TRUE(max_res_err <= 5e-3, "sandwich norm residual error too high");
+      CHECK_TRUE(max_out_err <= 5e-3, "sandwich norm output error too high");
+      std::printf(
+          "  [PASS] 1-Stage Push Sandwich-RMSNorm (next_gemma=%d, tokens=%d, "
+          "H=%d, K16=bit-exact): res_err=%.2e, out_err=%.2e\n",
+          static_cast<int>(next_gemma), num_tokens, hidden_size, max_res_err,
+          max_out_err);
+    }
+  }
+
   // Test 7d: 1-hop NVLink P2P Pair Exchange (`r <-> r ^ 1`, single + multi-chunk,
   // with and without fused `self_dst` copy).
   if ((W & 1) == 0) {
@@ -1136,6 +1477,107 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
       }
     }
     std::printf("  [PASS] NVLink P2P PairExchange (64B..3MiB, self_dst=0/1)\n");
+  }
+
+  // Test 7e: NVLink P2P All-to-All (1-RTT LL 64B..256KiB + chunked push-write
+  // 512KiB..6MiB + interleaved AllGather LL/chunked sharing LL ring!).
+  {
+    const size_t a2a_slices[] = {64u, 98304u, 262144u, 524288u,
+                                 5u * 1024u * 1024u};
+    for (size_t slice_bytes : a2a_slices) {
+      const size_t n_u32_slice = slice_bytes / sizeof(uint32_t);
+      const size_t total_bytes = slice_bytes * static_cast<size_t>(W);
+      std::vector<void*> d_send(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_recv(static_cast<size_t>(W), nullptr);
+      for (int32_t r = 0; r < W; ++r) {
+        std::vector<uint32_t> h_in(n_u32_slice * static_cast<size_t>(W));
+        for (int32_t dst = 0; dst < W; ++dst) {
+          for (size_t i = 0; i < n_u32_slice; ++i) {
+            h_in[static_cast<size_t>(dst) * n_u32_slice + i] =
+                static_cast<uint32_t>((r << 24) | (dst << 20) | (i & 0xFFFFFu));
+          }
+        }
+        CHECK_OK(onecat_vram_alloc(sessions[static_cast<size_t>(r)],
+                                   total_bytes, &d_send[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_vram_alloc(sessions[static_cast<size_t>(r)],
+                                   total_bytes, &d_recv[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_memcpy_h2d_async(d_send[static_cast<size_t>(r)],
+                                         h_in.data(), total_bytes,
+                                         streams[static_cast<size_t>(r)]));
+      }
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   if (onecat_comm_all_to_all(
+                           comms[static_cast<size_t>(r)],
+                           d_send[static_cast<size_t>(r)],
+                           d_recv[static_cast<size_t>(r)], slice_bytes,
+                           ONECAT_DTYPE_UINT8,
+                           streams[static_cast<size_t>(r)]) != ONECAT_OK) {
+                     return false;
+                   }
+                   return onecat_stream_sync(streams[static_cast<size_t>(r)]) ==
+                          ONECAT_OK;
+                 }),
+                 "P2P all_to_all failed");
+
+      std::vector<uint32_t> h_out(n_u32_slice * static_cast<size_t>(W), 0u);
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_memcpy_d2h_async(h_out.data(),
+                                         d_recv[static_cast<size_t>(r)],
+                                         total_bytes,
+                                         streams[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+        const size_t step = (n_u32_slice > 1024) ? 997 : 1;
+        for (int32_t src = 0; src < W; ++src) {
+          for (size_t i = 0; i < n_u32_slice; i += step) {
+            const uint32_t got =
+                h_out[static_cast<size_t>(src) * n_u32_slice + i];
+            const uint32_t exp =
+                static_cast<uint32_t>((src << 24) | (r << 20) | (i & 0xFFFFFu));
+            CHECK_TRUE(got == exp, "P2P all_to_all data mismatch");
+          }
+        }
+        // Also test interleaved AllGather of the same slice_bytes to prove
+        // shared LL ring slot rotation between AllToAll and AllGather!
+        CHECK_OK(onecat_memset_async(d_recv[static_cast<size_t>(r)], 0,
+                                     total_bytes,
+                                     streams[static_cast<size_t>(r)]));
+      }
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   if (onecat_comm_all_gather(
+                           comms[static_cast<size_t>(r)],
+                           d_send[static_cast<size_t>(r)],
+                           d_recv[static_cast<size_t>(r)], slice_bytes,
+                           ONECAT_DTYPE_UINT8,
+                           streams[static_cast<size_t>(r)]) != ONECAT_OK) {
+                     return false;
+                   }
+                   return onecat_stream_sync(streams[static_cast<size_t>(r)]) ==
+                          ONECAT_OK;
+                 }),
+                 "interleaved P2P all_gather failed");
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_memcpy_d2h_async(h_out.data(),
+                                         d_recv[static_cast<size_t>(r)],
+                                         total_bytes,
+                                         streams[static_cast<size_t>(r)]));
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+        const size_t step = (n_u32_slice > 1024) ? 997 : 1;
+        for (int32_t src = 0; src < W; ++src) {
+          for (size_t i = 0; i < n_u32_slice; i += step) {
+            const uint32_t got =
+                h_out[static_cast<size_t>(src) * n_u32_slice + i];
+            const uint32_t exp =
+                static_cast<uint32_t>((src << 24) | (i & 0xFFFFFu));
+            CHECK_TRUE(got == exp, "interleaved P2P all_gather mismatch");
+          }
+        }
+        onecat_vram_free(sessions[static_cast<size_t>(r)],
+                         d_send[static_cast<size_t>(r)]);
+        onecat_vram_free(sessions[static_cast<size_t>(r)],
+                         d_recv[static_cast<size_t>(r)]);
+      }
+    }
+    std::printf("  [PASS] NVLink P2P AllToAll + Interleaved AllGather (64B..5MiB)\n");
   }
 
   for (int32_t r = 0; r < W; ++r) {
@@ -1618,37 +2060,47 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
         CHECK_OK(onecat_stream_sync(main_st[r]));
         CHECK_OK(onecat_stream_sync(lane_st[r]));
       }
-      // Eagerly create BOTH main_hc and lane_hc in lockstep before concurrent run.
-      std::atomic<bool> hc_init_ok{true};
-      {
-        std::vector<std::thread> ith;
-        for (int32_t r = 0; r < 4; ++r) {
-          ith.emplace_back([&, r]() {
-            if (onecat_hc_prefill_peer_create(
-                    main_s[r], main_c[r], 1024, 2048,
-                    onecat_session_compute_stream(main_s[r]),
-                    &main_hc[r]) != ONECAT_OK) {
-              hc_init_ok.store(false);
-            }
-          });
+      // Eagerly create BOTH main_hc and lane_hc in lockstep before concurrent run
+      // on full-mesh NVLink; on PCIe/host-mapped comm verify it cleanly returns
+      // ONECAT_ERR_UNSUPPORTED so remote VRAM BAR writes are never attempted.
+      if (onecat_comm_has_nvlink_p2p(main_c[0])) {
+        std::atomic<bool> hc_init_ok{true};
+        {
+          std::vector<std::thread> ith;
+          for (int32_t r = 0; r < 4; ++r) {
+            ith.emplace_back([&, r]() {
+              if (onecat_hc_prefill_peer_create(
+                      main_s[r], main_c[r], 1024, 2048,
+                      onecat_session_compute_stream(main_s[r]),
+                      &main_hc[r]) != ONECAT_OK) {
+                hc_init_ok.store(false);
+              }
+            });
+          }
+          for (auto& t : ith) t.join();
         }
-        for (auto& t : ith) t.join();
-      }
-      {
-        std::vector<std::thread> ith;
-        for (int32_t r = 0; r < 4; ++r) {
-          ith.emplace_back([&, r]() {
-            if (onecat_hc_prefill_peer_create(
-                    lane_s[r], lane_c[r], 1024, 2048,
-                    onecat_session_compute_stream(lane_s[r]),
-                    &lane_hc[r]) != ONECAT_OK) {
-              hc_init_ok.store(false);
-            }
-          });
+        {
+          std::vector<std::thread> ith;
+          for (int32_t r = 0; r < 4; ++r) {
+            ith.emplace_back([&, r]() {
+              if (onecat_hc_prefill_peer_create(
+                      lane_s[r], lane_c[r], 1024, 2048,
+                      onecat_session_compute_stream(lane_s[r]),
+                      &lane_hc[r]) != ONECAT_OK) {
+                hc_init_ok.store(false);
+              }
+            });
+          }
+          for (auto& t : ith) t.join();
         }
-        for (auto& t : ith) t.join();
+        CHECK_TRUE(hc_init_ok.load(), "eager dual HcPeerPool creation failed");
+      } else {
+        CHECK_TRUE(onecat_hc_prefill_peer_create(
+                       main_s[0], main_c[0], 1024, 2048,
+                       onecat_session_compute_stream(main_s[0]),
+                       &main_hc[0]) == ONECAT_ERR_UNSUPPORTED,
+                   "HcPeerPool must return UNSUPPORTED without full-mesh NVLink");
       }
-      CHECK_TRUE(hc_init_ok.load(), "eager dual HcPeerPool creation failed");
 
       std::atomic<bool> dual_gemm_ok{true};
       std::vector<std::thread> gth;
@@ -1746,6 +2198,9 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
         CHECK_OK(onecat_memset_async(d_ps[r], r + 1, pair_bytes, st16[r]));
         CHECK_OK(onecat_stream_sync(st16[r]));
       }
+      const bool push_supported = onecat_comm_has_nvlink_p2p(lane_c[0]);
+      const auto expected_push =
+          push_supported ? ONECAT_OK : ONECAT_ERR_UNSUPPORTED;
       std::atomic<bool> ok16{true};
       std::vector<std::thread> th16;
       for (int32_t r = 0; r < 4; ++r) {
@@ -1761,8 +2216,8 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
           pd.gemma_style = false;
           pd.recv_only = false;
           for (int it = 0; it < 4; ++it) {
-            if (onecat_comm_1stage_push_rms_norm_fp16(lane_c[r], &pd, st16[r]) !=
-                ONECAT_OK) {
+            if (onecat_comm_1stage_push_rms_norm_fp16(
+                    lane_c[r], &pd, st16[r]) != expected_push) {
               ok16.store(false);
               return;
             }
@@ -1779,22 +2234,31 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
       for (auto& t : th16) t.join();
       CHECK_TRUE(ok16.load(),
                  "16-SM Green Context 64-tok push_rms_norm + 2 MiB pair_exchange failed");
-      // Verify K16 twin matches normed hidden_inout on every token (0..63), including >16!
-      std::vector<uint16_t> h_out(static_cast<size_t>(kPushToks) * kPushH);
-      std::vector<uint16_t> h_k16(static_cast<size_t>(kPushToks) * kPushH);
-      CHECK_OK(onecat_memcpy_d2h_async(h_out.data(), d_ph[0], push_bytes, st16[0]));
-      CHECK_OK(onecat_memcpy_d2h_async(h_k16.data(), d_pk16[0], push_bytes, st16[0]));
-      CHECK_OK(onecat_stream_sync(st16[0]));
-      for (int32_t t = 0; t < kPushToks; ++t) {
-        for (int32_t c = 0; c < kPushH; c += 257) {
-          const size_t k16_pos =
-              (static_cast<size_t>(c >> 4) * kPushToks + static_cast<size_t>(t)) * 16u +
-              static_cast<size_t>(c & 15);
-          CHECK_TRUE(h_k16[k16_pos] == h_out[static_cast<size_t>(t) * kPushH + c],
-                     "16-SM 64-tok push_rms_norm K16 twin mismatch");
-          const float v = std::fabs(fp16_to_float(h_out[static_cast<size_t>(t) * kPushH + c]));
-          CHECK_TRUE(std::fabs(v - 1.0f) <= 2e-2f,
-                     "16-SM 64-tok push_rms_norm unit-RMS magnitude mismatch");
+      if (push_supported) {
+        // Verify K16 twin matches normed hidden_inout on every token (0..63),
+        // including >16!
+        std::vector<uint16_t> h_out(static_cast<size_t>(kPushToks) * kPushH);
+        std::vector<uint16_t> h_k16(static_cast<size_t>(kPushToks) * kPushH);
+        CHECK_OK(onecat_memcpy_d2h_async(h_out.data(), d_ph[0], push_bytes,
+                                         st16[0]));
+        CHECK_OK(onecat_memcpy_d2h_async(h_k16.data(), d_pk16[0], push_bytes,
+                                         st16[0]));
+        CHECK_OK(onecat_stream_sync(st16[0]));
+        for (int32_t t = 0; t < kPushToks; ++t) {
+          for (int32_t c = 0; c < kPushH; c += 257) {
+            const size_t k16_pos = (static_cast<size_t>(c >> 4) * kPushToks +
+                                    static_cast<size_t>(t)) *
+                                       16u +
+                                   static_cast<size_t>(c & 15);
+            CHECK_TRUE(
+                h_k16[k16_pos] == h_out[static_cast<size_t>(t) * kPushH + c],
+                "16-SM 64-tok push_rms_norm K16 twin mismatch");
+            const float v = std::fabs(
+                fp16_to_float(h_out[static_cast<size_t>(t) * kPushH + c]));
+            CHECK_TRUE(
+                std::fabs(v - 1.0f) <= 2e-2f,
+                "16-SM 64-tok push_rms_norm unit-RMS magnitude mismatch");
+          }
         }
       }
       for (int32_t r = 0; r < 4; ++r) {
@@ -1807,8 +2271,9 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
         onecat_sm_partition_destroy(p16[r]);
       }
       std::printf(
-          "  [PASS] 16-SM Restricted Partition: 64-tok H=5120 Push+RMSNorm+K16 "
-          "& 2 MiB PairExchange (W=4)\n");
+          "  [PASS] 16-SM Restricted Partition: Push+RMSNorm+K16 %s, "
+          "2 MiB PairExchange (W=4)\n",
+          push_supported ? "verified" : "unsupported");
     }
 
     for (int32_t r = 0; r < W; ++r) {

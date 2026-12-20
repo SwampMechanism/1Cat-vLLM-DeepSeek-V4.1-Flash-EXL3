@@ -5,9 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine, TokenLogprobInfo, TokenOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,9 +14,8 @@ use crate::chat_template::{
     try_extract_content_and_media,
 };
 use crate::grammar::ResponseFormat;
-use crate::metrics::{ActiveRequestGuard, ServeMetrics};
+use crate::metrics::ServeMetrics;
 use crate::openai_multi_stream::CompletionOffsetTracker;
-use crate::otel::ActiveRequestSpan;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -41,6 +37,8 @@ impl StopParam {
 pub struct StreamOptions {
     #[serde(default)]
     pub include_usage: bool,
+    #[serde(default)]
+    pub continuous_usage_stats: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,6 +137,10 @@ pub struct ChatCompletionRequest {
     pub chat_template_kwargs: Option<Map<String, Value>>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, alias = "thinking_budget", alias = "max_thinking_tokens")]
+    pub thinking_token_budget: Option<usize>,
+    #[serde(default)]
+    pub thinking: Option<crate::anthropic_types::AnthropicThinkingConfig>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
@@ -150,6 +152,10 @@ pub struct ChatCompletionRequest {
     pub min_pixels: Option<usize>,
     pub max_pixels: Option<usize>,
     pub return_token_ids: Option<bool>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -238,7 +244,14 @@ pub struct CompletionRequest {
     pub logprobs: Option<CompletionLogprobsParam>,
     pub top_logprobs: Option<usize>,
     pub n: Option<usize>,
+    pub echo: Option<bool>,
+    pub suffix: Option<String>,
+    pub best_of: Option<usize>,
     pub return_token_ids: Option<bool>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -268,18 +281,20 @@ pub struct TokenizeResponse {
     pub token_strs: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PromptTokensDetails {
-    pub cached_tokens: usize,
-}
+pub use crate::openai::openai_prompt::{
+    PromptTokensDetails, ResponseMetrics, SpeculativeDecodingMetrics, UsageTimings,
+};
+pub(crate) use crate::openai::openai_prompt::{openai_error, openai_stream_eof_error};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<UsageTimings>,
 }
 
 impl Usage {
@@ -295,7 +310,13 @@ impl Usage {
             prompt_tokens_details: Some(PromptTokensDetails {
                 cached_tokens: cached_tokens.min(prompt_tokens),
             }),
+            timings: None,
         }
+    }
+
+    pub fn with_timings(mut self, timings: Option<UsageTimings>) -> Self {
+        self.timings = timings;
+        self
     }
 }
 
@@ -360,6 +381,8 @@ pub struct ChatCompletionResponse {
     pub model: String,
     pub choices: Vec<ChatChoice>,
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ResponseMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -394,6 +417,8 @@ pub struct ChatCompletionChunk {
     pub choices: Vec<ChatChunkChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ResponseMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -459,40 +484,6 @@ pub fn format_qwen_chatml(messages: Vec<ChatMessage>) -> String {
     out
 }
 
-pub(crate) fn openai_error(
-    status: StatusCode,
-    err_type: &str,
-    message: impl Into<String>,
-) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message.into(),
-                "type": err_type,
-                "code": status.as_u16()
-            }
-        })),
-    )
-        .into_response()
-}
-
-pub(crate) fn openai_stream_eof_error(
-    guard: ActiveRequestGuard,
-    span: &ActiveRequestSpan,
-    prompt_len: usize,
-    completion_tokens: usize,
-) -> Response {
-    span.record_tokens(prompt_len, completion_tokens);
-    guard.metrics().record_tokens(prompt_len, completion_tokens);
-    guard.finish_err();
-    openai_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "stream_eof",
-        "generation ended unexpectedly before completion",
-    )
-}
-
 pub(crate) fn inject_constraint_instruction(
     messages: &mut Vec<TemplateMessage>,
     instruction: &str,
@@ -509,43 +500,48 @@ pub(crate) fn inject_constraint_instruction(
     messages.insert(0, TemplateMessage::simple("system", instruction));
 }
 
-/// Derives deterministic per-choice seeds (`base_seed + choice_idx`) for `n >= 1` choices.
+/// Derives per-choice seeds (`base + choice_idx`) for `n >= 1` choices.
+/// Uses the caller's explicit `base_seed` deterministically, or a fresh random base when omitted.
 pub fn derive_choice_seeds(base_seed: Option<u64>, n: usize) -> Vec<u64> {
-    let count = n.clamp(1, 16);
-    let base = base_seed.unwrap_or(42);
+    let count = n.clamp(1, crate::sampling_defaults::MAX_CHOICES_N);
+    let base = base_seed.unwrap_or_else(crate::sampling_defaults::random_request_seed);
     (0..count).map(|i| base.wrapping_add(i as u64)).collect()
 }
 
-/// Formats a single sampled token's logprobs entry for OpenAI Chat Completions using a caller decoder.
+/// Formats a single sampled token's logprobs entry for OpenAI Chat Completions using a caller
+/// decoder that yields `(raw_label, raw_content_bytes)` (`None` bytes for special tokens).
 pub(crate) fn format_chat_token_logprob_with(
     tok: &TokenOutput,
-    mut decode_token: impl FnMut(i32) -> String,
+    mut decode_token: impl FnMut(i32) -> (String, Option<Vec<u8>>),
 ) -> Option<Value> {
     let lp = tok.logprob_info.as_ref()?;
     let top_list: Vec<Value> = lp
         .top_logprobs
         .iter()
         .map(|&(tid, v)| {
-            let s = decode_token(tid);
-            json!({ "token": s, "logprob": v, "bytes": s.as_bytes().to_vec() })
+            let (s, bytes) = decode_token(tid);
+            json!({ "token": s, "logprob": v, "bytes": bytes })
         })
         .collect();
-    let chosen_tok = if tok.token_id >= 0 {
+    let (chosen_tok, chosen_bytes) = if tok.token_id >= 0 {
         decode_token(tok.token_id)
     } else {
-        tok.text_delta.clone()
+        (
+            tok.text_delta.clone(),
+            Some(tok.text_delta.as_bytes().to_vec()),
+        )
     };
     Some(json!({
         "token": chosen_tok,
         "logprob": lp.logprob,
-        "bytes": chosen_tok.as_bytes().to_vec(),
+        "bytes": chosen_bytes,
         "top_logprobs": top_list,
     }))
 }
 
 /// Formats a single sampled token's logprobs entry for OpenAI Chat Completions (sync & SSE).
 pub(crate) fn format_chat_token_logprob(engine: &OnecatEngine, tok: &TokenOutput) -> Option<Value> {
-    format_chat_token_logprob_with(tok, |tid| engine.decode_raw(&[tid]).unwrap_or_default())
+    format_chat_token_logprob_with(tok, |tid| engine.decode_token_with_raw_bytes(tid))
 }
 
 /// Builds the per-token `{ token_str: logprob }` map for OpenAI `/v1/completions` `top_logprobs`.
@@ -637,6 +633,7 @@ pub(crate) struct CollectedChatChoice {
     pub logprobs_content: Vec<Value>,
     pub first_tok_t: Option<Instant>,
     pub last_tok_t: Option<Instant>,
+    pub telemetry: Option<onecat_engine::RequestTelemetry>,
 }
 
 pub(crate) async fn collect_chat_handle(
@@ -653,7 +650,7 @@ pub(crate) async fn collect_chat_handle(
         want_logprobs,
         want_token_ids,
         t_submit,
-        |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
+        |tid| engine.decode_token_with_raw_bytes(tid),
     )
     .await
 }
@@ -664,7 +661,7 @@ pub(crate) async fn collect_chat_handle_with(
     want_logprobs: bool,
     want_token_ids: bool,
     t_submit: Instant,
-    mut decode: impl FnMut(i32) -> String,
+    mut decode: impl FnMut(i32) -> (String, Option<Vec<u8>>),
 ) -> CollectedChatChoice {
     let mut out = CollectedChatChoice::default();
     while let Some(tok) = handle.next_token().await {
@@ -685,6 +682,9 @@ pub(crate) async fn collect_chat_handle_with(
         out.completion_tokens = tok.completion_tokens;
         if tok.matched_stop.is_some() {
             out.matched_stop = tok.matched_stop;
+        }
+        if let Some(t) = tok.telemetry {
+            out.telemetry = Some(*t);
         }
         if let Some(fr) = tok.finish_reason {
             out.finish = Some(fr);
@@ -715,6 +715,7 @@ pub(crate) async fn collect_completion_handle(
     metrics: Arc<ServeMetrics>,
     want_logprobs: bool,
     want_token_ids: bool,
+    initial_offset: usize,
     t_submit: Instant,
 ) -> CollectedCompletionChoice {
     collect_completion_handle_with(
@@ -722,6 +723,7 @@ pub(crate) async fn collect_completion_handle(
         metrics,
         want_logprobs,
         want_token_ids,
+        initial_offset,
         t_submit,
         |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
         |ids| engine.decode(ids).unwrap_or_default(),
@@ -729,17 +731,19 @@ pub(crate) async fn collect_completion_handle(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect_completion_handle_with(
     mut handle: GenerationHandle,
     metrics: Arc<ServeMetrics>,
     want_logprobs: bool,
     want_token_ids: bool,
+    initial_offset: usize,
     t_submit: Instant,
     mut raw: impl FnMut(i32) -> String,
     mut slice: impl FnMut(&[i32]) -> String,
 ) -> CollectedCompletionChoice {
     let mut out = CollectedCompletionChoice::default();
-    let mut offset_tracker = CompletionOffsetTracker::new();
+    let mut offset_tracker = CompletionOffsetTracker::with_initial_offset(initial_offset);
     while let Some(tok) = handle.next_token().await {
         observe_tok_timing(
             &metrics,

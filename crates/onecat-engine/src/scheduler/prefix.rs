@@ -1,17 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — LPM Radix Admission & Sparse Hybrid Recurrent-State Prefix Coordination.
+// onecat-loc-exempt: Cohesive LPM/FCFS prefix admission, sparse multi-scale checkpoint planner, and FlashStates Unit Eviction sync
+// 1Cat-vLLM 2.3.1 — LPM/FCFS Radix Admission, AdmissionWatermark & Sparse Hybrid Checkpoint Coordination.
 
 use anyhow::Result;
 use onecat_kv::{
-    HiCachePrefetchOp, HybridPrefixCache, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch,
+    CheckpointTier, HiCachePrefetchOp, HybridCacheTierMetrics, HybridCheckpointLevel,
+    HybridPrefixCache, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
     SparseCheckpointPolicy,
 };
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
-use super::ContinuousScheduler;
-use super::hybrid_checkpoint::touch_resident_ancestors;
-use super::vision_prefix::{common_multimodal_prefix_len, image_spans};
+use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
+use super::{ContinuousScheduler, SchedulePolicy};
+
+/// Default base periodic checkpoint stride for long hybrid/SWA prefills.
+///
+/// Short prompts (`<= 8192` tokens, `replay <= 8176`) add zero periodic overhead beyond their
+/// replay boundary and any detected shared-prefix split boundaries. Long prompts (`> 8K` up to
+/// `256K+`) scale this stride upward by powers of two to fit cleanly inside the finite
+/// `prefix_state_slots` pool without self-eviction or chunk chopping.
+pub(crate) const DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS: usize = 8_192;
+
+/// Hard upper bound on total state checkpoint slots (periodic + replay) per single prompt so
+/// multiple long documents remain co-resident in the finite prefix-state pool.
+const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
+
+/// Minimum distance (in tokens) between a periodic checkpoint and `cached_tokens`, `replay`,
+/// or a detected shared-prefix split boundary (`>= 129`, preventing Mini-PD `< 129`-token
+/// tail chunks and avoiding wasted slots adjacent to existing boundaries).
+const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
 
 pub(super) struct AdmittedPrefixPlan {
     pub(super) cached_tokens: usize,
@@ -19,10 +37,185 @@ pub(super) struct AdmittedPrefixPlan {
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
+    pub(super) split_checkpoints: Vec<usize>,
+}
+
+/// Plans sorted, deduplicated recurrent-state checkpoint offsets strictly inside
+/// `(cached_tokens, prompt_len)` using pool-bounded multi-scale spacing.
+#[cfg(test)]
+pub(crate) fn plan_multiscale_boundaries(
+    prompt_len: usize,
+    block_size: usize,
+    cached_tokens: usize,
+    split_boundaries: &[usize],
+    policy: SparseCheckpointPolicy,
+    gdn_slot_capacity: usize,
+    max_concurrency: usize,
+) -> Vec<usize> {
+    plan_multiscale_boundaries_with_roles(
+        prompt_len,
+        block_size,
+        cached_tokens,
+        split_boundaries,
+        policy,
+        gdn_slot_capacity,
+        max_concurrency,
+    )
+    .0
+}
+
+/// Plans `(all_targets, periodic_targets, split_targets)` strictly inside `(cached_tokens, prompt_len)`.
+///
+/// - `split_targets`: detected shared-prefix fork boundaries (protected `is_fork = true`, never
+///   demoted to `Superseded`).
+/// - `periodic_targets`: interior periodic mid-prompt checkpoints (`CheckpointTier::Periodic`).
+/// - Remaining entries in `all_targets`: terminal replay endpoint (`CheckpointTier::Endpoint`).
+pub(crate) fn plan_multiscale_boundaries_with_roles(
+    prompt_len: usize,
+    block_size: usize,
+    cached_tokens: usize,
+    split_boundaries: &[usize],
+    policy: SparseCheckpointPolicy,
+    gdn_slot_capacity: usize,
+    max_concurrency: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    if block_size == 0 || prompt_len <= block_size {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let replay = ((prompt_len - 1) / block_size) * block_size;
+    let mut split_targets = Vec::new();
+    if policy.retain_split_boundaries {
+        // Require >= 2 blocks past `cached_tokens` so 1-block RadixTree leaf stubs never chop
+        // prefill into a decode-path M=16 step or consume an extra state endpoint slot.
+        let min_split_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
+        for &b in split_boundaries {
+            if b >= min_split_offset && b <= replay && b.is_multiple_of(block_size) {
+                split_targets.push(b);
+            }
+        }
+        split_targets.sort_unstable();
+        split_targets.dedup();
+    }
+    if policy.retention_interval_tokens == 0 {
+        return (
+            policy.plan_boundaries(prompt_len, block_size, cached_tokens, split_boundaries),
+            Vec::new(),
+            split_targets,
+        );
+    }
+
+    let mut targets = split_targets.clone();
+    let mut periodic_targets = Vec::new();
+    if policy.retain_replay_boundary && replay > cached_tokens && replay > 0 {
+        targets.push(replay);
+    }
+
+    let target_docs = max_concurrency.max(1);
+    let max_total_slots = if gdn_slot_capacity < 2 {
+        1
+    } else {
+        (gdn_slot_capacity / target_docs).clamp(1, MAX_CHECKPOINT_SLOTS_PER_PROMPT)
+    };
+    let max_periodic = max_total_slots.saturating_sub(1);
+    if max_periodic == 0 {
+        targets.sort_unstable();
+        targets.dedup();
+        return (targets, Vec::new(), split_targets);
+    }
+
+    let base_grid = (policy.retention_interval_tokens / block_size).max(1) * block_size;
+    let min_gap = MIN_PERIODIC_BOUNDARY_GAP_TOKENS
+        .min(base_grid)
+        .max(block_size);
+    let periodic_limit = replay.saturating_sub(min_gap);
+    if periodic_limit >= base_grid {
+        let mut stride = base_grid;
+        while periodic_limit / stride > max_periodic {
+            let next = stride.saturating_mul(2);
+            if next <= stride {
+                break;
+            }
+            stride = next;
+        }
+
+        let mut last_periodic = 0usize;
+        let mut periodic_count = 0usize;
+        let mut pos = stride;
+        while pos <= periodic_limit && periodic_count < max_periodic {
+            last_periodic = pos;
+            periodic_count += 1;
+            if pos >= cached_tokens.saturating_add(min_gap)
+                && targets.iter().all(|&t| t.abs_diff(pos) >= min_gap)
+            {
+                targets.push(pos);
+                periodic_targets.push(pos);
+            }
+            match pos.checked_add(stride) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+
+        // Multi-scale tail refinement: when coarse doubling leaves unused budget, bisect the
+        // trailing span `(last_periodic, periodic_limit]` down to `base_grid`.
+        let mut step = stride / 2;
+        while step >= base_grid && periodic_count < max_periodic {
+            let cand = last_periodic.saturating_add(step);
+            if cand <= periodic_limit {
+                last_periodic = cand;
+                periodic_count += 1;
+                if cand >= cached_tokens.saturating_add(min_gap)
+                    && targets.iter().all(|&t| t.abs_diff(cand) >= min_gap)
+                {
+                    targets.push(cand);
+                    periodic_targets.push(cand);
+                }
+            }
+            step /= 2;
+        }
+    }
+
+    targets.sort_unstable();
+    targets.dedup();
+    periodic_targets.sort_unstable();
+    periodic_targets.dedup();
+    (targets, periodic_targets, split_targets)
+}
+
+/// Refreshes recency & FlashStates `state_cost` priority on ALL resident `Periodic` and shared
+/// `is_fork` ancestors strictly before `matched_blocks`, skipping obsolete `Superseded` parents.
+pub(crate) fn touch_resident_ancestors(
+    hc: &mut HybridPrefixCache,
+    resident: &[u64],
+    matched_blocks: usize,
+    block_size: usize,
+) {
+    hc.touch_resident_ancestors_fast(resident, matched_blocks, block_size);
+}
+
+/// Computes the FlashStates incremental rebuild span for a checkpoint at `token_count`.
+#[inline]
+pub(super) fn checkpoint_rebuild_tokens(
+    token_count: usize,
+    tier: CheckpointTier,
+    is_fork: bool,
+    checkpoint_targets: &[usize],
+) -> usize {
+    if tier == CheckpointTier::Periodic && !is_fork {
+        let prev = checkpoint_targets
+            .iter()
+            .copied()
+            .take_while(|&t| t < token_count)
+            .last()
+            .unwrap_or(0);
+        token_count.saturating_sub(prev).max(1)
+    } else {
+        token_count
+    }
 }
 
 impl ContinuousScheduler {
-    /// Enables the bounded L2 CPU host HiCache backing evicted L1 KV blocks & GDN snapshots.
+    /// Enables the bounded L2 CPU host HiCache backing evicted L1 KV blocks & state snapshots.
     pub fn with_hicache(mut self, max_bytes: usize, bytes_per_block: usize) -> Self {
         self.enable_hicache(max_bytes, bytes_per_block);
         self
@@ -35,11 +228,40 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Dedicated snapshot storage: disjoint indices for a shared GDN arena, or
-    /// zero-based indices into a physically separate PP window bank.
+    /// PP ranks use a separate, zero-based snapshot bank, not the active MLA rings.
+    /// PD Decode imports terminal state instead and keeps its KV-only delta cache.
+    pub(crate) fn with_pp_mla_windows(mut self, slots: usize) -> Self {
+        self.pp_mla_windows = true;
+        self.prefill_chunk = self.prefill_chunk.max(2);
+        if self.disable_local_prefill_prefix_reuse {
+            return self;
+        }
+        self.allow_prefix_reuse &= slots > 0;
+        // Only the EXL3 PP MLA path enters this builder. Keep normal hybrid
+        // pools (and feature-off PP windows) on the configured FlashStates path.
+        if cfg!(feature = "pp-agent-cache") && self.allow_prefix_reuse {
+            self.hybrid_cache = Some(HybridPrefixCache::new_agent_windows(
+                &mut self.kv_pool,
+                slots,
+            ));
+        } else {
+            self = self.with_hybrid_prefix_cache(0, slots);
+        }
+        self.with_sparse_checkpoint_policy(
+            SparseCheckpointPolicy::sparse_default()
+                .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+        )
+    }
+
+    /// Attaches dedicated state slots (disjoint indices in a shared GDN arena, or a
+    /// separate PP bank) and enables FlashStates Unit Eviction + Orphan-First KV eviction.
     pub fn with_hybrid_prefix_cache(mut self, slot_start: i32, num_prefix_slots: usize) -> Self {
         if self.allow_prefix_reuse && num_prefix_slots > 0 {
-            self.hybrid_cache = Some(HybridPrefixCache::new_gdn(slot_start, num_prefix_slots));
+            self.kv_pool.enable_state_unit_eviction();
+            self.hybrid_cache = Some(
+                HybridPrefixCache::new_gdn(slot_start, num_prefix_slots)
+                    .with_endpoint_capacity(self.max_concurrency),
+            );
         }
         self
     }
@@ -50,12 +272,40 @@ impl ContinuousScheduler {
         self
     }
 
-    /// Configures the V1 sparse recurrent-state checkpoint retention policy.
+    /// Configures the sparse recurrent-state checkpoint retention policy.
     pub fn with_sparse_checkpoint_policy(mut self, policy: SparseCheckpointPolicy) -> Self {
         if let Some(ref mut hc) = self.hybrid_cache {
             hc.set_policy(policy);
         }
         self
+    }
+
+    /// Configures the SGLang `--radix-eviction-policy` (`StateCost` | `Lru`) for state checkpoints.
+    pub fn with_radix_eviction_policy(mut self, policy: RadixEvictionPolicy) -> Self {
+        if let Some(ref mut hc) = self.hybrid_cache {
+            hc.set_eviction_policy(policy);
+        }
+        self
+    }
+
+    /// Configures the SGLang `--hybrid-cache-checkpoints-level` (`Minimal` | `ForkEndpoint` | `Chunked`).
+    pub fn with_hybrid_checkpoint_level(mut self, level: HybridCheckpointLevel) -> Self {
+        if let Some(ref mut hc) = self.hybrid_cache {
+            hc.set_checkpoint_level(level);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn hybrid_cache_tier_metrics(&self) -> Option<HybridCacheTierMetrics> {
+        self.hybrid_cache
+            .as_ref()
+            .map(HybridPrefixCache::tier_metrics)
+    }
+
+    #[inline]
+    pub fn unit_eviction_stats(&self) -> onecat_kv::UnitEvictionStats {
+        self.kv_pool.unit_eviction_stats()
     }
 
     #[inline]
@@ -76,6 +326,22 @@ impl ContinuousScheduler {
     #[inline]
     pub fn prefix_cache_lookups(&self) -> u64 {
         self.prefix_cache_lookups
+    }
+
+    /// Detach before the next page allocation. FlashStates reclaims exclusive
+    /// tails now; PP agent windows leave the pages in the allocation-time LRU.
+    pub(super) fn sync_state_unit_evictions(&mut self, allow_l2_offload: bool) {
+        let Some(hc) = self.hybrid_cache.as_mut() else {
+            return;
+        };
+        for ev in hc.drain_detached_evictions() {
+            if hc.contains(ev.block_hash) {
+                // Another completed save has already republished this anchor.
+                continue;
+            }
+            self.kv_pool
+                .reclaim_unit_evicted_state(ev.block_hash, &ev.state, allow_l2_offload);
+        }
     }
 
     pub(super) fn sync_hybrid_evictions(&mut self) {
@@ -102,11 +368,21 @@ impl ContinuousScheduler {
                 }
             }
         }
+        self.sync_state_unit_evictions(true);
     }
 
     pub(super) fn unpin_hybrid_hash(&mut self, block_hash: u64) {
-        if let Some(ref mut hc) = self.hybrid_cache {
-            let _ = hc.unpin(block_hash);
+        if let Some(ref mut hc) = self.hybrid_cache
+            && hc.unpin(block_hash)
+        {
+            // Cancellation may have freed the KV path before the step released
+            // its restore pin. Reclaim only after the last reader has retired.
+            if !self.kv_pool.contains_prefix_hash(block_hash) {
+                hc.invalidate_hash(block_hash);
+            } else if self.pp_mla_windows {
+                // The same prefix may have been materialized again while pinned.
+                self.kv_pool.attach_state_anchor(block_hash);
+            }
         }
     }
 
@@ -222,7 +498,16 @@ impl ContinuousScheduler {
                 } else {
                     0
                 };
-                return (l1_reuse, l2_reuse, m.total_blocks());
+                let matched = if self.pp_mla_windows {
+                    if l2_reuse == 0 {
+                        l1_reuse
+                    } else {
+                        m.l1_blocks + l2_reuse
+                    }
+                } else {
+                    m.total_blocks()
+                };
+                return (l1_reuse, l2_reuse, matched);
             }
             return (m.l1_blocks, m.l2_blocks, m.total_blocks());
         }
@@ -241,11 +526,24 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Selects the next waiting queue index to admit using SGLang LPM priority with L2 HiCache
-    /// warm-hit prioritization and anti-starvation aging (`wait_steps >= lpm_max_wait_steps`).
+    /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
+    /// (`Lpm` with L2 HiCache warm-hit prioritization & anti-starvation aging, or strict `Fcfs`).
     pub(super) fn select_next_waiting_idx(&self) -> Option<usize> {
         if self.waiting.is_empty() {
             return None;
+        }
+
+        // Strict FCFS mode: preserve arrival order directly (skipping LPM & SJF reordering).
+        if self.policy.schedule_policy() == SchedulePolicy::Fcfs {
+            return self
+                .waiting
+                .iter()
+                .enumerate()
+                .find(|(_, w)| {
+                    !self.is_waiting_on_prefix_leader(w)
+                        && !self.should_hold_long_waiting_for_lane(&w.req)
+                })
+                .and_then(|(idx, w)| self.can_admit_request(&w.req).then_some(idx));
         }
 
         // 1. Starvation-protected tier takes strict precedence; hold head-of-line if KV-tight.
@@ -284,8 +582,7 @@ impl ContinuousScheduler {
             return Some(idx);
         }
 
-        // 3. Pure FIFO when prefix caching is disabled (zero RadixTree lookups), skipping only
-        //    requests explicitly gated on a co-prefill leader or held for the Mini-PD lane.
+        // 3. Pure FIFO when prefix caching is disabled (zero RadixTree lookups).
         if !self.allow_prefix_reuse {
             return self
                 .waiting
@@ -298,29 +595,49 @@ impl ContinuousScheduler {
                 .and_then(|(idx, w)| self.can_admit_request(&w.req).then_some(idx));
         }
 
-        // 4. Longest Prefix Match (L1 > L2 warm > cold) among KV-admissible waiting requests.
-        let mut best: Option<(usize, (usize, usize, usize), u64)> = None;
+        // 4. Longest Prefix Match (L1 > L2 warm > cold) among KV-admissible waiting requests,
+        //    breaking equal-LPM ties by smaller uncached token count, then FIFO.
+        struct LpmCandidate {
+            idx: usize,
+            score: (usize, usize, usize),
+            uncached: usize,
+            cycle: u64,
+        }
+        let bs = self.kv_pool.block_size();
+        let mut best: Option<LpmCandidate> = None;
         for (idx, w) in self.waiting.iter().enumerate() {
             if self.is_waiting_on_prefix_leader(w) || !self.can_admit_request(&w.req) {
                 continue;
             }
             let score = self.waiting_lpm_score(&w.req);
-            let is_better = match best {
+            let uncached = w
+                .req
+                .prompt_tokens
+                .len()
+                .saturating_sub(score.0.saturating_mul(bs));
+            let is_better = match &best {
                 None => true,
-                Some((_, best_score, best_cycle)) => {
-                    score > best_score || (score == best_score && w.enqueued_at_cycle < best_cycle)
+                Some(b) => {
+                    score > b.score
+                        || (score == b.score
+                            && (uncached < b.uncached
+                                || (uncached == b.uncached && w.enqueued_at_cycle < b.cycle)))
                 }
             };
             if is_better {
-                best = Some((idx, score, w.enqueued_at_cycle));
+                best = Some(LpmCandidate {
+                    idx,
+                    score,
+                    uncached,
+                    cycle: w.enqueued_at_cycle,
+                });
             }
         }
-        best.map(|(idx, _, _)| idx)
+        best.map(|b| b.idx)
     }
 
-    /// Total unallocated KV blocks still required to finish the remaining prompts of already-admitted
-    /// `running` prefilling sequences (Prefill Lane jobs pre-allocate their full prompt blocks at
-    /// admission so they are already reflected in `kv_pool.free_blocks()`).
+    /// Total unallocated KV blocks still required to finish remaining prompts of already-admitted
+    /// `running` prefilling sequences.
     pub(super) fn pending_running_prefill_blocks(&self) -> usize {
         let bs = self.kv_pool.block_size().max(1);
         self.running
@@ -343,20 +660,26 @@ impl ContinuousScheduler {
             .saturating_sub(self.pending_running_prefill_blocks())
     }
 
-    /// Checks whether enough free/evictable KV blocks exist to admit a prompt (accounting for
-    /// shared/reusable L1 blocks, L2 warm blocks prefetched into L1, and KV already reserved by
-    /// active `running` prefillers or `Prefill Lane` jobs).
-    /// When the engine is completely idle (`running` and `lane.jobs` empty), allows exact-fit
-    /// admission (`free >= required`) so every request accepted by `enqueue()` is guaranteed
-    /// admittable. When other sequences are active, requires the candidate's full remaining uncached
-    /// prompt to fit inside effective free KV blocks to prevent futile partial prefill + OOM.
+    /// Checks whether enough free/evictable KV blocks exist to admit a prompt, honoring SGLang's
+    /// [`super::AdmissionWatermark`] (`--schedule-conservativeness`) to protect active decoders
+    /// from KV OOM preemption storms.
     pub(super) fn can_admit_request(&self, req: &GenerateRequest) -> bool {
         if self.should_hold_long_waiting_for_lane(req) {
             return false;
         }
         let bs = self.kv_pool.block_size().max(1);
         let idle = self.running.is_empty() && !self.has_active_lane_jobs();
-        let free = self.effective_free_kv_blocks();
+        let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
+        let watermark_reserve = if idle {
+            0
+        } else {
+            self.policy
+                .watermark()
+                .reserved_blocks(active_decoders, self.kv_pool.total_blocks())
+        };
+        let free = self
+            .effective_free_kv_blocks()
+            .saturating_sub(watermark_reserve);
         let fits = |avail: usize, required: usize| {
             if idle {
                 avail >= required
@@ -371,7 +694,7 @@ impl ContinuousScheduler {
                 uncached
             }
         };
-        if !self.allow_prefix_reuse {
+        if !self.allow_prefix_reuse || self.disable_local_prefill_prefix_reuse {
             let min_blocks = demand_tokens(req.prompt_tokens.len()).div_ceil(bs);
             return fits(free, min_blocks);
         }
@@ -424,8 +747,8 @@ impl ContinuousScheduler {
         fits(free, newly_pinned + min_new_blocks)
     }
 
-    /// Detects shared-prefix split boundaries (in token offsets) against BOTH the persistent
-    /// RadixTree and currently running peer sequences (catching simultaneous cold-batch splits).
+    /// Detects shared-prefix split boundaries against BOTH the persistent RadixTree and currently
+    /// running peer sequences (catching simultaneous cold-batch splits).
     fn detect_shared_split_boundaries(
         &mut self,
         prompt_tokens: &[i32],
@@ -438,14 +761,13 @@ impl ContinuousScheduler {
         if replay_end == 0 {
             return splits;
         }
-        // Checkpoint after each vision span on Hybrid GDN models so same-image queries reuse cached vision KV+GDN.
         for img in images {
             let img_end = img.token_offset.saturating_add(img.num_vision_tokens);
             let floor_b = (img_end.min(replay_end) / bs) * bs;
             if floor_b > 0 {
                 splits.push(floor_b);
             }
-            let ceil_b = img_end.div_ceil(bs) * bs;
+            let ceil_b = img_end.min(replay_end).div_ceil(bs) * bs;
             if ceil_b > floor_b && ceil_b <= replay_end {
                 splits.push(ceil_b);
             }
@@ -483,6 +805,10 @@ impl ContinuousScheduler {
                         peer.checkpoint_targets.push(aligned);
                         peer.checkpoint_targets.sort_unstable();
                     }
+                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
+                        peer.split_checkpoints.push(aligned);
+                        peer.split_checkpoints.sort_unstable();
+                    }
                 }
             }
         }
@@ -492,8 +818,26 @@ impl ContinuousScheduler {
         splits
     }
 
+    /// Validate both the original L1 match and any shorter retry. Raw L1 hashes
+    /// from a two-tier lookup can extend beyond the last usable PP window.
+    fn lookup_restore(&mut self, resident: &[u64]) -> Option<(usize, i32, u64)> {
+        let resident = if self.pp_mla_windows {
+            &resident[..self.peek_matched_prefix_blocks(resident)]
+        } else {
+            resident
+        };
+        let (blocks, entry) = self
+            .hybrid_cache
+            .as_mut()?
+            .lookup_longest_prefix_mut(&self.kv_pool, resident)?;
+        let HybridStateKind::GdnSlot(slot) = entry.state else {
+            return None;
+        };
+        Some((blocks, slot, resident[blocks.checked_sub(1)?]))
+    }
+
     /// Registers a newly admitted sequence in `PagedKvPool` (with L1 + L2 HiCache restore) and
-    /// for hybrid GDN models pins/restores the longest synchronized GDN boundary checkpoint.
+    /// for hybrid/SWA models pins/restores the longest synchronized state boundary checkpoint.
     pub(super) fn register_admitted_prefix(
         &mut self,
         seq_id: u64,
@@ -504,7 +848,7 @@ impl ContinuousScheduler {
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
-        if !self.allow_prefix_reuse {
+        if !self.allow_prefix_reuse || self.disable_local_prefill_prefix_reuse {
             let m = self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, 0)?;
             return Ok(AdmittedPrefixPlan {
                 cached_tokens: m.cached_tokens,
@@ -512,6 +856,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
+                split_checkpoints: Vec::new(),
             });
         }
 
@@ -530,7 +875,6 @@ impl ContinuousScheduler {
                 }
             };
 
-            // Check whether L2 CPU HiCache holds a deeper GDN boundary checkpoint that fits in L1.
             let l2_gdn_hit = if l2_peek.l2_blocks > 0
                 && let Some(l2) = self.kv_pool.hicache()
             {
@@ -548,25 +892,45 @@ impl ContinuousScheduler {
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
                 let l2_needed = l2_total_blocks.saturating_sub(l2_peek.l1_blocks);
                 if newly_pinned + l2_needed < self.kv_pool.free_blocks()
+                    && !self
+                        .hybrid_cache
+                        .as_ref()
+                        .is_some_and(|hc| hc.contains(boundary_hash))
                     && let Some(dst_slot) = self
                         .hybrid_cache
                         .as_mut()
                         .and_then(HybridPrefixCache::alloc_checkpoint_slot)
                 {
+                    self.sync_state_unit_evictions(true);
                     l2_attempted = true;
-                    let (m, mut prefetch_ops) = self.register_kv_prefix_with_l2(
+                    let registered = self.register_kv_prefix_with_l2(
                         seq_id,
                         prompt_tokens,
                         images,
                         tenant,
                         l2_total_blocks,
                         |h| (h == boundary_hash).then_some(dst_slot as usize),
-                    )?;
+                    );
+                    let (m, mut prefetch_ops) = match registered {
+                        Ok(result) => result,
+                        Err(e) => {
+                            if let Some(hc) = self.hybrid_cache.as_mut() {
+                                hc.recycle_gdn_slot(dst_slot);
+                            }
+                            return Err(e);
+                        }
+                    };
                     let _ = self.kv_pool.take_prefetch_ops();
                     self.sync_hybrid_evictions();
-                    if m.cached_blocks == l2_total_blocks && m.cached_tokens > 0 {
+                    if m.cached_blocks == l2_total_blocks
+                        && m.cached_tokens > 0
+                        && prefetch_ops.last().is_some_and(|op| {
+                            op.block_hash == boundary_hash
+                                && op.dst_gdn_snapshot_slot == Some(dst_slot as usize)
+                        })
+                    {
                         self.pending_hicache_prefetch.extend(prefetch_ops);
-                        let (targets, periodic) = self.plan_hybrid_checkpoints(
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                             prompt_tokens.len(),
                             bs,
                             m.cached_tokens,
@@ -581,6 +945,8 @@ impl ContinuousScheduler {
                             );
                             hc.pin(boundary_hash);
                         }
+                        self.kv_pool.attach_state_anchor(boundary_hash);
+                        self.sync_state_unit_evictions(true);
                         self.prefix_cache_hits += 1;
                         self.prefix_cache_hit_tokens += m.cached_tokens as u64;
                         return Ok(AdmittedPrefixPlan {
@@ -589,11 +955,9 @@ impl ContinuousScheduler {
                             pending_gdn_restore: Some((dst_slot, boundary_hash)),
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
+                            split_checkpoints: splits,
                         });
                     }
-                    // Partial L2 restore did not reach `boundary_hash`: strip GDN target from
-                    // already-committed KV prefetches, queue them unconditionally, recycle
-                    // `dst_slot`, free the partial KV registration, and fall through to L1/0.
                     for op in &mut prefetch_ops {
                         op.dst_gdn_snapshot_slot = None;
                     }
@@ -612,20 +976,11 @@ impl ContinuousScheduler {
             } else {
                 &l2_peek.hashes[..l2_peek.l1_blocks]
             };
-            let hit = self.hybrid_cache.as_mut().and_then(|hc| {
-                hc.lookup_longest_prefix_mut(&self.kv_pool, resident)
-                    .and_then(|(matched_blocks, entry)| match entry.state {
-                        HybridStateKind::GdnSlot(src_slot) if matched_blocks > 0 => {
-                            Some((matched_blocks, src_slot, resident[matched_blocks - 1]))
-                        }
-                        _ => None,
-                    })
-            });
-            if let Some((matched_blocks, src_slot, boundary_hash)) = hit {
+            if let Some((matched_blocks, src_slot, boundary_hash)) = self.lookup_restore(resident) {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
                 if m.cached_blocks == matched_blocks && m.cached_tokens > 0 {
-                    let (targets, periodic) = self.plan_hybrid_checkpoints(
+                    let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                         prompt_tokens.len(),
                         bs,
                         m.cached_tokens,
@@ -643,24 +998,14 @@ impl ContinuousScheduler {
                         pending_gdn_restore: Some((src_slot, boundary_hash)),
                         checkpoint_targets: targets,
                         periodic_checkpoints: periodic,
+                        split_checkpoints: splits,
                     });
                 }
-                // Partial L1 match did not reach `boundary_hash`: release the partial KV
-                // registration and clamp to any shorter L1 checkpoint or 0 cached tokens so
-                // `needs_gdn_reset == true` ALWAYS implies `cached_tokens == 0`.
                 self.kv_pool.free_sequence(seq_id);
                 let partial_slice = &resident[..m.cached_blocks];
                 if m.cached_blocks > 0
                     && let Some((shorter_blocks, shorter_slot, shorter_hash)) =
-                        self.hybrid_cache.as_mut().and_then(|hc| {
-                            hc.lookup_longest_prefix_mut(&self.kv_pool, partial_slice)
-                                .and_then(|(mb, entry)| match entry.state {
-                                    HybridStateKind::GdnSlot(s) if mb > 0 => {
-                                        Some((mb, s, resident[mb - 1]))
-                                    }
-                                    _ => None,
-                                })
-                        })
+                        self.lookup_restore(partial_slice)
                 {
                     let m2 = self.register_kv_prefix(
                         seq_id,
@@ -670,7 +1015,7 @@ impl ContinuousScheduler {
                         shorter_blocks,
                     )?;
                     if m2.cached_blocks == shorter_blocks && m2.cached_tokens > 0 {
-                        let (targets, periodic) = self.plan_hybrid_checkpoints(
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                             prompt_tokens.len(),
                             bs,
                             m2.cached_tokens,
@@ -688,13 +1033,14 @@ impl ContinuousScheduler {
                             pending_gdn_restore: Some((shorter_slot, shorter_hash)),
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
+                            split_checkpoints: splits,
                         });
                     }
                     self.kv_pool.free_sequence(seq_id);
                 }
             }
             let m = self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, 0)?;
-            let (targets, periodic) =
+            let (targets, periodic, splits) =
                 self.plan_hybrid_checkpoints(prompt_tokens.len(), bs, 0, &split_boundaries);
             return Ok(AdmittedPrefixPlan {
                 cached_tokens: m.cached_tokens,
@@ -702,6 +1048,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: targets,
                 periodic_checkpoints: periodic,
+                split_checkpoints: splits,
             });
         }
 
@@ -727,6 +1074,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
+                split_checkpoints: Vec::new(),
             });
         }
 
@@ -741,7 +1089,276 @@ impl ContinuousScheduler {
             pending_gdn_restore: None,
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
+            split_checkpoints: Vec::new(),
         })
+    }
+
+    // =========================================================================
+    // Sparse Multi-Scale Hybrid Checkpoint Planning, Saving & Commit
+    // =========================================================================
+
+    pub(super) fn plan_hybrid_checkpoints(
+        &self,
+        prompt_len: usize,
+        bs: usize,
+        cached_tokens: usize,
+        split_boundaries: &[usize],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let Some(ref hc) = self.hybrid_cache else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let cap = hc.gdn_slot_capacity();
+        // An isolated row must see the same grid as a solo admission, independent
+        // of how many other prompts happen to be queued or in progress.
+        let active_docs = if self.isolated_pp_prefill() {
+            1
+        } else {
+            self.running.len() + self.lane.jobs.len() + self.waiting.len() + 1
+        };
+        let observed_docs = hc
+            .planning_endpoint_count()
+            .saturating_add(usize::from(cached_tokens == 0))
+            .max(active_docs);
+        let floor_docs = self.max_concurrency.max(4);
+        let effective_conc = if cap >= floor_docs.saturating_mul(2) && self.max_concurrency <= 8 {
+            floor_docs
+        } else if cap >= 8 {
+            observed_docs.clamp(4, floor_docs)
+        } else {
+            observed_docs.clamp(1, cap.max(1))
+        };
+        plan_multiscale_boundaries_with_roles(
+            self.prefix_search_len(prompt_len),
+            bs,
+            cached_tokens,
+            split_boundaries,
+            hc.policy(),
+            cap,
+            effective_conc,
+        )
+    }
+
+    /// Selects the prefill chunk length for `seq_idx` using sparse checkpoint scheduling:
+    /// batches across discarded intermediate blocks at full `prefill_chunk` GEMM efficiency and
+    /// stops ONLY at uncached `checkpoint_targets` (detected RadixTree splits & replay boundary).
+    pub(super) fn choose_prefill_chunk(
+        &self,
+        seq_idx: usize,
+        start: usize,
+        left: usize,
+        remaining_budget: usize,
+    ) -> usize {
+        let mut chunk = left.min(remaining_budget);
+        // Only the final prompt tail can leave a partial C2 pair for decode.
+        // With one token of budget left, defer a nonfinal row to the next step.
+        if self.pp_mla_windows && chunk < left {
+            chunk -= chunk % 2;
+        }
+        let Some(ref hc) = self.hybrid_cache else {
+            return chunk;
+        };
+        let bs = self.kv_pool.block_size();
+        let seq = &self.running[seq_idx];
+        let planned_end = start + chunk;
+
+        for &target in &seq.checkpoint_targets {
+            if target <= start {
+                continue;
+            }
+            if target >= planned_end {
+                break;
+            }
+            // A peer may have published the same boundary since admission. Skip
+            // the duplicate copy in maybe_plan_gdn_save, not this row's planned cut.
+            if self.isolated_pp_prefill() {
+                return target - start;
+            }
+            if let Some(h) = last_block_hash_for_prefix(
+                &seq.req.prompt_tokens[..target],
+                &seq.req.vision_images,
+                seq.req.lora_hash(),
+                bs,
+            ) && !hc.contains(h)
+            {
+                chunk = target - start;
+                break;
+            }
+        }
+        chunk
+    }
+
+    /// Plans an async post-forward state snapshot D2D copy ONLY when a prefill chunk lands on a
+    /// sparse checkpoint boundary (`checkpoint_targets`) not yet cached or queued in this step.
+    pub(super) fn maybe_plan_gdn_save(
+        &mut self,
+        seq_idx: usize,
+        end_len: usize,
+        save_gdn_copies: &mut Vec<(i32, i32)>,
+        pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
+    ) {
+        let bs = self.kv_pool.block_size();
+        if end_len == 0 || !end_len.is_multiple_of(bs) || self.hybrid_cache.is_none() {
+            return;
+        }
+        if self.running[seq_idx]
+            .checkpoint_targets
+            .binary_search(&end_len)
+            .is_err()
+        {
+            return;
+        }
+        let tier = if self.running[seq_idx]
+            .periodic_checkpoints
+            .binary_search(&end_len)
+            .is_ok()
+        {
+            CheckpointTier::Periodic
+        } else {
+            CheckpointTier::Endpoint
+        };
+        let seq_id = self.running[seq_idx].req.id;
+        let src_gdn_slot = self.running[seq_idx].gdn_slot;
+        let Some(boundary_hash) = last_block_hash_for_prefix(
+            &self.running[seq_idx].req.prompt_tokens[..end_len],
+            &self.running[seq_idx].req.vision_images,
+            self.running[seq_idx].req.lora_hash(),
+            bs,
+        ) else {
+            return;
+        };
+        if pending_gdn_saves
+            .iter()
+            .any(|&(_, _, _, h, _)| h == boundary_hash)
+        {
+            return;
+        }
+        let allocated = if let Some(ref mut hc) = self.hybrid_cache {
+            if hc.contains(boundary_hash) {
+                hc.touch(boundary_hash);
+                return;
+            }
+            hc.alloc_checkpoint_slot_with_tier(tier)
+        } else {
+            return;
+        };
+        self.sync_state_unit_evictions(true);
+        if let Some(dst_prefix_slot) = allocated {
+            save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
+            pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+        }
+    }
+
+    /// Commits one completed Prefill Lane state checkpoint snapshot with FlashStates metadata,
+    /// SGLang level=2 linear-parent demotion, and optional per-session 2-turn soft protection.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_lane_gdn_checkpoint(
+        &mut self,
+        boundary_hash: u64,
+        token_count: usize,
+        dst_prefix_slot: i32,
+        tier: CheckpointTier,
+        split_checkpoints: &[usize],
+        checkpoint_targets: &[usize],
+        restored_prefix_hash: Option<u64>,
+        session_id: Option<u64>,
+    ) {
+        let resident = self.kv_pool.contains_prefix_hash(boundary_hash);
+        let is_fork = split_checkpoints.binary_search(&token_count).is_ok();
+        let rebuild = checkpoint_rebuild_tokens(token_count, tier, is_fork, checkpoint_targets);
+        let mut attached = false;
+        if let Some(ref mut hc) = self.hybrid_cache {
+            if resident && !hc.contains(boundary_hash) {
+                hc.insert_checkpoint_with_meta(
+                    boundary_hash,
+                    token_count,
+                    HybridStateKind::GdnSlot(dst_prefix_slot),
+                    tier,
+                    is_fork,
+                    rebuild,
+                );
+                attached = hc.contains(boundary_hash);
+                if attached && tier == CheckpointTier::Endpoint && !is_fork {
+                    if let Some(ph) = restored_prefix_hash {
+                        hc.mark_parent_extended(ph, boundary_hash);
+                    }
+                    if let Some(sid) = session_id {
+                        hc.record_session_checkpoint(sid, boundary_hash);
+                    }
+                }
+            } else {
+                hc.recycle_gdn_slot(dst_prefix_slot);
+            }
+        }
+        if attached {
+            self.kv_pool.attach_state_anchor(boundary_hash);
+        }
+        self.sync_state_unit_evictions(false);
+    }
+
+    /// Commits materialized post-forward state snapshots into `HybridPrefixCache` once their KV
+    /// blocks are registered in `PagedKvPool`, recycling any slot whose sequence was cancelled.
+    pub(super) fn commit_pending_gdn_saves(
+        &mut self,
+        pending: &[(u64, usize, i32, u64, CheckpointTier)],
+    ) {
+        if pending.is_empty() || self.hybrid_cache.is_none() {
+            return;
+        }
+        for &(seq_id, token_count, dst_prefix_slot, boundary_hash, tier) in pending {
+            let seq_meta = self
+                .running
+                .iter()
+                .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count)
+                .map(|s| {
+                    let is_fork = s.split_checkpoints.binary_search(&token_count).is_ok();
+                    let rebuild = checkpoint_rebuild_tokens(
+                        token_count,
+                        tier,
+                        is_fork,
+                        &s.checkpoint_targets,
+                    );
+                    (
+                        is_fork,
+                        rebuild,
+                        s.restored_prefix_hash,
+                        s.req.sampling.session_id,
+                    )
+                });
+            let resident = seq_meta.is_some() && self.kv_pool.contains_prefix_hash(boundary_hash);
+            let mut attached = false;
+            if let Some(ref mut hc) = self.hybrid_cache {
+                // A lane or earlier frame can publish the same hash after the
+                // reservation. Never replace the source of an outstanding restore.
+                if resident
+                    && !hc.contains(boundary_hash)
+                    && let Some((is_fork, rebuild_tokens, parent_hash, session_id)) = seq_meta
+                {
+                    hc.insert_checkpoint_with_meta(
+                        boundary_hash,
+                        token_count,
+                        HybridStateKind::GdnSlot(dst_prefix_slot),
+                        tier,
+                        is_fork,
+                        rebuild_tokens,
+                    );
+                    attached = hc.contains(boundary_hash);
+                    if attached && tier == CheckpointTier::Endpoint && !is_fork {
+                        if let Some(ph) = parent_hash {
+                            hc.mark_parent_extended(ph, boundary_hash);
+                        }
+                        if let Some(sid) = session_id {
+                            hc.record_session_checkpoint(sid, boundary_hash);
+                        }
+                    }
+                } else {
+                    hc.recycle_gdn_slot(dst_prefix_slot);
+                }
+            }
+            if attached {
+                self.kv_pool.attach_state_anchor(boundary_hash);
+            }
+        }
+        self.sync_state_unit_evictions(true);
     }
 }
 

@@ -189,6 +189,8 @@ pub(super) struct Trial {
     yield_only: bool,
     sparse: bool,
     alternate: bool,
+    #[cfg(feature = "pp-q-profile")]
+    profile: Option<super::q_profile::Draw>,
     started: Instant,
 }
 
@@ -210,6 +212,21 @@ impl Trial {
             .ok_or_else(|| anyhow::anyhow!("missing live proposals"))?;
         self.sparse = !q.is_empty();
         self.alternate = self.drafts[..self.verify_k - 1] != ids[..self.verify_k - 1];
+        #[cfg(feature = "pp-q-profile")]
+        {
+            // SampledRound::arm sets the seed before propose; a FIFO match
+            // clears it before finish. Capture both the path and the original
+            // greedy chain here, not from the next reply's group packet.
+            self.profile = super::group_draft::eligible(step).then(|| {
+                super::q_profile::Draw::capture(
+                    self.verify_k,
+                    &self.drafts,
+                    &ids,
+                    &q,
+                    st.prelaunch_seed.is_some(),
+                )
+            });
+        }
         self.drafts = ids;
         Ok(q)
     }
@@ -235,6 +252,16 @@ impl Trial {
             && st.owner == Some(self.owner)
         {
             st.b1.record(self, paired, accepted, us);
+            #[cfg(feature = "pp-q-profile")]
+            if let Some(draw) = &self.profile {
+                st.q_profile.record(
+                    draw,
+                    self.verify_k,
+                    accepted,
+                    paired,
+                    st.prelaunch_seed.is_some(),
+                );
+            }
         }
         Ok(())
     }
@@ -298,6 +325,8 @@ impl PpCoordinator {
             yield_only,
             sparse: false,
             alternate: false,
+            #[cfg(feature = "pp-q-profile")]
+            profile: None,
             verify_k: if yield_only {
                 st.b1.choose_yield(position, horizon)
             } else {
@@ -359,6 +388,8 @@ mod tests {
             yield_only: false,
             sparse: false,
             alternate: false,
+            #[cfg(feature = "pp-q-profile")]
+            profile: None,
             drafts: [7; DSPARK_BLOCK_SIZE],
             started: Instant::now(),
         }
@@ -570,7 +601,11 @@ mod tests {
         assert_eq!(paired_horizon(262_139, tiers), None);
         for n in 0..=SAMPLED_HORIZONS.len() {
             let captured = &SAMPLED_HORIZONS[..n];
-            let count = if paired { n } else { n.min(6) };
+            let count = if paired {
+                n
+            } else {
+                captured.iter().take_while(|&&h| h <= 98_304).count()
+            };
             assert_eq!(k5_targets(captured), &captured[..count]);
         }
     }

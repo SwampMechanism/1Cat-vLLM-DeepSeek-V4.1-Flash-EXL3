@@ -43,7 +43,7 @@ struct Reference {
     }
     for (int t = 0; t < rows; ++t) {
       const int n = (live - rows + t + 1) / g.score.ratio;
-      const float scale = 15.f / (1 << (8 + t));  // Sum of the four probe weights.
+      const float scale = 15.f / (1 << (8 + t));  // Rank-ordered FP32 probe sum.
       for (int j = 0; j < width; ++j) {
         const int i = t * width + j;
         // Require +0 bits for both invalid physical pages and causal padding.
@@ -255,7 +255,12 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
           const int h = 2 * r + ((gen + t) & 1);  // Distinct Q and weight packets.
           x.q[t][h][0] = __float2half(1024.f);
           x.q[t][h][1] = __float2half(1.f);
-          x.w[t][h] = float(1 << r) / (1 << (8 + t));
+          // The second probe distinguishes release LL/RS+AG order from
+          // (0+2)+(1+3): rank 1 rounds away before cancellation, so both
+          // probes yield 15*tag, whereas opposite-rank pairing gives 16*tag.
+          constexpr float sensitive[] = {0x1p25f, 1.f, -0x1p25f, 15.f};
+          const float weight = shift == 811 ? sensitive[r] : float(1 << r);
+          x.w[t][h] = weight / (1 << (8 + t));
         } else {
           for (auto& w : x.w[t]) w = v::sample(rng);
           for (auto& h : x.q[t]) {

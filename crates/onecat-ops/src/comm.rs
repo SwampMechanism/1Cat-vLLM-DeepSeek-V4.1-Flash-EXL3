@@ -13,6 +13,10 @@ use onecat_sys::{Comm, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
+pub use onecat_sys::ffi::{
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommWideResDesc,
+};
+
 // ============================================================================
 // DirectPushMailbox (NVLink 1-stage DirectPush mailbox metadata)
 // ============================================================================
@@ -189,6 +193,20 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// Rank-zero weight replication. All ranks must join, even with no shared bytes.
+/// This coordinated startup operation must not be called inside a graph.
+pub fn broadcast_weights(
+    comm: &Comm,
+    buf: DeviceMutPtr,
+    nbytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_broadcast_weights(comm.raw(), buf.as_mut_ptr(), nbytes, stream)
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,
@@ -218,6 +236,28 @@ pub fn all_gather(
             send_buf.as_ptr(),
             recv_buf.as_mut_ptr(),
             send_count,
+            dtype,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn all_to_all(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    slice_count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_all_to_all(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            slice_count,
             dtype,
             stream,
         )
@@ -323,6 +363,67 @@ pub fn push_1stage_rms_norm_fp16_overwrite_res(
 ) -> Result<()> {
     check(unsafe {
         ffi::onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn all_reduce_1stage_push_rms_norm_fp16_overwrite_res(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    push_1stage_rms_norm_fp16_overwrite_res(comm, desc, stream)
+}
+
+#[inline]
+pub fn push_1stage_sandwich_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_sandwich_norm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn push_1stage_wide_res_rmsnorm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub fn prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn all_reduce_1stage_push_wide_res_rmsnorm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    push_1stage_wide_res_rmsnorm_fp16(comm, desc, stream)
+}
+
+#[inline]
+pub fn push_1stage_moe_route_sum_rms_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommMoeRouteSumRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(comm.raw(), desc, stream)
     })?;
     Ok(())
 }

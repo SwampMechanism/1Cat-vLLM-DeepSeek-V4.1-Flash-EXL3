@@ -84,6 +84,7 @@ fn detect_dir(dir: &Path) -> Result<SourceFormat> {
         return Ok(SourceFormat::Onecw);
     }
     let mut has_onecw = false;
+    let mut has_stage_info = false;
     let mut has_safetensors = dir.join("model.safetensors.index.json").is_file();
     let mut has_gguf = false;
 
@@ -91,11 +92,14 @@ fn detect_dir(dir: &Path) -> Result<SourceFormat> {
         .with_context(|| format!("failed to scan directory '{}'", dir.display()))?
     {
         let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == "stage_info.json" {
+            has_stage_info = true;
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !entry.path().is_file() {
+            continue;
+        }
         if name.ends_with(".1cw") {
             has_onecw = true;
         } else if name.ends_with(".safetensors") || name.ends_with(".safetensors.index.json") {
@@ -107,6 +111,13 @@ fn detect_dir(dir: &Path) -> Result<SourceFormat> {
 
     if has_onecw {
         Ok(SourceFormat::Onecw)
+    } else if has_stage_info {
+        // Auxiliary tensors may survive an interrupted export. They do not
+        // turn an incomplete stage into a raw model for plan or auto-pack.
+        bail!(
+            "incomplete stage '{}': stage_info.json without .1cw weights",
+            dir.display()
+        )
     } else if has_safetensors {
         Ok(SourceFormat::Safetensors)
     } else if has_gguf {

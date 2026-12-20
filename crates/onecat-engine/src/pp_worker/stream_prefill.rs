@@ -53,8 +53,12 @@ fn check_ack(tag: u8, bytes: &[u8], expected: u32) -> Result<()> {
 }
 
 impl PpCoordinator {
+    pub(crate) fn is_two_stage(&self) -> bool {
+        self.pp_size == 2 && self.peer_streams.len() == 1
+    }
+
     pub(crate) fn can_stream_prompt(&self) -> bool {
-        self.pp_size == 2 && self.peer_streams.len() == 1 && self.in_flight.is_empty()
+        self.is_two_stage() && self.in_flight.is_empty()
     }
 
     fn submit_prompt(&mut self, scheduled: &ScheduledStep, step: PpStepWire) -> Result<u32> {
@@ -97,6 +101,10 @@ impl PpCoordinator {
             self.can_stream_prompt(),
             "PP prefill requires an empty PP2 queue"
         );
+        // Bound ownership of the pipe when another cold row is waiting.
+        // Stop earlier for admission, cancellation or a checkpoint hazard.
+        let frame_limit = scheduler.pp_prompt_frame_limit();
+        let mixed = frame_limit == 2;
         let started = Instant::now();
         let mut last = started;
         let mut expected = self.submit_prompt(&current, wire(&current))?;
@@ -117,7 +125,9 @@ impl PpCoordinator {
                 "unexpected PP0 prefill result"
             );
             pp0_wait += t.elapsed().as_secs_f64();
-            let ahead = if should_yield() {
+            // This is a backoff, not a deadline: PP1 may take longer than PP0.
+            let slow = mixed && started.elapsed() > std::time::Duration::from_millis(375);
+            let ahead = if frames + 1 >= frame_limit || slow || should_yield() {
                 None
             } else {
                 scheduler.reserve_pp_successor(&current)
@@ -138,6 +148,10 @@ impl PpCoordinator {
             let n = if let Some((next, _)) = &pending {
                 scheduler.ack_pp_predecessor(&current, next)?
             } else {
+                // Charge a complete drained pair once, never sum overlapped stages.
+                if mixed && !should_yield() {
+                    scheduler.observe_pp_turn(&current, started.elapsed());
+                }
                 // Only a drain may canonicalize KV pages or release the active slot.
                 let (stats, emissions) = scheduler.commit_step_fast(&current, &[]);
                 ensure!(emissions.is_empty(), "prompt-only commit produced output");
@@ -151,7 +165,10 @@ impl PpCoordinator {
             frames += 1;
             tokens += n;
             let now = Instant::now();
-            publish(scheduler, n, now.duration_since(last).as_secs_f64());
+            let elapsed = now.duration_since(last);
+            scheduler.observe_step_timing(false, elapsed.as_micros() as u64);
+            scheduler.observe_prefill(n, elapsed.as_secs_f64());
+            publish(scheduler, n, elapsed.as_secs_f64());
             last = now;
             let Some((next, id)) = pending else { break };
             current = next;
@@ -161,6 +178,7 @@ impl PpCoordinator {
             frames,
             tokens,
             depth = frames.min(2),
+            mixed,
             wall_s = started.elapsed().as_secs_f64(),
             pp0_wait_s = pp0_wait,
             pp1_ack_wait_s = ack_wait,

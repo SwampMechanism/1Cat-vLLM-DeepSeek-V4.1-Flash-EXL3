@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — L2 Speculative Decoding: Single-Launch 80-CTA Persistent
+// 5-Step Markov Rank-256 Transition + Inline 1-Hop NVLink P2P-LL TP4 Argmax.
+// SILICON HYGIENE: Zero libtorch, zero getenv(), lmem == 0, <= 128 regs, AOT sm_70.
+
+// Included inside v41_markov_5step.cu after the shared dot and LL helpers.
+constexpr int32_t kMkCtas = 80;
+static_assert(kMkCtas == kMkMaxCtas && kMkStateMinBytes == 10368);
+
+#if defined(ONECAT_PROPOSAL_SHADOW)
+// Internal optional scratch extension for TP4 B1. The normal minimum size,
+// ABI and all outputs are unchanged. Mirror: dspark_read_proposal_sample.
+constexpr size_t kShadowOffset = 12u * 1024u;
+constexpr size_t kShadowPairs = 1u + 5u * 4u;
+static_assert(kShadowOffset >= kMkStateMinBytes);
+static_assert(kShadowOffset + kShadowPairs * sizeof(uint2) <= 16u * 1024u);
+#endif
+
+#if defined(ONECAT_PROPOSAL_GROUPS)
+// Independent of the shadow: one uint2 header, then [step][rank][group].
+constexpr int kGroupsPerRank = 4;
+constexpr int kGroupSlots = 4 * kGroupsPerRank;
+constexpr size_t kGroupOffset = 13u * 1024u;
+constexpr size_t kGroupWorkspaceBytes = 16u * 1024u;
+constexpr size_t kGroupPairs = 1u + 5u * kGroupSlots;
+static_assert(kGroupsPerRank < kMkMaxR && kGroupsPerRank < kTop1MaxRows);
+static_assert(kGroupOffset >= kMkStateMinBytes && kGroupOffset % alignof(uint2) == 0);
+static_assert(kGroupOffset + kGroupPairs * sizeof(uint2) <= kGroupWorkspaceBytes);
+#if defined(ONECAT_PROPOSAL_SHADOW)
+static_assert(kShadowOffset + kShadowPairs * sizeof(uint2) <= kGroupOffset);
+#endif
+#endif
+
+// Persistent 80-CTA cooperative kernel executing all `block_size` (5) Markov
+// transition steps + inline 1-hop NVLink P2P-LL TP4 argmax in ONE launch!
+// R_FIXED in {1, 2, 4} uses bank-free stride-9 FP32 SMEM & pure scalar
+// registers (zero lmem); R_FIXED == 0 handles 5..16 via compact FP16 SMEM.
+template <int R_FIXED>
+__global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
+    const __half* __restrict__ base_logits_fp16,
+    const __half* __restrict__ markov_embed_fp16,
+    const uint16_t* __restrict__ markov_head_bf16,
+    const int32_t* __restrict__ anchor_tokens, int32_t* __restrict__ draft_out,
+    int32_t* __restrict__ ctrl, int32_t* __restrict__ prev_tok,
+    float* __restrict__ ws_val, int32_t* __restrict__ ws_idx, MkTop1Peers peers,
+    int32_t num_seqs, int32_t block_size, int32_t local_vocab,
+    int32_t full_vocab, int32_t vocab_start) {
+  __shared__ union {
+    float f[(R_FIXED > 0) ? R_FIXED : 1][32 * 9];
+    uint16_t h[(R_FIXED == 0) ? kMkMaxR : 1][256];
+  } s_emb;
+  __shared__ float s_wval[8][(R_FIXED > 0) ? R_FIXED : kMkMaxR];
+  __shared__ int32_t s_wid[8][(R_FIXED > 0) ? R_FIXED : kMkMaxR];
+  __shared__ float s_own_v[kMkMaxR];
+  __shared__ int32_t s_own_i[kMkMaxR];
+  __shared__ bool s_is_last;
+
+  const int cta = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int emb_store_idx = tid + (tid >> 3);  // stride-9 bank-free layout
+  const int emb_base = lane * 9;
+
+  // Snapshot monotonic step_done BEFORE step 0 (100% CUDA Graph safe!).
+  const int32_t base_done = mk_ld_vol_i32(ctrl + 1);
+  const int32_t v0 = static_cast<int32_t>(
+      (static_cast<int64_t>(cta) * local_vocab) / kMkCtas);
+  const int32_t v1 = static_cast<int32_t>(
+      (static_cast<int64_t>(cta + 1) * local_vocab) / kMkCtas);
+  const int64_t seq_logit_stride =
+      static_cast<int64_t>(block_size) * local_vocab;
+
+  for (int32_t step = 0; step < block_size; ++step) {
+    // 1. Load R embedding rows [R, 256] into SMEM.
+    if constexpr (R_FIXED > 0) {
+#pragma unroll
+      for (int r = 0; r < R_FIXED; ++r) {
+        if (r < num_seqs) {
+          int32_t tok = (step == 0) ? __ldg(anchor_tokens + r)
+                                    : mk_ld_vol_i32(prev_tok + r);
+          if (tok < 0 || tok >= full_vocab) tok = 0;
+          s_emb.f[r][emb_store_idx] = __half2float(
+              __ldg(markov_embed_fp16 + static_cast<int64_t>(tok) * 256 + tid));
+        }
+      }
+    } else {
+      for (int r = 0; r < num_seqs; ++r) {
+        int32_t tok = (step == 0) ? __ldg(anchor_tokens + r)
+                                  : mk_ld_vol_i32(prev_tok + r);
+        if (tok < 0 || tok >= full_vocab) tok = 0;
+        const uint16_t* src_h =
+            reinterpret_cast<const uint16_t*>(markov_embed_fp16) +
+            static_cast<int64_t>(tok) * 256;
+        s_emb.h[r][tid] = __ldg(src_h + tid);
+      }
+      if (lane == 0) {
+        for (int r = 0; r < num_seqs; ++r) {
+          s_wval[warp][r] = -INFINITY;
+          s_wid[warp][r] = INT_MAX;
+        }
+      }
+    }
+    __syncthreads();
+
+    // 2. Scan vocab slice [v0, v1), loading BF16 weights ONCE across all R seqs.
+    float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+    int32_t bi0 = INT_MAX, bi1 = INT_MAX, bi2 = INT_MAX, bi3 = INT_MAX;
+    const __half* step_logits =
+        base_logits_fp16 + static_cast<int64_t>(step) * local_vocab;
+
+    int32_t scalar_begin = v0;
+#if defined(ONECAT_PROPOSAL_TILE4)
+    if constexpr (R_FIXED == 1) {
+      if (block_size == 5) {
+        // Seed the same warp top-1, then finish any incomplete tile below.
+        scalar_begin = onecat::sm70::markov_tile4::scan(
+            markov_head_bf16, step_logits, &s_emb.f[0][emb_base], vocab_start,
+            v0, v1, warp, lane, bv0, bi0);
+      }
+    }
+#endif
+    for (int32_t v = scalar_begin + warp; v < v1; v += 8) {
+      const uint4 wraw = __ldcs(
+          reinterpret_cast<const uint4*>(
+              markov_head_bf16 + static_cast<int64_t>(v) * 256) +
+          lane);
+      const float w0 = __uint_as_float((wraw.x & 0xFFFFu) << 16);
+      const float w1 = __uint_as_float(wraw.x & 0xFFFF0000u);
+      const float w2 = __uint_as_float((wraw.y & 0xFFFFu) << 16);
+      const float w3 = __uint_as_float(wraw.y & 0xFFFF0000u);
+      const float w4 = __uint_as_float((wraw.z & 0xFFFFu) << 16);
+      const float w5 = __uint_as_float(wraw.z & 0xFFFF0000u);
+      const float w6 = __uint_as_float((wraw.w & 0xFFFFu) << 16);
+      const float w7 = __uint_as_float(wraw.w & 0xFFFF0000u);
+      const int32_t gid = vocab_start + v;
+
+      if constexpr (R_FIXED == 1) {
+        const float dot =
+            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
+        if (lane == 0) {
+          const float sc = __half2float(__ldg(step_logits + v)) + dot;
+          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
+            bv0 = sc;
+            bi0 = gid;
+          }
+        }
+      } else if constexpr (R_FIXED == 2) {
+        const float d0 =
+            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
+        if (lane == 0) {
+          const float sc = __half2float(__ldg(step_logits + v)) + d0;
+          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
+            bv0 = sc;
+            bi0 = gid;
+          }
+        }
+        const float d1 =
+            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[1][emb_base]);
+        if (lane == 0) {
+          const float sc =
+              __half2float(__ldg(step_logits + seq_logit_stride + v)) + d1;
+          if (sc > bv1 || (sc == bv1 && gid < bi1)) {
+            bv1 = sc;
+            bi1 = gid;
+          }
+        }
+      } else if constexpr (R_FIXED == 4) {
+        const float d0 =
+            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
+        if (lane == 0) {
+          const float sc = __half2float(__ldg(step_logits + v)) + d0;
+          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
+            bv0 = sc;
+            bi0 = gid;
+          }
+        }
+        if (num_seqs > 1) {
+          const float d1 = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
+                                       &s_emb.f[1][emb_base]);
+          if (lane == 0) {
+            const float sc =
+                __half2float(__ldg(step_logits + seq_logit_stride + v)) + d1;
+            if (sc > bv1 || (sc == bv1 && gid < bi1)) {
+              bv1 = sc;
+              bi1 = gid;
+            }
+          }
+        }
+        if (num_seqs > 2) {
+          const float d2 = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
+                                       &s_emb.f[2][emb_base]);
+          if (lane == 0) {
+            const float sc =
+                __half2float(__ldg(step_logits + 2 * seq_logit_stride + v)) +
+                d2;
+            if (sc > bv2 || (sc == bv2 && gid < bi2)) {
+              bv2 = sc;
+              bi2 = gid;
+            }
+          }
+        }
+        if (num_seqs > 3) {
+          const float d3 = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
+                                       &s_emb.f[3][emb_base]);
+          if (lane == 0) {
+            const float sc =
+                __half2float(__ldg(step_logits + 3 * seq_logit_stride + v)) +
+                d3;
+            if (sc > bv3 || (sc == bv3 && gid < bi3)) {
+              bv3 = sc;
+              bi3 = gid;
+            }
+          }
+        }
+      } else {
+        for (int r = 0; r < num_seqs; ++r) {
+          const float dr = mk_dot8_h16(w0, w1, w2, w3, w4, w5, w6, w7,
+                                       &s_emb.h[r][lane * 8]);
+          if (lane == 0) {
+            const float sc =
+                __half2float(
+                    __ldg(step_logits + static_cast<int64_t>(r) * seq_logit_stride +
+                          v)) +
+                dr;
+            if (sc > s_wval[warp][r] ||
+                (sc == s_wval[warp][r] && gid < s_wid[warp][r])) {
+              s_wval[warp][r] = sc;
+              s_wid[warp][r] = gid;
+            }
+          }
+        }
+      }
+    }
+
+    if constexpr (R_FIXED > 0) {
+      if (lane == 0) {
+        s_wval[warp][0] = bv0;
+        s_wid[warp][0] = bi0;
+        if constexpr (R_FIXED >= 2) {
+          s_wval[warp][1] = bv1;
+          s_wid[warp][1] = bi1;
+        }
+        if constexpr (R_FIXED >= 4) {
+          s_wval[warp][2] = bv2;
+          s_wid[warp][2] = bi2;
+          s_wval[warp][3] = bv3;
+          s_wid[warp][3] = bi3;
+        }
+      }
+    }
+    __syncthreads();
+
+    // 3. Reduce 8 warps -> per-CTA workspace.
+    if (tid < num_seqs) {
+      const int r = tid;
+      float mv = -INFINITY;
+      int32_t mid = INT_MAX;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        const float v = s_wval[w][r];
+        const int32_t id = s_wid[w][r];
+        if (v > mv || (v == mv && id < mid)) {
+          mv = v;
+          mid = id;
+        }
+      }
+      ws_val[r * kMkCtas + cta] = mv;
+      ws_idx[r * kMkCtas + cta] = mid;
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+      s_is_last = (atomicAdd(ctrl + 0, 1) == kMkCtas - 1);
+    }
+    __syncthreads();
+
+    // 4. Last CTA reduces 80 CTAs + 1-hop NVLink LL TP4 exchange -> draft_out & prev_tok.
+    if (s_is_last) {
+      if (tid == 0) {
+        mk_st_vol_i32(ctrl + 0, 0);
+      }
+      const uint32_t tag =
+          (peers.has_p2p != 0) ? (mk_ld_vol_u32(peers.seq_ptr) + 1u) : 0u;
+      const size_t slot_off =
+          static_cast<size_t>(tag & 3u) * kTop1SlotStrideU4;
+
+      for (int r = warp; r < num_seqs; r += 8) {
+        float bv = -INFINITY;
+        int32_t bi = INT_MAX;
+        for (int c = lane; c < kMkCtas; c += 32) {
+          const float v = __ldcg(ws_val + r * kMkCtas + c);
+          const int32_t id = __ldcg(ws_idx + r * kMkCtas + c);
+          if (v > bv || (v == bv && id < bi)) {
+            bv = v;
+            bi = id;
+          }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+          const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+          if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+          }
+#if defined(ONECAT_PROPOSAL_GROUPS)
+          if constexpr (R_FIXED == 1) {
+            // Stride 32 and XOR 16,8,4 preserve cta % 4. Lanes 0..3 now
+            // hold the four maxima; XOR 2,1 still produce the original winner.
+            if (off == kGroupsPerRank && block_size == 5 &&
+                peers.has_p2p != 0 && lane < kGroupsPerRank) {
+              const int row = 1 + lane;  // B1 reserves row 0 for top-1.
+              const size_t idx = slot_off + peers.rank * kTop1MaxRows + row;
+              const uint4 pkt = make_uint4(__float_as_uint(bv), tag,
+                                           static_cast<uint32_t>(bi), tag);
+              mk_st_vol_u4(peers.buf_p0 + idx, pkt);
+              mk_st_vol_u4(peers.buf_p1 + idx, pkt);
+              mk_st_vol_u4(peers.buf_p2 + idx, pkt);
+              s_own_v[row] = bv;
+              s_own_i[row] = bi;
+            }
+          }
+#endif
+        }
+        if (lane == 0) {
+          if (peers.has_p2p != 0) {
+            const uint4 pkt = make_uint4(__float_as_uint(bv), tag,
+                                         static_cast<uint32_t>(bi), tag);
+            const size_t own_idx =
+                slot_off + static_cast<size_t>(peers.rank) * kTop1MaxRows +
+                static_cast<size_t>(r);
+            mk_st_vol_u4(peers.buf_p0 + own_idx, pkt);
+            mk_st_vol_u4(peers.buf_p1 + own_idx, pkt);
+            mk_st_vol_u4(peers.buf_p2 + own_idx, pkt);
+            s_own_v[r] = bv;
+            s_own_i[r] = bi;
+          } else {
+            const int32_t winner = (bi == INT_MAX) ? 0 : bi;
+            draft_out[r * block_size + step] = winner;
+            const int32_t clamped =
+                (winner < 0 || winner >= full_vocab) ? 0 : winner;
+            mk_st_vol_i32(prev_tok + r, clamped);
+          }
+        }
+      }
+      // As in the split reducer, publish all four-slot ring writes before polling.
+      if (peers.has_p2p != 0) __threadfence_system();
+      __syncthreads();
+
+      if (peers.has_p2p != 0) {
+#if defined(ONECAT_PROPOSAL_GROUPS)
+        if constexpr (R_FIXED == 1) {
+          // Warp 1 drains every peer row on EVERY rank before the existing
+          // tag-commit barrier. Only the local store depends on scratch space.
+          if (block_size == 5 && warp == 1 && lane < kGroupSlots) {
+            const int src = lane / kGroupsPerRank;
+            const int row = 1 + lane % kGroupsPerRank;
+            const uint2 pair = (src == peers.rank)
+                ? make_uint2(__float_as_uint(s_own_v[row]),
+                             static_cast<uint32_t>(s_own_i[row]))
+                : mk_poll_top1_peer(peers.buf_self + slot_off +
+                                        src * kTop1MaxRows + row, tag);
+            if (peers.group_observation != nullptr) {
+              peers.group_observation[1 + step * kGroupSlots + lane] = pair;
+            }
+          }
+        }
+#endif
+        if (tid < num_seqs) {
+          const int r = tid;
+          const int rk = peers.rank;
+          const uint2 own_pk = make_uint2(__float_as_uint(s_own_v[r]),
+                                          static_cast<uint32_t>(s_own_i[r]));
+          const uint4* const base_self = peers.buf_self + slot_off + r;
+          const uint2 r0 =
+              (rk == 0) ? own_pk
+                        : mk_poll_top1_peer(base_self + 0 * kTop1MaxRows, tag);
+          const uint2 r1 =
+              (rk == 1) ? own_pk
+                        : mk_poll_top1_peer(base_self + 1 * kTop1MaxRows, tag);
+          const uint2 r2 =
+              (rk == 2) ? own_pk
+                        : mk_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
+          const uint2 r3 =
+              (rk == 3) ? own_pk
+                        : mk_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
+
+#if defined(ONECAT_PROPOSAL_SHADOW)
+          if constexpr (R_FIXED == 1) {
+            if (peers.observation != nullptr) {
+              // One last-CTA writer. Finish the packet on the final transition;
+              // the observer reads it on this stream before any later draft.
+              uint2* dst = peers.observation + 1 + 4 * step;
+              dst[0] = r0;
+              dst[1] = r1;
+              dst[2] = r2;
+              dst[3] = r3;
+              if (step == 4) {
+                peers.observation[0] = make_uint2(0x57423401u, __ldg(anchor_tokens));
+              }
+            }
+          }
+#endif
+          float gv = __uint_as_float(r0.x);
+          int32_t gi = static_cast<int32_t>(r0.y);
+          const float v1r = __uint_as_float(r1.x);
+          const int32_t i1r = static_cast<int32_t>(r1.y);
+          if (v1r > gv || (v1r == gv && i1r < gi)) {
+            gv = v1r;
+            gi = i1r;
+          }
+          const float v2r = __uint_as_float(r2.x);
+          const int32_t i2r = static_cast<int32_t>(r2.y);
+          if (v2r > gv || (v2r == gv && i2r < gi)) {
+            gv = v2r;
+            gi = i2r;
+          }
+          const float v3r = __uint_as_float(r3.x);
+          const int32_t i3r = static_cast<int32_t>(r3.y);
+          if (v3r > gv || (v3r == gv && i3r < gi)) {
+            gv = v3r;
+            gi = i3r;
+          }
+          const int32_t winner = (gi == INT_MAX) ? 0 : gi;
+          draft_out[r * block_size + step] = winner;
+          const int32_t clamped =
+              (winner < 0 || winner >= full_vocab) ? 0 : winner;
+          mk_st_vol_i32(prev_tok + r, clamped);
+        }
+        __syncthreads();
+        if (tid == 0) {
+#if defined(ONECAT_PROPOSAL_GROUPS)
+          if constexpr (R_FIXED == 1) {
+            if (step == 4 && peers.group_observation != nullptr) {
+              peers.group_observation[0] = make_uint2(0x57473136u, __ldg(anchor_tokens));
+            }
+          }
+#endif
+          mk_st_vol_u32(peers.seq_ptr, tag);
+        }
+      }
+      __threadfence();
+      __syncthreads();
+      if (tid == 0) {
+        mk_st_vol_i32(ctrl + 1, base_done + step + 1);
+      }
+    }
+
+    // 5. All 80 CTAs wait for step completion before starting step + 1.
+    if (step + 1 < block_size) {
+      const int32_t target_done = base_done + step + 1;
+      if (tid == 0) {
+        while (mk_ld_vol_i32(ctrl + 1) < target_done) {
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+OnecatStatus launch_markov_persistent(const OnecatSpecMarkovDesc* desc,
+                                      OnecatStream stream, MkTop1Peers peers) {
+  const int32_t num_seqs = desc->num_seqs;
+  if (peers.has_p2p && peers.rank == 0 && num_seqs == 1 && desc->block_size == 5 &&
+      (reinterpret_cast<uintptr_t>(desc->workspace) % alignof(uint2)) == 0) {
+#if defined(ONECAT_PROPOSAL_SHADOW)
+    if (desc->workspace_bytes >= kShadowOffset + kShadowPairs * sizeof(uint2)) {
+      peers.observation = reinterpret_cast<uint2*>(
+          static_cast<char*>(desc->workspace) + kShadowOffset);
+    }
+#endif
+#if defined(ONECAT_PROPOSAL_GROUPS)
+    // The TP4 handle selects the exchange. Like the shadow, only rank zero
+    // needs a destination, and a smaller valid state still participates.
+    if (desc->workspace_bytes >= kGroupWorkspaceBytes) {
+      peers.group_observation = reinterpret_cast<uint2*>(
+          static_cast<char*>(desc->workspace) + kGroupOffset);
+    }
+#endif
+  }
+
+  int32_t* base_i32 = static_cast<int32_t*>(desc->workspace);
+  int32_t* ctrl = base_i32;
+  int32_t* prev_tok = base_i32 + 2;
+  float* ws_val = reinterpret_cast<float*>(base_i32 + 32);
+  int32_t* ws_idx = base_i32 + 32 + kMkMaxR * kMkCtas;
+
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const auto* logits_h = static_cast<const __half*>(desc->base_logits_fp16);
+  const auto* emb_h = static_cast<const __half*>(desc->markov_embed_fp16);
+  const auto* head_bf16 = static_cast<const uint16_t*>(desc->markov_head_bf16);
+
+  if (num_seqs == 1) {
+    v41_markov_5step_persistent_kernel<1><<<kMkCtas, 256, 0, cu_stream>>>(
+        logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
+        desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
+        desc->block_size, desc->local_vocab, desc->full_vocab,
+        desc->vocab_start);
+  } else if (num_seqs == 2) {
+    v41_markov_5step_persistent_kernel<2><<<kMkCtas, 256, 0, cu_stream>>>(
+        logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
+        desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
+        desc->block_size, desc->local_vocab, desc->full_vocab,
+        desc->vocab_start);
+  } else if (num_seqs <= 4) {
+    v41_markov_5step_persistent_kernel<4><<<kMkCtas, 256, 0, cu_stream>>>(
+        logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
+        desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
+        desc->block_size, desc->local_vocab, desc->full_vocab,
+        desc->vocab_start);
+  } else {
+    v41_markov_5step_persistent_kernel<0><<<kMkCtas, 256, 0, cu_stream>>>(
+        logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens,
+        desc->draft_out, ctrl, prev_tok, ws_val, ws_idx, peers, num_seqs,
+        desc->block_size, desc->local_vocab, desc->full_vocab,
+        desc->vocab_start);
+  }
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_spec_markov_multi_step_bf16");
+}

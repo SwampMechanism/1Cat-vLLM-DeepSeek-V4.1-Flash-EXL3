@@ -11,10 +11,9 @@ constexpr int kOwnerThreads = 256;
 static_assert(kVerifyTiles % 4 == 0 && kVerifyQRowBytes == kOwnerThreads * sizeof(uint2));
 static_assert(kVerifyPacketRowBytes % 16 == 0 &&
               5 * kVerifyRows * kVerifyPacketRowBytes <= kOwnerPacketArea);
-// Even the smallest ratio-two dense reference uses vector RS+AG, not LL,
-// one-shot or a scalar suffix. Both gathers must stay on the device path.
+// Even the smallest ratio-two dense reference is above the pairwise
+// one-shot range. Both gathers must stay on the device path.
 static_assert(5 * 65536 > onecat::comm::kOneShotMaxElems);
-static_assert(5 * 65536 * sizeof(float) > onecat::comm::kLlArMaxBytes);
 static_assert(kOwnerPacketArea <= onecat::comm::kStageSlotBytes);
 static_assert(6 * 262144 * sizeof(float) <= onecat::comm::kStageSlotBytes);
 
@@ -32,14 +31,18 @@ __global__ __launch_bounds__(kOwnerThreads, 4) void mla_owner_pack_kernel(
   }
 }
 
-// p2p_load_reduce_fp32_v4<4> pairs opposite ranks, up to commutative
-// operand swaps from rotating the reducing rank. Never sum 32 heads flat.
+// Match release ll_ar_sum4<false> and p2p_allreduce_rs_ag_fp32_kernel:
+// both accumulate the four rank planes in order, not opposite-rank pairs.
+// n is also the number of uint4 packets in the dense FP32 all-reduce.
 __global__ __launch_bounds__(kOwnerThreads, 4) void mla_owner_reduce_kernel(
     const float* __restrict__ planes, float* __restrict__ stripe, int n) {
   const int i = blockIdx.x * kOwnerThreads + threadIdx.x;
-  const float even = __fadd_rn(planes[i], planes[2 * n + i]);
-  const float odd = __fadd_rn(planes[n + i], planes[3 * n + i]);
-  stripe[i] = __fadd_rn(even, odd);
+  float sum = planes[i];
+  // RS+AG starts at +0, LL at rank zero (relevant for signed zero).
+  if (n > onecat::comm::kLlArMaxPayloadU4) sum = __fadd_rn(0.f, sum);
+  sum = __fadd_rn(sum, planes[n + i]);
+  sum = __fadd_rn(sum, planes[2 * n + i]);
+  stripe[i] = __fadd_rn(sum, planes[3 * n + i]);
 }
 
 // i = row * (width / 4) + j. Each rank owns logical columns 4*j + rank.
@@ -136,7 +139,8 @@ OnecatStatus owner_dispatch(
   if (!reuse_index_keys(d) || (d.ratio != 1 && d.ratio != 2) || d.page_size_comp != 16 / d.ratio ||
       horizon < 131072 || horizon > 262144 || horizon % 32768 || cap < d.max_comp_len ||
       comm->backend != onecat::comm::CommBackend::LOCAL_P2P || comm->world_size != 4 ||
-      !comm->p2p_group || comm->p2p_group->world_size != 4 || !comm->p2p_group->all_p2p) {
+      !comm->has_nvlink_p2p || !comm->p2p_group || comm->p2p_group->world_size != 4 ||
+      !comm->p2p_group->all_p2p) {
     onecat::detail::set_last_error("MLA owner: unsupported verify layout or TP4 group");
     return ONECAT_ERR_UNSUPPORTED;
   }

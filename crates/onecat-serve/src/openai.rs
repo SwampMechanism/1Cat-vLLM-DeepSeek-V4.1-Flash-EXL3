@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,7 +18,7 @@ pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
     ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_kv_capacity_error, prepare_chat_prompt, validate_kv_capacity,
+    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
 };
 use crate::ServeState;
 use crate::grammar::resolve_active_mask_constraint;
@@ -32,11 +33,13 @@ use crate::openai_stream::{
 use crate::ops_middleware::gateway_timeout_error;
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{
-    OutputStreamParser, ToolParamSchemaIndex, parse_complete_with_finish_stop_and_tools,
+    OutputStreamParser, ToolParamSchemaIndex, bounded_preview,
+    parse_complete_with_finish_stop_and_tools,
 };
 pub(crate) use crate::sampling_defaults::{
-    SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    validate_sampling_input,
+    SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults, hash_session_key,
+    resolve_openai_thinking_controls, validate_completion_compat, validate_sampling_input,
+    wrap_thinking_budget,
 };
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
@@ -48,7 +51,7 @@ pub use crate::openai_types::*;
 pub async fn chat_completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<ChatCompletionRequest>,
+    ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::ChatCompletions);
@@ -74,10 +77,18 @@ pub async fn chat_completions_handler(
         logit_bias: req.logit_bias.as_ref(),
         max_tokens: validated_max_tokens,
         n: req.n,
+        top_logprobs: req.top_logprobs,
+        logprobs_count: None,
+        vocab_size: Some(state.engine.model_config().vocab_size),
     }) {
         return bad_request(guard, err);
     }
 
+    let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+        req.enable_thinking,
+        req.thinking_token_budget,
+        req.thinking.as_ref(),
+    );
     let prepared = match prepare_chat_prompt(
         &state.chat_renderer,
         state.parser_family,
@@ -87,9 +98,14 @@ pub async fn chat_completions_handler(
             tool_choice: req.tool_choice,
             parallel_tool_calls: req.parallel_tool_calls,
             response_format: req.response_format,
-            enable_thinking: req.enable_thinking,
-            reasoning_effort: req.reasoning_effort,
-            chat_template_kwargs: req.chat_template_kwargs,
+            enable_thinking,
+            reasoning_effort: req.reasoning_effort.clone(),
+            chat_template_kwargs: openai_prompt::merge_chat_template_kwargs(
+                state.ops.config.default_chat_template_kwargs.as_ref(),
+                req.chat_template_kwargs,
+                enable_thinking.is_some(),
+                req.reasoning_effort.is_some(),
+            ),
             add_generation_prompt: true,
             min_pixels: req.min_pixels,
             max_pixels: req.max_pixels,
@@ -161,6 +177,7 @@ pub async fn chat_completions_handler(
             logprobs: req.logprobs,
             top_logprobs: req.top_logprobs,
             n: req.n,
+            session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
     let seeds = derive_choice_seeds(req.seed, sampling.n);
@@ -175,7 +192,7 @@ pub async fn chat_completions_handler(
         let mut choice_sampling = sampling.clone();
         choice_sampling.n = 1;
         choice_sampling.seed = seed;
-        let token_mask = match state.prepare_request_token_mask(
+        let base_mask = match state.prepare_request_token_mask(
             active_mask_constraint,
             has_tools,
             &tool_choice,
@@ -185,6 +202,13 @@ pub async fn chat_completions_handler(
             Ok(m) => m,
             Err(err) => return bad_request(guard, err),
         };
+        let token_mask = wrap_thinking_budget(
+            base_mask,
+            thinking_budget,
+            state.close_think_token,
+            state.open_think_token,
+            implicit_thinking,
+        );
         choice_specs.push((choice_sampling, token_mask));
     }
     let mut handles = state.engine.submit_choices_with_lora(
@@ -198,7 +222,11 @@ pub async fn chat_completions_handler(
 
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
-    let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+    let continuous_usage_stats = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.continuous_usage_stats);
     let parser_family = state.parser_family;
     let tool_schemas = parse_tools
         .then(|| ToolParamSchemaIndex::from_raw_tools(tools_slice))
@@ -215,7 +243,8 @@ pub async fn chat_completions_handler(
             );
             let driver =
                 ChatSseDriver::new(req_id, model, created, include_usage, prompt_len, parser)
-                    .with_return_token_ids(return_token_ids);
+                    .with_return_token_ids(return_token_ids)
+                    .with_continuous_usage_stats(continuous_usage_stats);
             return stream_chat_sse(
                 handles.remove(0),
                 guard,
@@ -272,11 +301,12 @@ pub async fn chat_completions_handler(
     };
 
     let comp_tokens: usize = collected.iter().map(|i| i.completion_tokens).sum();
-    if collected
+    if let Some(err_reason) = collected
         .iter()
-        .any(|i| i.finish.is_some_and(FinishReason::is_capacity_error))
+        .filter_map(|i| i.finish)
+        .find(|fr| fr.is_error())
     {
-        return openai_kv_capacity_error(guard, &span, prompt_len, comp_tokens);
+        return openai_finish_reason_error(err_reason, guard, &span, prompt_len, comp_tokens);
     }
     if collected.iter().any(|i| i.finish.is_none()) {
         return openai_stream_eof_error(guard, &span, prompt_len, comp_tokens);
@@ -285,6 +315,27 @@ pub async fn chat_completions_handler(
         collected.iter().filter_map(|i| i.first_tok_t).min(),
         collected.iter().filter_map(|i| i.last_tok_t).max(),
     );
+    let single_telemetry = (collected.len() == 1).then(|| {
+        collected[0].telemetry.clone().unwrap_or_else(|| {
+            let pf = timing
+                .0
+                .map_or(0.0, |ft| ft.duration_since(t_submit).as_secs_f64());
+            let dec = match timing {
+                (Some(ft), Some(lt)) => lt.saturating_duration_since(ft).as_secs_f64(),
+                _ => 0.0,
+            };
+            onecat_engine::RequestTelemetry {
+                queue_s: 0.0,
+                prefill_s: pf,
+                decode_s: dec,
+                inference_s: pf + dec,
+                ttft_s: pf,
+                num_spec_steps: 0,
+                num_draft_tokens: 0,
+                num_accepted_draft_tokens: 0,
+            }
+        })
+    });
     let max_cached_tokens = collected.iter().map(|i| i.cached_tokens).min().unwrap_or(0);
     let mut choices = Vec::with_capacity(collected.len());
     for (index, item) in collected.into_iter().enumerate() {
@@ -301,6 +352,20 @@ pub async fn chat_completions_handler(
             item.matched_stop.as_deref(),
             tool_schemas.clone(),
         );
+        if parsed.invalid_tool_call {
+            tracing::warn!(
+                req_id = %req_id,
+                model = %model,
+                finish = ?finish,
+                matched_stop = ?item.matched_stop.as_deref(),
+                output = %bounded_preview(&item.full_text, 2048),
+                "model emitted a malformed tool call; no complete call was produced"
+            );
+            finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
+            guard.finish_err();
+            let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, err.err_type, err.message);
+        }
         if let Some(ref c) = constraint {
             finalize_structured_content(
                 c,
@@ -347,13 +412,22 @@ pub async fn chat_completions_handler(
     }
 
     finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
+    let usage = Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens).with_timings(
+        single_telemetry
+            .as_ref()
+            .and_then(crate::openai_types::UsageTimings::from_telemetry),
+    );
+    let metrics = single_telemetry
+        .as_ref()
+        .and_then(crate::openai_types::ResponseMetrics::from_telemetry);
     let resp = ChatCompletionResponse {
         id: req_id,
         object: "chat.completion",
         created,
         model,
         choices,
-        usage: Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens),
+        usage,
+        metrics,
     };
     guard.finish_ok();
     Json(resp).into_response()
@@ -362,7 +436,7 @@ pub async fn chat_completions_handler(
 pub async fn completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<CompletionRequest>,
+    ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::Completions);
@@ -370,6 +444,11 @@ pub async fn completions_handler(
     let lora_adapter = match resolve_requested_lora(&state, &model) {
         Ok(a) => a,
         Err(resp) => return *resp,
+    };
+    let vocab_size = state.engine.model_config().vocab_size;
+    let logprobs_count = match req.logprobs {
+        Some(CompletionLogprobsParam::Count(c)) => Some(c),
+        _ => None,
     };
     if let Err(err) = validate_sampling_input(&SamplingValidationInput {
         temperature: req.temperature,
@@ -382,28 +461,40 @@ pub async fn completions_handler(
         logit_bias: req.logit_bias.as_ref(),
         max_tokens: req.max_tokens,
         n: req.n,
+        top_logprobs: req.top_logprobs,
+        logprobs_count,
+        vocab_size: Some(vocab_size),
     }) {
+        return bad_request(guard, err);
+    }
+    if let Err(err) = validate_completion_compat(req.suffix.as_deref(), req.best_of, req.n) {
         return bad_request(guard, err);
     }
     let raw_prompts = match req.prompt.resolve_all() {
         Ok(p) => p,
         Err(msg) => return bad_request(guard, msg),
     };
-    let vocab_size = state.engine.model_config().vocab_size;
+    let echo = req.echo.unwrap_or(false);
     let max_ctx = state.engine.plan().max_context;
     let default_max_toks = state.ops.config.default_max_tokens;
     let mut prompt_entries: Vec<(Vec<i32>, usize)> = Vec::with_capacity(raw_prompts.len());
+    let mut echo_prefixes: Vec<String> = if echo {
+        Vec::with_capacity(raw_prompts.len())
+    } else {
+        Vec::new()
+    };
     for (p_idx, item) in raw_prompts.into_iter().enumerate() {
-        let toks = match item {
+        let (toks, echo_text) = match item {
             crate::openai_types::ResolvedPrompt::Text(prompt_text) => {
                 let t_tok = Instant::now();
-                match state.engine.encode(&prompt_text) {
+                let toks = match state.engine.encode(&prompt_text) {
                     Ok(t) => {
                         span.record_tokenize(t_tok.elapsed());
                         t
                     }
                     Err(e) => return bad_request(guard, e.to_string()),
-                }
+                };
+                (toks, echo.then_some(prompt_text))
             }
             crate::openai_types::ResolvedPrompt::TokenIds(ids) => {
                 if let Some(&bad) = ids.iter().find(|&&t| t < 0 || (t as usize) >= vocab_size) {
@@ -412,7 +503,8 @@ pub async fn completions_handler(
                         format!("prompt[{p_idx}] token id {bad} is out of range [0, {vocab_size})"),
                     );
                 }
-                ids
+                let decoded = echo.then(|| state.engine.decode_raw(&ids).unwrap_or_default());
+                (ids, decoded)
             }
         };
         if toks.is_empty() {
@@ -431,6 +523,9 @@ pub async fn completions_handler(
         }
         state.metrics.observe_prompt_prefix(&toks);
         prompt_entries.push((toks, max_toks));
+        if let Some(prefix) = echo_text {
+            echo_prefixes.push(prefix);
+        }
     }
 
     let prompt_count = prompt_entries.len();
@@ -439,7 +534,11 @@ pub async fn completions_handler(
     span.record_tokens(prompt_len, 0);
 
     let return_token_ids = req.return_token_ids.unwrap_or(false);
-    let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+    let continuous_usage_stats = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.continuous_usage_stats);
     let (req_logprobs, req_top_logprobs) = match req.logprobs {
         Some(lp) => lp.resolve(req.top_logprobs),
         None => (None, req.top_logprobs),
@@ -461,10 +560,10 @@ pub async fn completions_handler(
             logprobs: req_logprobs,
             top_logprobs: req_top_logprobs,
             n: req.n,
+            session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
     let n_per_prompt = sampling.n.max(1);
-    let seeds = derive_choice_seeds(req.seed, n_per_prompt);
 
     let want_logprobs = sampling.logprobs || sampling.top_logprobs > 0;
     let t_submit = Instant::now();
@@ -472,9 +571,10 @@ pub async fn completions_handler(
     let prompt_batch = prompt_entries
         .into_iter()
         .map(|(prompt_tokens, max_toks)| {
+            let seeds = derive_choice_seeds(req.seed, n_per_prompt);
             let choice_specs = seeds
-                .iter()
-                .map(|&seed| {
+                .into_iter()
+                .map(|seed| {
                     let mut s = sampling.clone();
                     s.max_tokens = max_toks;
                     s.n = 1;
@@ -502,8 +602,10 @@ pub async fn completions_handler(
                     model,
                     created,
                     include_usage,
+                    continuous_usage_stats,
                     want_logprobs,
                     return_token_ids,
+                    echo_prefix: echo_prefixes.into_iter().next(),
                     t_submit,
                     prompt_len,
                     request_timeout: req_timeout,
@@ -526,6 +628,7 @@ pub async fn completions_handler(
                 n_per_prompt,
                 want_logprobs,
                 return_token_ids,
+                echo_prefixes,
                 t_submit,
                 request_timeout: req_timeout,
                 span,
@@ -533,13 +636,18 @@ pub async fn completions_handler(
         );
     }
 
-    let futs = handles.into_iter().map(|h| {
+    let futs = handles.into_iter().enumerate().map(|(choice_idx, h)| {
+        let p_idx = choice_idx / n_per_prompt;
+        let initial_offset = echo_prefixes
+            .get(p_idx)
+            .map_or(0, |prefix| prefix.chars().count());
         collect_completion_handle(
             h,
             Arc::clone(&state.engine),
             Arc::clone(&state.metrics),
             want_logprobs,
             return_token_ids,
+            initial_offset,
             t_submit,
         )
     });
@@ -550,11 +658,12 @@ pub async fn completions_handler(
     };
 
     let comp_tokens: usize = collected.iter().map(|i| i.completion_tokens).sum();
-    if collected
+    if let Some(err_reason) = collected
         .iter()
-        .any(|i| i.finish.is_some_and(FinishReason::is_capacity_error))
+        .filter_map(|i| i.finish)
+        .find(|fr| fr.is_error())
     {
-        return openai_kv_capacity_error(guard, &span, prompt_len, comp_tokens);
+        return openai_finish_reason_error(err_reason, guard, &span, prompt_len, comp_tokens);
     }
     if collected.iter().any(|i| i.finish.is_none()) {
         return openai_stream_eof_error(guard, &span, prompt_len, comp_tokens);
@@ -586,9 +695,13 @@ pub async fn completions_handler(
                 )
             })
             .flatten();
+        let text = match echo_prefixes.get(p_idx) {
+            Some(prefix) => format!("{prefix}{}", item.full_text),
+            None => item.full_text,
+        };
         let token_ids = (return_token_ids && !item.token_ids.is_empty()).then_some(item.token_ids);
         choices.push(CompletionChoice {
-            text: item.full_text,
+            text,
             index,
             logprobs: comp_logprobs,
             token_ids,
@@ -645,3 +758,11 @@ fn bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {
 #[cfg(test)]
 #[path = "openai_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "openai_reasoning_tests.rs"]
+mod reasoning_tests;
+
+#[cfg(test)]
+#[path = "openai_protocol_compat_tests.rs"]
+mod protocol_compat_tests;

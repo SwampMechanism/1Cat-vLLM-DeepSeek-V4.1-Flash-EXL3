@@ -26,7 +26,8 @@ use crate::source::{SourceFormat, WeightSource};
 mod detect;
 mod pack;
 
-use detect::{build_hf_spec, dispatch_specialized_family};
+pub use detect::is_exl3_source;
+use detect::{build_hf_spec, dispatch_specialized_family, source_dir};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -105,19 +106,21 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     cache_root: Option<&Path>,
     opts: &HfPackOptions,
 ) -> Result<PathBuf> {
+    crate::preflight::validate_overlays_for_source(
+        model_path,
+        explicit_pack_dir,
+        opts.dflash2_dir.as_deref(),
+        opts.dspark_dir.as_deref(),
+        opts.embed_from.as_deref(),
+        None,
+    )?;
     if let Some(p) = explicit_pack_dir {
         return Ok(p.to_path_buf());
     }
     let fmt = SourceFormat::detect(model_path)?;
     if fmt == SourceFormat::Onecw {
-        let dir = if model_path.is_file() {
-            model_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf()
-        } else {
-            model_path.to_path_buf()
-        };
+        let dir = source_dir(model_path).to_path_buf();
+        crate::loader::WeightArena::validate_pack(&dir, opts.tp_size, opts.pp_size, opts.pp_stage)?;
         info!(pack_dir = %dir.display(), "using pre-packed .1cw directory directly");
         return Ok(dir);
     }
@@ -130,11 +133,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     }
 
     let cache = cache_root.map_or_else(PackCache::default_location, PackCache::new);
-    let cfg_dir = if model_path.is_file() {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        model_path
-    };
+    let cfg_dir = source_dir(model_path);
     // The V4.1 dispatcher consumes the whole directory even when invoked via
     // a single shard or index. Invalidate prior embedded-DSpark misdetections.
     let v41 = fmt == SourceFormat::Safetensors && detect::v41_cache_source(cfg_dir)?;
@@ -262,11 +261,7 @@ pub fn pack_hf_safetensors_with_options(
     if !matches!(tp_size, 1 | 2 | 4 | 8) {
         bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
     }
-    let cfg_dir = if model_path.is_file() {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        model_path
-    };
+    let cfg_dir = source_dir(model_path);
 
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.
     if let Some(routed) = dispatch_specialized_family(cfg_dir, out_dir, opts)? {

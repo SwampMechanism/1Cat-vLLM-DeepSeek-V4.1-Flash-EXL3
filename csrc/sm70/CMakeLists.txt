@@ -1,15 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-# 1Cat-vLLM 2.3.0 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
+# 1CatRT 2.0.0 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
 cmake_minimum_required(VERSION 3.20)
 
 # Lock Volta SM70 AOT target before project() initializes CUDA language flags.
 set(CMAKE_CUDA_ARCHITECTURES 70 CACHE STRING "Target CUDA architectures (SM70 Volta)" FORCE)
 
-project(onecat_sm70 VERSION 2.3.0 LANGUAGES CXX CUDA)
+project(onecat_sm70 VERSION 2.0.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# CMake < 3.25.2 does not populate CUDA20 dialect flags for NVCC >= 12.0.
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+   AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0"
+   AND (NOT DEFINED CMAKE_CUDA20_STANDARD_COMPILE_OPTION
+        OR CMAKE_CUDA20_STANDARD_COMPILE_OPTION STREQUAL ""))
+  set(CMAKE_CUDA20_STANDARD_COMPILE_OPTION "-std=c++20")
+  set(CMAKE_CUDA20_EXTENSION_COMPILE_OPTION "-std=c++20")
+endif()
 
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
@@ -134,9 +143,9 @@ if(ONECAT_RADIX_FAST)
   onecat_add_test_if_exists(test_radix_b1 "tests/test_radix_b1")
   if(TARGET test_radix_b1)
     add_test(NAME test_radix_parallel COMMAND test_radix_b1 --parallel)
-    set_tests_properties(test_radix_parallel PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+    set_tests_properties(test_radix_parallel PROPERTIES RUN_SERIAL TRUE TIMEOUT 180 SKIP_RETURN_CODE 77)
+    set_tests_properties(test_radix_b1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
-  set_tests_properties(test_radix_b1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
 
 # Capture the four existing rank winners in private scratch. No new
@@ -159,6 +168,9 @@ if(ONECAT_PROPOSAL_GROUPS)
   target_include_directories(test_markov_groups PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
   set_target_properties(test_markov_groups PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(test_markov_groups PRIVATE 1cat_sm70 CUDA::cudart pthread)
+  if(ONECAT_PROPOSAL_SHADOW)
+    target_compile_definitions(test_markov_groups PRIVATE ONECAT_PROPOSAL_SHADOW=1)
+  endif()
 endif()
 onecat_add_test_if_exists(test_sparse_q "tests/test_sparse_q")
 if(TARGET test_sparse_q)
@@ -166,6 +178,10 @@ if(TARGET test_sparse_q)
 endif()
 onecat_add_test_if_exists(test_markov_tile4 "tests/test_markov_tile4")
 if(TARGET test_markov_tile4)
+  # The split and persistent scans have different CTA partitions and scratch.
+  if(ONECAT_PROPOSAL_GROUPS OR ONECAT_PROPOSAL_SHADOW OR ONECAT_PROPOSAL_TILE4)
+    target_compile_definitions(test_markov_tile4 PRIVATE ONECAT_MARKOV_PERSISTENT=1)
+  endif()
   set_tests_properties(test_markov_tile4 PROPERTIES RUN_SERIAL TRUE TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
 
@@ -186,7 +202,14 @@ onecat_add_test_if_exists(test_vision "tests/test_vision")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
+onecat_add_test_if_exists(test_gdp_kernel "tests/test_gdp_kernel")
+onecat_add_test_if_exists(test_wide_res_router "tests/test_wide_res_router")
+onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_exl3 "tests/test_exl3")
+onecat_add_test_if_exists(test_mxfp4_order "tests/test_mxfp4_order")
+if(TARGET test_mxfp4_order)
+  set_tests_properties(test_mxfp4_order PROPERTIES RUN_SERIAL TRUE TIMEOUT 90 SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_mla_history "tests/test_mla_history")
 onecat_add_test_if_exists(test_mla_layout "tests/test_mla_layout")
 
@@ -228,10 +251,10 @@ find_program(ONECAT_BIN
     "${ONECAT_REPO_ROOT}/crates/target/release"
     "${ONECAT_REPO_ROOT}/target/release"
     "${CMAKE_BINARY_DIR}/../cargo-target/release"
-  DOC "Path to compiled 1Cat 2.3.0 pure-Rust onecat binary"
+  DOC "Path to compiled 1CatRT 2.0.0 pure-Rust onecat binary"
 )
 if(NOT ONECAT_BIN)
-  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1Cat 2.3.0 pure-Rust onecat binary" FORCE)
+  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1CatRT 2.0.0 pure-Rust onecat binary" FORCE)
 endif()
 
 add_custom_target(v2_audit

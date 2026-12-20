@@ -54,6 +54,11 @@ impl DeepseekV41Rank {
         rank: usize,
         pp_cfg: Option<PipelineStageConfig>,
     ) -> Result<Self> {
+        ensure!(
+            plan.exl3_partition.is_some()
+                || (plan.dcp_size == 1 && plan.kernels.kv_codec == "fp16"),
+            "V4.1 INT8+DCP plans cannot be loaded by the FP16 window runner"
+        );
         let tp_size = plan.tp_size.max(1);
         let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
             match pp_cfg {
@@ -547,18 +552,7 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        // Fixed tables and bounded rings precede the free-memory probe. Graph
-        // padding in the striped path uses an invalid page, never a shared writer.
-        let mut win_kv_caches = Vec::with_capacity(layers.len());
-        if let Some(layout) = mla_layout {
-            ensure!(
-                tp_size == 4 && pp_size == 2 && block_size == 16 && plan.nvlink_full_mesh,
-                "striped MLA requires PP2 x TP4 NVLink with 16-token pages"
-            );
-            for _ in &layers {
-                win_kv_caches.push(sess.alloc_zeroed(layout.window_layer_bytes(), stream)?);
-            }
-        }
+        // Graph padding in the striped path uses an invalid page, never a shared writer.
         let dummy_kv_block = -1;
 
         let mut step_io = StepDeviceStaging::alloc(
@@ -610,6 +604,13 @@ impl DeepseekV41Rank {
             .map_or(0, |d| d.arena_bytes);
         let headroom =
             onecat_plan::exl3::kv_headroom(has_lm_head, draft, max_batch, max_step_tokens);
+        ensure!(
+            mla_layout.is_none()
+                || (tp_size == 4 && pp_size == 2 && block_size == 16 && plan.nvlink_full_mesh),
+            "striped MLA requires PP2 x TP4 NVLink with 16-token pages"
+        );
+        let (mla_layout, mut win_kv_caches) =
+            super::kv::allocate_windows(sess, plan, mla_layout, layers.len(), headroom)?;
         let free = device_query(sess.device_id())?.free_vram_bytes;
         ensure!(
             free >= headroom,

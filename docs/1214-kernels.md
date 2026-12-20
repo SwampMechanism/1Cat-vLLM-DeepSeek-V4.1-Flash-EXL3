@@ -89,7 +89,7 @@ If the entire bound fits 512 keys, scoring is unnecessary. For sampled B1 K5/K6,
 across 32 blocks, resolving ties by original ordinal. [Eligible horizons](../crates/onecat-ops/src/mla.rs#L161) are 65,536, 67,584 and 98,304–262,144 in steps of 32,768.
 
 At eligible tiers from 131,072, [owners](../csrc/sm70/kernels/attention/mla_indexer_owner.cuh) gather small Q/weight packets instead of repeatedly fetching remote keys.
-They [reuse keys](../csrc/sm70/kernels/attention/mla_indexer_simt.cuh) across queries, retain 128 ordered FP32 FMAs per dot and combine rank contributions as `(0+2)+(1+3)`.
+They [reuse keys](../csrc/sm70/kernels/attention/mla_indexer_simt.cuh) across queries, retain 128 ordered FP32 FMAs per dot and match the dense FP32 reducer. ABI 20313 paired `(0+2)+(1+3)`; the current LL and RS+AG paths instead accumulate ranks in order `0,1,2,3` (RS+AG starts with +0). This is not a cross-build bitwise guarantee.
 A gather and remap restore logical column order. Ranks [agree before capture](../crates/onecat-models/src/deepseek_v41/verify.rs#L196); no unilateral retry after launch.
 
 Above 16,384 **live** keys, L20 also [selects 2,047 blocks](../csrc/sm70/kernels/attention/mla_indexer_causal.cu#L779) by max score over 8 keys and pins the newest block.
@@ -104,8 +104,10 @@ and selected keys in tiles of 32, with FP32 softmax statistics but FP16 partial 
 A prefix hit needs matching pages and a [window snapshot](../crates/onecat-models/src/deepseek_v41/kv.rs#L204). Engram at L1/14 rebuilds history from a [3-token seed](../crates/onecat-models/src/deepseek_v41/engram_host.rs#L325)
 and shares [split-table reads](../crates/onecat-models/src/deepseek_v41/engram_fast.rs) across ranks. The scheduler leaves a [128-token replay tail](../crates/onecat-engine/src/engine/mod.rs#L201) for DSpark5.
 
+The [draft W2 kernel](../csrc/sm70/kernels/moe/moe_mxfp4_decode.cu) uses one FP32 row per route in shared memory for fused H=5120, I=576, top-3 chunks through 32 rows. This includes 5, 10, 15 and 20 draft rows. Each output column sums `(route0 + route1) + route2` before adding the shared expert once. Otherwise warp arrival order can affect rounding even for a fixed seed. The [order test](../csrc/sm70/tests/test_mxfp4_order.cu) compares with isolated routes and repeats both eager and graph launches. This tests accumulation order, not absolute GEMM accuracy or end-to-end determinism.
+
 PP1's MXFP4 drafter supplies 5 proposals. [Paired K5/K6 graphs](../crates/onecat-engine/src/pp_worker/adaptive_b1.rs#L243) verify 4 or 5 plus the anchor. On eligible sampled B1 steps,
-[16 group winners](../csrc/sm70/kernels/spec_decode/v41_markov_5step.cu#L450) define [proposal masses](../crates/onecat-engine/src/pp_worker/sparse_q.rs#L121). After a draw departs from the greedy path, later proposals are deterministic; proposal 5 always is.
+[16 group winners](../csrc/sm70/kernels/spec_decode/v41_markov_persistent.cuh#L308) define [proposal masses](../crates/onecat-engine/src/pp_worker/sparse_q.rs#L121). After a draw departs from the greedy path, later proposals are deterministic; proposal 5 always is.
 The verifier needs the full proposal `q`, not just the drawn ID: [rejection](../csrc/sm70/kernels/spec_decode/rejection_sparse.cuh) samples in proportion to `max(p−q, 0)` over the target distribution `p` (top 64).
 [Commit](../crates/onecat-models/src/deepseek_v41/verify.rs#L364) advances C2 and Engram through accepted input rows only. The [persistent Markov synchronization risk](deepseek-v41-1214-sm70.md#markov-synchronization-limitation) remains.
 

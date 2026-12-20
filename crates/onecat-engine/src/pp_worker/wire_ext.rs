@@ -419,6 +419,7 @@ pub(super) fn logprobs_bits_eq(
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct StageReadyReport {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
@@ -436,7 +437,46 @@ pub(super) struct StageReadyReport {
     pub(super) total_file_bytes: u64,
 }
 
+/// Preserve the base report and its optional paired-row capability. Only the
+/// minimum resident bank on this stage is safe to advertise to the scheduler.
+#[derive(Debug, Clone)]
+pub(super) struct StageReadiness {
+    report: StageReadyReport,
+    pub(super) window_slots: usize,
+}
+
+impl std::ops::Deref for StageReadiness {
+    type Target = StageReadyReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.report
+    }
+}
+
 impl StageReadyReport {
+    pub(super) fn with_window_slots(self, window_slots: usize) -> StageReadiness {
+        StageReadiness {
+            report: self,
+            window_slots,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn encode(&self) -> Vec<u8> {
+        self.clone()
+            .with_window_slots(onecat_plan::exl3::WINDOW_CHECKPOINTS)
+            .encode()
+    }
+
+    #[cfg(test)]
+    pub(super) fn decode(buf: &[u8]) -> Result<Self> {
+        Ok(StageReadiness::decode(buf)?.report)
+    }
+}
+
+const MLA_SLOTS_ID: u32 = u32::from_le_bytes(*b"MLA1");
+
+impl StageReadiness {
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::with_capacity(224);
         w.u64(self.usable_kv_blocks as u64);
@@ -462,6 +502,10 @@ impl StageReadyReport {
         w.f64(self.repack_s);
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
+        if self.window_slots > onecat_plan::exl3::WINDOW_CHECKPOINTS {
+            w.u32(MLA_SLOTS_ID);
+            w.u32(self.window_slots as u32);
+        }
         // Legacy readers ignore the suffix. A missing or unknown capability
         // never authorizes combining frames on the sender.
         if self.c4_ready {
@@ -499,8 +543,14 @@ impl StageReadyReport {
         let repack_s = r.f64()?;
         let graph_s = r.f64()?;
         let total_file_bytes = r.u64()?;
+        // A legacy EXL3 peer with prefix caching has exactly the base bank.
+        let window_slots = match r.remaining() {
+            0 | 4 => onecat_plan::exl3::WINDOW_CHECKPOINTS,
+            8 | 12 if r.u32()? == MLA_SLOTS_ID => r.u32()? as usize,
+            _ => bail!("invalid PP stage readiness extension"),
+        };
         let c4_ready = r.remaining() == 4 && r.u32()? == super::paired_rows::PAIR_ID;
-        Ok(Self {
+        Ok(StageReadyReport {
             c4_ready,
             usable_kv_blocks,
             usable_gdn_slots,
@@ -515,6 +565,31 @@ impl StageReadyReport {
             repack_s,
             graph_s,
             total_file_bytes,
-        })
+        }
+        .with_window_slots(window_slots))
     }
+}
+
+#[test]
+fn stage_window_slots_roundtrip_with_and_without_paired_rows() -> Result<()> {
+    for c4_ready in [false, true] {
+        let base = StageReadyReport {
+            c4_ready,
+            ..Default::default()
+        };
+        let legacy = base.encode();
+        for slots in [onecat_plan::exl3::WINDOW_CHECKPOINTS, 17, 121, 256] {
+            let frame = base.clone().with_window_slots(slots).encode();
+            let decoded = StageReadiness::decode(&frame)?;
+            assert_eq!(decoded.window_slots, slots);
+            assert_eq!(decoded.c4_ready, c4_ready);
+            if slots == onecat_plan::exl3::WINDOW_CHECKPOINTS {
+                assert_eq!(frame, legacy);
+            } else {
+                assert_eq!(frame.len(), legacy.len() + 8);
+                assert!(StageReadiness::decode(&frame[..frame.len() - 1]).is_err());
+            }
+        }
+    }
+    Ok(())
 }

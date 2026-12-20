@@ -152,6 +152,10 @@ impl DeepseekV41Rank {
 }
 
 impl ModelRunner for DeepseekV41Rank {
+    fn has_vision_tower(&self) -> bool {
+        self.dsv41_vision.is_some()
+    }
+
     fn prepare_step(
         &mut self,
         _sess: &Session,

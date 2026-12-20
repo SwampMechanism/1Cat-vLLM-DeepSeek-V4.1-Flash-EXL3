@@ -23,6 +23,7 @@ use super::stage_step::execute_pp_rank_step;
 use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
 use super::step_gate::StepGate;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
+use super::wire_ext::StageReadiness;
 
 #[path = "stage_worker_timing.rs"]
 pub(super) mod timing;
@@ -49,7 +50,9 @@ pub(super) struct StageRankInit {
     #[cfg(feature = "pp-adaptive-b1")]
     pub(super) paired_horizons: &'static [i32],
     pub(super) has_dspark: bool,
+    pub(super) has_vision_tower: bool,
     pub(super) usable_kv_blocks: usize,
+    pub(super) window_slots: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
@@ -166,7 +169,8 @@ pub(super) struct LocalPpStagePool {
     next_step_seq: u64,
     next_async_recv_gen: u64,
     threads: Vec<JoinHandle<()>>,
-    pub(super) report: StageReadyReport,
+    pub(super) report: StageReadiness,
+    pub(super) has_vision_tower: bool,
     #[cfg(feature = "pp-adaptive-b1")]
     pub(super) paired_horizons: &'static [i32],
 }
@@ -424,6 +428,7 @@ impl LocalPpStagePool {
             threads,
             #[cfg(feature = "pp-adaptive-b1")]
             paired_horizons: reports[0].paired_horizons,
+            has_vision_tower: reports.iter().all(|r| r.has_vision_tower),
             report: StageReadyReport {
                 c4_ready: reports.iter().all(|r| r.c4_ready),
                 usable_kv_blocks,
@@ -439,8 +444,14 @@ impl LocalPpStagePool {
                 repack_s,
                 graph_s,
                 total_file_bytes,
-            },
+            }
+            .with_window_slots(reports.iter().map(|r| r.window_slots).min().unwrap_or(0)),
         })
+    }
+
+    #[cfg(feature = "pp-c1-timing")]
+    pub(super) fn next_step_seq(&self) -> u64 {
+        self.next_step_seq
     }
 
     pub(super) fn take_reply_collector(&mut self) -> Result<StageReplyCollector> {

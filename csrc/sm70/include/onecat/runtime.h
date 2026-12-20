@@ -38,6 +38,7 @@ void onecat_event_destroy(OnecatEvent event);
 OnecatStatus onecat_event_record(OnecatEvent event, OnecatStream stream);
 OnecatStatus onecat_stream_wait_event(OnecatStream stream, OnecatEvent event);
 OnecatStatus onecat_event_sync(OnecatEvent event);
+OnecatStatus onecat_event_query(OnecatEvent event, bool* out_ready);
 OnecatStatus onecat_event_elapsed_us(OnecatEvent start, OnecatEvent end,
                                      float* out_us);
 
@@ -125,7 +126,8 @@ typedef enum OnecatBackendCaps {
   ONECAT_CAP_TMA_WGMMA = 1u << 5,
   ONECAT_CAP_LORA_BGMV = 1u << 6,
   ONECAT_CAP_MOE_GEGLU = 1u << 7,
-  ONECAT_CAP_GREEN_CTX_LANE = 1u << 8
+  ONECAT_CAP_GREEN_CTX_LANE = 1u << 8,
+  ONECAT_CAP_KV_TQ4_QSA_D256 = 1u << 9
 } OnecatBackendCaps;
 
 typedef struct OnecatBackendInfo {

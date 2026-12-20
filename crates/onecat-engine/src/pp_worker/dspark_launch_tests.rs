@@ -119,7 +119,7 @@ fn projected_rng_and_anchor_match_real_commit_across_pages_and_row_reordering() 
             let slot = d.input.state_slots[i] as usize;
             seeds[i] = plan.arm(&mut slots[slot], i, accepted.len());
         }
-        let stats = s.commit_pp_spec_step(&d, &tokens, &vec![k - 1; b], None, &tok);
+        let stats = s.commit_pp_spec_step_with_widths(&d, &tokens, &vec![k - 1; b], None, &tok);
         assert_eq!(
             stats.mtp_accepted_tokens,
             tokens.iter().map(Vec::len).sum::<usize>()

@@ -300,6 +300,12 @@ void run_case(const History& keys, int rows, int width, int cap) {
         x.q[1][0][1] = __float2half(1.f);
         x.q[1][0][2] = __float2half(512.f);
       }
+      if (gen == 3) {
+        // All ranks produce -0 on a live row. The bitwise dense oracle
+        // covers both LL (5 x 98304) and the +0-seeded RS+AG cases.
+        for (auto& w : x.w[2]) w = -1.f;
+        for (auto& head : x.q[2]) std::fill_n(head, kIdxDim, __float2half(0.f));
+      }
       CHECK_OK(onecat_memcpy_h2d_async(g.in, &x, sizeof(x), g.stream));
       // Poison formerly live lists; short rows must leave the poison intact.
       if (gen) CHECK_OK(onecat_memset_async(g.ids, 0xff, id_count * sizeof(int32_t), g.stream));

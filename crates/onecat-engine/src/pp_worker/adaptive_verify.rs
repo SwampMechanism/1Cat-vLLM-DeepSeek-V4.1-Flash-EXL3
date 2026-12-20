@@ -105,10 +105,17 @@ pub(super) const fn verify_graph_key(vb: usize, verify_k: usize) -> u64 {
 
 // The full-length sampled graph is still logits-only. Keep its key distinct
 // from the base graph, which must remain available for greedy verification.
+#[cfg(feature = "pp-near-verify")]
+const B1_TIERS: &[i32] = &[
+    512, 1024, 8_192, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
+];
+#[cfg(not(feature = "pp-near-verify"))]
 const B1_TIERS: &[i32] = &[
     512, 1024, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
 ];
-const SHORT_TIERS: &[i32] = B1_TIERS.split_at(6).0;
+const SHORT_TIERS: &[i32] = B1_TIERS
+    .split_at(6 + cfg!(feature = "pp-near-verify") as usize)
+    .0;
 pub(super) const SAMPLED_HORIZONS: &[i32] = if cfg!(feature = "pp-long-verify") {
     B1_TIERS
 } else if cfg!(feature = "pp-yield-b1") {
@@ -239,6 +246,8 @@ pub(super) struct SpecSlotState {
     pub(super) b1: super::adaptive_b1::Window,
     #[cfg(feature = "pp-sparse-q")]
     pub(super) groups: Option<super::group_draft::Offer>,
+    #[cfg(feature = "pp-q-profile")]
+    pub(super) q_profile: super::q_profile::Profile,
     /// Next 5 drafted tokens `[d1..d5]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
     pub(super) pending_drafts: Option<(i32, i32, [i32; DSPARK_BLOCK_SIZE])>,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
@@ -280,10 +289,16 @@ impl SpecSlotState {
                 "live DSpark anchor changed; re-prefill required before reusing the slot"
             );
         }
+        #[cfg(feature = "pp-q-profile")]
+        if self.prefetched_result.is_some() {
+            self.q_profile.consume_drained();
+        }
         Ok(self.prefetched_result.take())
     }
 
     pub(super) fn clear(&mut self) {
+        #[cfg(feature = "pp-q-profile")]
+        self.q_profile.reset();
         #[cfg(feature = "pp-adaptive-b1")]
         self.b1.reset();
         #[cfg(feature = "pp-sparse-q")]

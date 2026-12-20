@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — HuggingFace config.json parser for Qwen3.5/3.8, Qwen4 MoE, DeepSeek-V4.1, Inkling2.
+// 1Cat-vLLM 2.0.0 — HuggingFace config.json / Mistral params.json parser across all V2 model families.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub enum ModelFamily {
     DeepseekV41,
     Inkling2,
     Gemma4,
+    Mistral5,
+    MuseGlimmer,
 }
 
 impl ModelFamily {
@@ -27,6 +29,8 @@ impl ModelFamily {
             Self::DeepseekV41 => "deepseek_v41",
             Self::Inkling2 => "inkling2",
             Self::Gemma4 => "gemma4",
+            Self::Mistral5 => "mistral5",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 }
@@ -38,6 +42,8 @@ pub enum LayerKind {
     FullAttention,
     QsaAttention,
     MlaAttention,
+    MoeFfn,
+    DenseFfn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +118,8 @@ pub struct ModelConfig {
     pub rotary_dim: usize,
     pub yarn_factor: f64,
     #[serde(default)]
+    pub yarn_original_max_position_embeddings: usize,
+    #[serde(default)]
     pub mrope_section: Option<[i32; 3]>,
     #[serde(default)]
     pub mrope_interleaved: Option<bool>,
@@ -141,6 +149,34 @@ pub struct ModelConfig {
     // MTP speculative decoding parameters
     pub mtp_num_hidden_layers: usize,
 
+    // Mistral 5 hybrid pattern, GDP, LatentMoE, wide-residual, DSA & MTP depth parameters
+    #[serde(default)]
+    pub hybrid_layer_pattern: String,
+    #[serde(default)]
+    pub gdp_householder_rank: usize,
+    #[serde(default)]
+    pub moe_latent_dim: usize,
+    #[serde(default)]
+    pub moe_routed_scale: f32,
+    #[serde(default)]
+    pub moe_act_tanh_clamp: f32,
+    #[serde(default)]
+    pub shortcut_moe_pos1: bool,
+    #[serde(default)]
+    pub wide_residual_streams: usize,
+    #[serde(default)]
+    pub wide_residual_max_forget: f32,
+    #[serde(default)]
+    pub mtp_depth: usize,
+    #[serde(default)]
+    pub dsa_topk: usize,
+    #[serde(default)]
+    pub dsa_num_heads: usize,
+    #[serde(default)]
+    pub dsa_head_dim: usize,
+    #[serde(default)]
+    pub dsa_norm_eps: f32,
+
     // Token IDs
     pub bos_token_id: Option<i32>,
     pub eos_token_ids: Vec<i32>,
@@ -164,12 +200,16 @@ impl ModelConfig {
 
     fn load(model_dir: &Path, pack_dir: &Path) -> Result<Self> {
         let cfg_path = model_dir.join("config.json");
-        let raw_text = fs::read_to_string(&cfg_path)
-            .with_context(|| format!("failed to read {}", cfg_path.display()))?;
-        let root: Value = serde_json::from_str(&raw_text)
-            .with_context(|| format!("failed to parse JSON in {}", cfg_path.display()))?;
-
-        let mut cfg = Self::from_json_value(&root)?;
+        let params_path = model_dir.join("params.json");
+        let mut cfg = if !cfg_path.exists() && params_path.exists() {
+            crate::mistral5_config::load_from_mistral_params(&params_path, model_dir)?
+        } else {
+            let raw_text = fs::read_to_string(&cfg_path)
+                .with_context(|| format!("failed to read {}", cfg_path.display()))?;
+            let root: Value = serde_json::from_str(&raw_text)
+                .with_context(|| format!("failed to parse JSON in {}", cfg_path.display()))?;
+            Self::from_json_value(&root)?
+        };
         cfg.sources = Arc::new(ModelSources {
             model_dir: model_dir.to_owned(),
             pack_dir: pack_dir.to_owned(),
@@ -189,8 +229,12 @@ impl ModelConfig {
             }
         }
         if cfg.eos_token_ids.is_empty() {
-            // Safe Qwen3.5/3.8 defaults (<|im_end|>, <|endoftext|>)
-            cfg.eos_token_ids = vec![248046, 248044, 151645, 151643];
+            cfg.eos_token_ids = match cfg.family {
+                ModelFamily::Mistral5 => vec![2],
+                ModelFamily::MuseGlimmer => vec![200_001, 200_008],
+                // Safe Qwen3.5/3.8 defaults (<|im_end|>, <|endoftext|>)
+                _ => vec![248046, 248044, 151645, 151643],
+            };
         }
         Ok(cfg)
     }
@@ -198,33 +242,21 @@ impl ModelConfig {
     pub fn from_json_value(root: &Value) -> Result<Self> {
         let text = root.get("text_config").unwrap_or(root);
 
-        let architecture = root
-            .get("architectures")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(Value::as_str);
-        let model_type = text
+        let arch = root["architectures"].get(0).and_then(Value::as_str);
+        let mt = text
             .get("model_type")
             .or_else(|| root.get("model_type"))
             .and_then(Value::as_str);
-        // The V4.1 packer recognizes either identifier. Do not invent a Qwen
-        // identifier for the missing half of an otherwise explicit V4.1 pair.
-        let v41 = architecture.is_some_and(|a| a.eq_ignore_ascii_case("DeepseekV41ForCausalLM"))
-            || matches!(model_type, Some("deepseek_v41" | "deepseek_v41_text"));
-        let architecture = architecture
-            .unwrap_or(if v41 {
-                "DeepseekV41ForCausalLM"
-            } else {
-                "Qwen3_5ForConditionalGeneration"
-            })
-            .to_owned();
-        let model_type = model_type
-            .unwrap_or(if v41 {
-                "deepseek_v41_text"
-            } else {
-                "qwen3_5_text"
-            })
-            .to_owned();
+        // The V4.1 packer accepts either identifier; don't fill its missing half with Qwen.
+        let defaults = if arch.is_some_and(|a| a.eq_ignore_ascii_case("DeepseekV41ForCausalLM"))
+            || matches!(mt, Some("deepseek_v41" | "deepseek_v41_text"))
+        {
+            ("DeepseekV41ForCausalLM", "deepseek_v41_text")
+        } else {
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5_text")
+        };
+        let architecture = arch.unwrap_or(defaults.0).to_owned();
+        let model_type = mt.unwrap_or(defaults.1).to_owned();
 
         let num_experts = get_usize(text, "num_experts", get_usize(text, "n_routed_experts", 0));
         let family = detect_family(&architecture, &model_type, num_experts);
@@ -240,8 +272,14 @@ impl ModelConfig {
                 || text.get("linear_num_key_heads").is_some()
                 || text.get("full_attention_interval").is_some());
 
-        let vocab_size = get_usize(text, "vocab_size", 248320);
-        let unpadded_vocab_size = get_usize(text, "unpadded_vocab_size", vocab_size);
+        let raw_vocab_size = get_usize(text, "vocab_size", 248320);
+        let unpadded_vocab_size = get_usize(text, "unpadded_vocab_size", raw_vocab_size);
+        // Muse-Glimmer's 202,048 vocab leaves 50,512 (not % 32) rows/rank on TP=4; pad to 256.
+        let vocab_size = if family == ModelFamily::MuseGlimmer {
+            raw_vocab_size.next_multiple_of(256)
+        } else {
+            raw_vocab_size
+        };
         let hidden_size = get_usize(text, "hidden_size", 5120);
         let intermediate_size = get_usize(text, "intermediate_size", 17408);
         let num_hidden_layers = get_usize(text, "num_hidden_layers", 64);
@@ -282,19 +320,32 @@ impl ModelConfig {
             .and_then(|rp| rp.get("partial_rotary_factor"))
             .and_then(|v| v.as_f64())
             .or_else(|| text.get("partial_rotary_factor").and_then(|v| v.as_f64()))
-            .unwrap_or(if is_hybrid_qwen35 || family == ModelFamily::Qwen4Moe {
+            .unwrap_or(if family == ModelFamily::Mistral5 {
+                0.0
+            } else if is_hybrid_qwen35 || family == ModelFamily::Qwen4Moe {
                 0.25
             } else {
                 1.0
             });
 
-        let rotary_dim = ((head_dim as f64) * partial_rotary_factor).round() as usize;
-        let rotary_dim = rotary_dim.clamp(2, head_dim) & !1;
+        let rotary_dim = if partial_rotary_factor <= 0.0 {
+            0
+        } else {
+            let raw = ((head_dim as f64) * partial_rotary_factor).round() as usize;
+            raw.clamp(2, head_dim) & !1
+        };
 
         let yarn_factor = rope_params
             .and_then(|rp| rp.get("factor"))
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0);
+        let yarn_original_max_position_embeddings = rope_params
+            .and_then(|rp| rp.get("original_max_position_embeddings"))
+            .or_else(|| text.get("original_max_position_embeddings"))
+            .or_else(|| root.get("original_max_position_embeddings"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(0);
 
         let mrope_section = rope_params
             .and_then(|rp| rp.get("mrope_section"))
@@ -324,13 +375,18 @@ impl ModelConfig {
         let attn_output_gate = text
             .get("attn_output_gate")
             .and_then(|v| v.as_bool())
-            .unwrap_or(is_hybrid_qwen35 || family == ModelFamily::Qwen4Moe);
+            .unwrap_or(
+                is_hybrid_qwen35
+                    || matches!(family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer),
+            );
 
-        // Gemma 4 uses standard `x * w` RMSNorm (NOT Gemma2/3 `1 + w`), whereas Qwen3.5/3.8 &
-        // Qwen4 use `(1 + w)` RMSNorm. Standard Llama/Qwen2/Qwen2.5/Qwen3 also use `x * w`.
-        let gemma_rms_norm = is_hybrid_qwen35 || family == ModelFamily::Qwen4Moe;
+        // Gemma 4 uses standard `x * w` RMSNorm (NOT Gemma2/3 `1 + w`), whereas Qwen3.5/3.8,
+        // Qwen4, and Muse-Glimmer layer sandwich norms use `(1 + w)`.
+        let gemma_rms_norm =
+            is_hybrid_qwen35 || matches!(family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer);
 
-        let layer_types = parse_layer_types(text, num_hidden_layers, family, is_hybrid_qwen35)?;
+        let layer_types =
+            parse_layer_types(root, text, num_hidden_layers, family, is_hybrid_qwen35)?;
 
         let linear_num_key_heads = get_usize(text, "linear_num_key_heads", 16);
         let linear_num_value_heads = get_usize(text, "linear_num_value_heads", 48);
@@ -400,7 +456,7 @@ impl ModelConfig {
             eos_token_ids = parse_token_ids(Some(root_eos));
         }
 
-        Ok(Self {
+        let mut cfg = Self {
             sources: Arc::default(),
             has_dflash2: false,
             family,
@@ -424,6 +480,7 @@ impl ModelConfig {
             partial_rotary_factor,
             rotary_dim,
             yarn_factor,
+            yarn_original_max_position_embeddings,
             mrope_section,
             mrope_interleaved,
             attn_output_gate,
@@ -442,15 +499,35 @@ impl ModelConfig {
             decoder_sparse_step,
             dcp_enabled,
             mtp_num_hidden_layers,
+            hybrid_layer_pattern: String::new(),
+            gdp_householder_rank: 0,
+            moe_latent_dim: 0,
+            moe_routed_scale: 0.0,
+            moe_act_tanh_clamp: 0.0,
+            shortcut_moe_pos1: false,
+            wide_residual_streams: 0,
+            wide_residual_max_forget: 0.0,
+            mtp_depth: 0,
+            dsa_topk: 0,
+            dsa_num_heads: 0,
+            dsa_head_dim: 0,
+            dsa_norm_eps: 0.0,
             bos_token_id,
             eos_token_ids,
-        })
+        };
+        crate::mistral5_config::apply_mistral5_json_overrides(&mut cfg, root, text);
+        Ok(cfg)
     }
 
     pub fn num_full_attention_layers(&self) -> usize {
         self.layer_types
             .iter()
-            .filter(|&&k| k != LayerKind::LinearAttention)
+            .filter(|&&k| {
+                matches!(
+                    k,
+                    LayerKind::FullAttention | LayerKind::QsaAttention | LayerKind::MlaAttention
+                )
+            })
             .count()
     }
 
@@ -486,8 +563,20 @@ fn default_dcp_enabled() -> bool {
 fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
     let a = arch.to_ascii_lowercase();
     let m = model_type.to_ascii_lowercase();
-    if a.contains("gemma4") || m.contains("gemma4") {
+    if a.contains("mistral5")
+        || m.contains("mistral5")
+        || a.contains("nemochonk")
+        || m.contains("nemochonk")
+    {
+        ModelFamily::Mistral5
+    } else if a.contains("gemma4") || m.contains("gemma4") {
         ModelFamily::Gemma4
+    } else if a.contains("muse_glimmer")
+        || a.contains("museglimmer")
+        || m.contains("muse_glimmer")
+        || m.contains("museglimmer")
+    {
+        ModelFamily::MuseGlimmer
     } else if a.contains("qwen4")
         || m.contains("qwen4")
         || ((a.contains("qwen3_5")
@@ -513,43 +602,31 @@ fn detect_quant_scheme(root: &Value, text: &Value, family: ModelFamily) -> (Quan
     let Some(qc) = qc else {
         return (QuantScheme::Fp16, 16.0);
     };
-    let method = qc
-        .get("quant_method")
-        .and_then(Value::as_str)
+    let method = qc["quant_method"]
+        .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bits = qc.get("bits").and_then(Value::as_u64);
-    let avg_bpw = qc
-        .get("avg_bits_per_weight")
-        .and_then(Value::as_f64)
+    let bits = qc["bits"].as_u64();
+    let avg_bpw = qc["avg_bits_per_weight"]
+        .as_f64()
         .map(|v| v as f32)
         .filter(|&v| v > 0.0);
 
-    match method.as_str() {
-        "gguf" => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
-        "awq" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Awq, 4.25)
-            };
+    match (method.as_str(), bits) {
+        ("gguf", _) => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
+        ("awq" | "gptq" | "gptq_v2" | "gptq_marlin", Some(8)) | ("w8a16", _) => {
+            return (QuantScheme::W8A16, 8.25);
         }
-        "gptq" | "gptq_v2" | "gptq_marlin" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Gptq, 4.25)
-            };
-        }
-        "w4a16" | "int4" => return (QuantScheme::W4A16, 4.25),
-        "w8a16" => return (QuantScheme::W8A16, 8.25),
+        ("awq", _) => return (QuantScheme::Awq, 4.25),
+        ("gptq" | "gptq_v2" | "gptq_marlin", _) => return (QuantScheme::Gptq, 4.25),
+        ("w4a16" | "int4", _) => return (QuantScheme::W4A16, 4.25),
         _ => {}
     }
 
     let s = qc.to_string().to_ascii_lowercase();
-    // A generic expert_dtype=fp4 is not evidence for an NVFP4 backbone.
-    // EXL3 itself is selected only after admission of the actual rank files.
-    if family == ModelFamily::DeepseekV41 && s.contains("nvfp4") {
+    // Explicit NVFP4 wins even with UE8M0 scales. A generic V4.1 expert_dtype=fp4
+    // does not identify the backbone, and only validated rank files select EXL3.
+    if s.contains("nvfp4") {
         (QuantScheme::Nvfp4, 4.5)
     } else if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
         (QuantScheme::Mxfp4, 4.5)
@@ -560,7 +637,7 @@ fn detect_quant_scheme(root: &Value, text: &Value, family: ModelFamily) -> (Quan
             .is_some_and(|d| d.eq_ignore_ascii_case("fp4"))
     {
         (QuantScheme::Fp8Block, 8.16)
-    } else if s.contains("nvfp4") || s.contains("fp4") {
+    } else if s.contains("fp4") {
         (QuantScheme::Nvfp4, 4.5)
     } else if s.contains("fp8") || s.contains("float8") {
         (QuantScheme::Fp8Block, 8.16)
@@ -626,6 +703,7 @@ fn detect_compressed_tensors_fp8(qc: &Value) -> Option<(QuantScheme, f32)> {
 }
 
 fn parse_layer_types(
+    root: &Value,
     text: &Value,
     num_layers: usize,
     family: ModelFamily,
@@ -643,15 +721,29 @@ fn parse_layer_types(
         for item in arr {
             let s = item.as_str().unwrap_or("full_attention");
             let kind = match s {
-                "linear_attention" | "gdn" => LayerKind::LinearAttention,
+                "linear_attention" | "gdn" | "gdp" => LayerKind::LinearAttention,
                 "full_attention" | "attention" | "sliding_attention" => LayerKind::FullAttention,
-                "qsa" | "qsa_attention" | "sparse_attention" => LayerKind::QsaAttention,
+                "qsa" | "qsa_attention" | "sparse_attention" | "dsa" | "dsa_attention" => {
+                    LayerKind::QsaAttention
+                }
                 "mla" | "mla_attention" => LayerKind::MlaAttention,
+                "moe_ffn" | "moe" => LayerKind::MoeFfn,
+                "dense_ffn" | "ffn" | "mlp" => LayerKind::DenseFfn,
                 other => bail!("unknown layer_type '{other}' in config.json"),
             };
             out.push(kind);
         }
         return Ok(out);
+    }
+
+    if family == ModelFamily::Mistral5
+        && let Some(pat) = text
+            .get("hybrid_layer_pattern")
+            .or_else(|| root.get("hybrid_layer_pattern"))
+            .and_then(Value::as_str)
+        && !pat.is_empty()
+    {
+        return crate::mistral5_config::parse_hybrid_layer_pattern(pat, num_layers);
     }
 
     let interval = get_usize(text, "full_attention_interval", 4).max(1);
@@ -666,7 +758,7 @@ fn parse_layer_types(
                 }
             }
             ModelFamily::Qwen35Dense => LayerKind::FullAttention,
-            ModelFamily::Qwen4Moe => {
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 if (i + 1) % interval == 0 {
                     LayerKind::QsaAttention
                 } else {
@@ -674,7 +766,9 @@ fn parse_layer_types(
                 }
             }
             ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
-            ModelFamily::Inkling2 | ModelFamily::Gemma4 => LayerKind::FullAttention,
+            ModelFamily::Inkling2 | ModelFamily::Gemma4 | ModelFamily::MuseGlimmer => {
+                LayerKind::FullAttention
+            }
         };
         out.push(kind);
     }

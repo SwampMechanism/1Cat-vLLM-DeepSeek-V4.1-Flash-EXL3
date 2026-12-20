@@ -5,6 +5,30 @@
 constexpr uint32_t kTickets = 1u << 23;
 constexpr int kProposalRows = 5, kProposalSlots = 16;
 
+OnecatStatus validate_sparse_proposal(const OnecatSpecRejectionTopkDesc* desc,
+                                      const uint32_t* proposal_u32) {
+  if (desc == nullptr || desc->num_seqs != 1 || desc->tp_size != 4 ||
+      desc->k != kMaxTopK || (desc->verify_k != 5 && desc->verify_k != 6) ||
+      desc->draft_col_offset != 1 || desc->draft_row_stride != desc->verify_k ||
+      desc->draft_probs != nullptr || desc->out_accepted_logprobs != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_spec_rejection_sample_sparse: unsupported descriptor");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (proposal_u32 == nullptr || desc->draft_tokens == nullptr ||
+      desc->seeds == nullptr || desc->temperatures == nullptr ||
+      desc->top_ks == nullptr || desc->top_ps == nullptr ||
+      desc->min_ps == nullptr || desc->out_accepted_counts == nullptr ||
+      desc->out_accepted_tokens == nullptr ||
+      (desc->gathered_packed == nullptr &&
+       (desc->gathered_vals == nullptr || desc->gathered_ids == nullptr))) {
+    onecat::detail::set_last_error(
+        "onecat_spec_rejection_sample_sparse: null required pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return ONECAT_OK;
+}
+
 struct SparseVerifyRow {
   float val[128], prob[kMaxTopK], lse, probe;
   int32_t id[128];

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use onecat_engine::{EngineStats, RollingThroughput};
+use onecat_engine::{EngineStats, engine::RollingThroughput};
 
 /// Endpoint category for per-route request counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,7 +498,16 @@ pub fn render_prometheus_with_serve(
          onecat_prefix_cache_hits_total{{model=\"{escaped}\"}} {}\n\
          # HELP onecat_prefix_cache_lookups_total Cumulative engine prefix cache lookups.\n\
          # TYPE onecat_prefix_cache_lookups_total counter\n\
-         onecat_prefix_cache_lookups_total{{model=\"{escaped}\"}} {}",
+         onecat_prefix_cache_lookups_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_cache_unit_evictions_total Cumulative FlashStates Unit Evictions reclaiming state+KV pairs.\n\
+         # TYPE onecat_prefix_cache_unit_evictions_total counter\n\
+         onecat_prefix_cache_unit_evictions_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_cache_unit_kv_blocks_reclaimed_total Cumulative KV blocks immediately reclaimed by FlashStates Unit Eviction.\n\
+         # TYPE onecat_prefix_cache_unit_kv_blocks_reclaimed_total counter\n\
+         onecat_prefix_cache_unit_kv_blocks_reclaimed_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_cache_orphan_kv_blocks_reclaimed_total Cumulative orphan KV blocks reclaimed before live state leaves.\n\
+         # TYPE onecat_prefix_cache_orphan_kv_blocks_reclaimed_total counter\n\
+         onecat_prefix_cache_orphan_kv_blocks_reclaimed_total{{model=\"{escaped}\"}} {}",
         stats.ready_secs,
         stats.running_reqs,
         stats.waiting_reqs,
@@ -519,7 +528,33 @@ pub fn render_prometheus_with_serve(
         stats.prefix_cache_hit_tokens,
         stats.prefix_cache_hits,
         stats.prefix_cache_lookups,
+        stats.prefix_unit_eviction.unit_evictions,
+        stats.prefix_unit_eviction.unit_kv_blocks_reclaimed,
+        stats.prefix_unit_eviction.orphan_kv_blocks_reclaimed,
     );
+    if let Some(tiers) = stats.prefix_state_tiers {
+        let _ = writeln!(
+            out,
+            "# HELP onecat_prefix_state_slots_capacity Total dedicated hybrid/SWA prefix state snapshot slots.\n\
+             # TYPE onecat_prefix_state_slots_capacity gauge\n\
+             onecat_prefix_state_slots_capacity{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_prefix_state_slots_free Free hybrid/SWA prefix state snapshot slots.\n\
+             # TYPE onecat_prefix_state_slots_free gauge\n\
+             onecat_prefix_state_slots_free{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_prefix_state_slots_tier Occupied prefix state snapshot slots by FlashStates tier.\n\
+             # TYPE onecat_prefix_state_slots_tier gauge\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"endpoint\"}} {}\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"fork\"}} {}\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"periodic\"}} {}\n\
+             onecat_prefix_state_slots_tier{{model=\"{escaped}\",tier=\"superseded\"}} {}",
+            tiers.capacity,
+            tiers.free_slots,
+            tiers.endpoint_count,
+            tiers.fork_count,
+            tiers.periodic_count,
+            tiers.superseded_count,
+        );
+    }
 
     let r = &stats.rolling;
     let _ = writeln!(
@@ -589,7 +624,7 @@ pub fn render_prometheus_with_serve(
          # HELP onecat_hicache_l2_prefetches_total Cumulative L2-to-L1 host HiCache block prefetches.\n\
          # TYPE onecat_hicache_l2_prefetches_total counter\n\
          onecat_hicache_l2_prefetches_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_hicache_l2_bytes Current bytes stored in L2 host HiCache.\n\
+         # HELP onecat_hicache_l2_bytes Per-rank L2 host HiCache budget bytes in use including amortized state, not process RSS.\n\
          # TYPE onecat_hicache_l2_bytes gauge\n\
          onecat_hicache_l2_bytes{{model=\"{escaped}\"}} {}",
         stats.hicache_l2_blocks,
@@ -597,8 +632,10 @@ pub fn render_prometheus_with_serve(
         stats.hicache_misses,
         hicache_l2_evicts,
         stats.hicache_prefetches,
-        hicache_l2_bytes,
+        (stats.hicache_l2_bytes as u64).max(hicache_l2_bytes),
     );
+
+    super::metrics_spec::append_spec_telemetry(&mut out, &escaped, &stats.spec);
 
     if let Some(m) = serve {
         let ttft_cnt = m.ttft_count.load(Ordering::Relaxed);
@@ -706,6 +743,9 @@ pub fn render_prometheus_with_serve(
              # HELP vllm:num_requests_waiting Number of requests waiting in queue (Studio compat).\n\
              # TYPE vllm:num_requests_waiting gauge\n\
              vllm:num_requests_waiting{{model_name=\"{escaped}\"}} {}\n\
+             # HELP vllm:kv_cache_usage_perc KV cache utilization ratio [0..1] (Studio/gateway compat).\n\
+             # TYPE vllm:kv_cache_usage_perc gauge\n\
+             vllm:kv_cache_usage_perc{{model_name=\"{escaped}\"}} {:.6}\n\
              # HELP vllm:time_to_first_token_seconds TTFT histogram summary (Studio compat).\n\
              # TYPE vllm:time_to_first_token_seconds summary\n\
              vllm:time_to_first_token_seconds_sum{{model_name=\"{escaped}\"}} {:.6}\n\
@@ -734,6 +774,7 @@ pub fn render_prometheus_with_serve(
              vllm:prefix_cache_queries_total{{model_name=\"{escaped}\"}} {}",
             stats.running_reqs,
             stats.waiting_reqs,
+            stats.kv_util,
             ttft_sum_s,
             ttft_cnt,
             eff_pf_sum,
@@ -748,6 +789,7 @@ pub fn render_prometheus_with_serve(
             stats.prefix_cache_total_prompt_tokens,
         );
     }
+    super::metrics_spec::append_scheduler_telemetry(&mut out, &escaped, &stats.scheduler);
 
     out
 }

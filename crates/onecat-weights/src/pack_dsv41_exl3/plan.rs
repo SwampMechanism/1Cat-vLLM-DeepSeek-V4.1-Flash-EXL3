@@ -170,13 +170,7 @@ impl Plan {
         if raw.is_none() {
             // Do not impose the stricter bank/index rules on stock MXFP4 or MTP.
             let probe = RawSafetensorsStore::open(dir)?;
-            if !probe.keys().iter().any(|k| {
-                is_routed(k)
-                    && matches!(
-                        k.rsplit('.').next(),
-                        Some("trellis" | "mul1" | "suh" | "svh")
-                    )
-            }) {
+            if !probe.has_exl3_routed_keys() {
                 return Ok((probe, None));
             }
         }
@@ -457,6 +451,9 @@ fn check_backbone(
     };
     check("ffn.gate.weight", &[g.experts, g.hidden])?;
     check("ffn.gate.bias", &[g.experts])?;
+    if store.has(&key("ffn.gate.bias_vl")) {
+        check("ffn.gate.bias_vl", &[g.experts])?;
+    }
     ensure!(
         matches!(shape(&key("attn.attn_sink"))?, [n] if *n > 0),
         "invalid attention sink"

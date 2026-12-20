@@ -162,11 +162,11 @@ impl Qwen4MoeRank {
             (
                 active_k.clamp(1, df.shared.steps) + 1,
                 df.ver_slot_ptr(1),
-                df.ver_slot_ptr(2),
+                df.sync_slots(),
             )
         };
         let num_tokens = (bucket_size * k1) as i32;
-        self.populate_dflash2_context_kv(sess, num_tokens, pos_ptr, slot_ptr, stream)
+        self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
     }
 
     pub(super) fn mtp_prefill_sync_impl(
@@ -188,11 +188,19 @@ impl Qwen4MoeRank {
         } else {
             DevicePtr::from_buf(&self.step_io.d_positions)
         };
+        let slots = if let Some(df) = &mut self.dflash2
+            && let Some(r) = &mut df.ring
+        {
+            r.prefill(input, &self.shared.gdn_pool, df.shared.max_batch, stream)?
+        } else {
+            DevicePtr::from_buf(&self.step_io.d_slot_mapping)
+        };
         self.populate_dflash2_context_kv(
             sess,
             input.num_tokens,
+            input.max_q_len,
             pos_ptr,
-            DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            slots,
             stream,
         )
     }
@@ -228,20 +236,21 @@ impl Qwen4MoeRank {
         let max_k = df.shared.steps;
         let verified_k = df.last_verify_k.clamp(1, max_k);
         let eff_b = df.last_verify_eff_b.max(actual_b);
-        let num_tokens = (eff_b * (verified_k + 1)) as i32;
+        let k1 = verified_k + 1;
+        let num_tokens = (eff_b * k1) as i32;
         let pos_ptr = if self.has_rope_pos_delta {
             df.ver_slot_ptr(12)
         } else {
             df.ver_slot_ptr(1)
         };
-        let slot_ptr = df.ver_slot_ptr(2);
+        let slot_ptr = df.sync_slots();
         let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, verified_k, max_k);
         if !self.has_rope_pos_delta && sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key)
         {
             graph_cache.launch(sync_key, stream)?;
             return Ok(());
         }
-        self.populate_dflash2_context_kv(sess, num_tokens, pos_ptr, slot_ptr, stream)
+        self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
     }
 
     /// Commits GDN verify accept, skips GPU launch if `MTP_SYNC_GRAPH` was already overlapped

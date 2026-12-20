@@ -10,13 +10,15 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
-use crate::exl3::StageBudget;
+use crate::exl3::{Exl3Partition, StageBudget};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::scheduler_config::SchedulerPolicyConfig;
+use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
-pub use crate::capacity::VramBudget;
+pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSelection {
@@ -35,7 +37,7 @@ pub struct SM70ExecutionPlan {
     pub architecture: String,
     pub quant_scheme: QuantScheme,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exl3_partition: Option<crate::exl3::Exl3Partition>,
+    pub exl3_partition: Option<Exl3Partition>,
     pub tp_size: usize,
     pub pp_size: usize,
     pub dcp_size: usize,
@@ -59,15 +61,35 @@ pub struct SM70ExecutionPlan {
     pub vram: VramBudget,
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
+    #[serde(default)]
+    pub scheduler: SchedulerPolicyConfig,
 }
 
 impl SM70ExecutionPlan {
-    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE models whose
-    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B / Flash-Next / Qwen3.5-35B-MoE
-    /// with 2 KV heads on TP=4 -> `dcp_size = 2`).
+    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
+    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
+    /// DeepSeek-V4.1 MLA or Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
-        if model_cfg.family == ModelFamily::Qwen4Moe
-            && model_cfg.num_experts > 0
+        if model_cfg.family == ModelFamily::DeepseekV41
+            && model_cfg.quant_scheme != QuantScheme::Exl3Mul1
+            && tp_size > 1
+            && tp_size.is_power_of_two()
+            && tp_size <= 8
+        {
+            return tp_size;
+        }
+        if model_cfg.family == ModelFamily::Mistral5
+            && model_cfg.num_key_value_heads == 1
+            && tp_size > 1
+            && tp_size.is_power_of_two()
+            && tp_size <= 8
+        {
+            return tp_size;
+        }
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+        ) && model_cfg.num_experts > 0
             && model_cfg.num_key_value_heads > 0
             && model_cfg.num_key_value_heads < tp_size
             && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
@@ -90,8 +112,13 @@ impl SM70ExecutionPlan {
         }
     }
 
-    /// Configuration-only resolver. Packed startup goes through the engine's
-    /// `resolve_execution_plan` to supply validated rank evidence when available.
+    /// Configuration-only planner. Packed EXL3 startup uses the engine's
+    /// `resolve_execution_plan` to supply validated rank and sidecar evidence.
+    ///
+    /// Keeps Decode Context Parallelism (`dcp_size > 1`) enabled by default for MoE models
+    /// whose `num_key_value_heads < tp_size` (e.g., Qwen4-35B / Qwen3.5-35B-MoE with 2 KV heads
+    /// on TP=4 -> `DCP=2`): on 4×32GB V100 at C=32, `DCP=2` boosts KV/prefix-cache capacity by
+    /// +61% (1.48M–1.71M tokens vs 916K < 1M unsharded) and halves KV HBM read traffic.
     pub fn resolve(
         config: &EngineConfig,
         hw_infos: &[DeviceInfo],
@@ -107,7 +134,24 @@ impl SM70ExecutionPlan {
         model_cfg: &ModelConfig,
         enable_dcp: bool,
     ) -> Result<Self> {
-        Self::resolve_inner(config, hw_infos, model_cfg, enable_dcp, None)
+        Self::resolve_with_scheduler_config(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            SchedulerPolicyConfig::default(),
+        )
+    }
+
+    /// Resolves an execution plan with explicit DCP override and SGLang-aligned scheduler/cache policy.
+    pub fn resolve_with_scheduler_config(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+    ) -> Result<Self> {
+        Self::resolve_inner(config, hw_infos, model_cfg, enable_dcp, scheduler, None)
     }
 
     pub(crate) fn resolve_inner(
@@ -115,13 +159,25 @@ impl SM70ExecutionPlan {
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
         enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
         stage: Option<StageBudget>,
     ) -> Result<Self> {
+        scheduler.validate()?;
+        if (model_cfg.quant_scheme == QuantScheme::Exl3Mul1) != stage.is_some() {
+            bail!("EXL3 requires validated stage arenas");
+        }
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
         }
         if config.pp_size == 0 {
             bail!("pp_size must be >= 1");
+        }
+        if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
+            bail!(
+                "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
+                config.pp_size,
+                model_cfg.family.as_str()
+            );
         }
         if !(0.1..=0.98).contains(&config.gpu_memory_util) {
             bail!(
@@ -233,13 +289,10 @@ impl SM70ExecutionPlan {
                 }
             }
             if !nvlink_full_mesh {
-                strict_check(
-                    format!(
-                        "NVLink full-mesh not detected across TP{} devices {:?}",
-                        config.tp_size, selected_ids
-                    ),
-                    "strict_plan=true forbids PCIe fallback",
-                )?;
+                warn!(
+                    "NVLink full-mesh not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
+                    config.tp_size, selected_ids
+                );
             }
         }
 
@@ -323,22 +376,84 @@ impl SM70ExecutionPlan {
         if model_cfg.family == ModelFamily::Qwen4Moe
             && !matches!(
                 config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+                KvCodecKind::Fp16
+                    | KvCodecKind::Fp8E4m3
+                    | KvCodecKind::Int8PerTokenHead
+                    | KvCodecKind::Tq4Nc
             )
         {
             bail!(
-                "Qwen4Moe supports kv_codec fp16, fp8_e4m3, or int8_per_token_head (got {})",
+                "{} supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
+                model_cfg.family.as_str(),
                 config.kv_codec.as_str()
             );
         }
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Mistral5 | ModelFamily::MuseGlimmer
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        ) {
+            bail!(
+                "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                model_cfg.family.as_str(),
+                config.kv_codec.as_str()
+            );
+        }
+        if model_cfg.family == ModelFamily::Mistral5
+            && (model_cfg.has_dflash2
+                || crate::accel::pack_has_dflash2(&config.pack_dir)
+                || crate::accel::pack_has_dflash2(&model_cfg.sources.pack_dir))
+        {
+            bail!(
+                "Mistral 5 uses built-in MTP3 and does not yet support external DFlash2 drafters \
+                 (repack without --dflash2-dir)"
+            );
+        }
+        // Only an admitted 1214 stage has its own TP-striped history layout.
+        // Exl3Stage already checked the codec; stock V4.1 remains fixed INT8.
+        let kv_codec = if stage.is_some() {
+            config.kv_codec
+        } else {
+            model_cfg.family.resolve_kv_codec(config.kv_codec)?
+        };
+        // Rank init drops a requested L2 HiCache budget for a family without host offload, so
+        // surface that here and plan with the budget that can actually be used.
+        let (hicache_cpu_gb, hicache_note) = model_cfg
+            .family
+            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+        if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
+        let effective = EngineConfig {
+            kv_codec,
+            hicache_cpu_gb,
+            ..config.clone()
+        };
         let attn_kernel = match model_cfg.family {
             ModelFamily::Qwen4Moe => match config.kv_codec {
                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + qsa_4warp_zerospill",
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + qsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
+                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc_qo",
             },
-            ModelFamily::DeepseekV41 => "flash_v100_mla_sm70",
+            ModelFamily::Mistral5 => match kv_codec {
+                KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
+                KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
+                KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
+                KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+                    bail!(
+                        "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                        model_cfg.family.as_str(),
+                        kv_codec.as_str()
+                    );
+                }
+            },
+            ModelFamily::DeepseekV41 if stage.is_some() => "flash_v100_mla_sm70_window128_tp4",
+            ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {
@@ -357,7 +472,11 @@ impl SM70ExecutionPlan {
             "none (dense)"
         };
         let ssm_kernel = if model_cfg.num_gdn_layers() > 0 {
-            "sm70_gdn_aot_fused"
+            if model_cfg.family == ModelFamily::Mistral5 {
+                "sm70_gdp_householder_fused"
+            } else {
+                "sm70_gdn_aot_fused"
+            }
         } else {
             "none"
         };
@@ -366,7 +485,7 @@ impl SM70ExecutionPlan {
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
         } else {
-            "nccl_allreduce_fallback"
+            "pcie_ll_sm70"
         };
 
         let kernels = KernelSelection {
@@ -374,7 +493,11 @@ impl SM70ExecutionPlan {
             attention: attn_kernel.to_string(),
             moe: moe_kernel.to_string(),
             ssm: ssm_kernel.to_string(),
-            kv_codec: config.kv_codec.as_str().to_string(),
+            kv_codec: if stage.is_some() && kv_codec == KvCodecKind::Nvfp4Planar {
+                "mla_fp16_window_fp4_e4m3_e8m0_history".to_string()
+            } else {
+                kv_codec.as_str().to_string()
+            },
             comm: comm_kernel.to_string(),
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
@@ -401,82 +524,114 @@ impl SM70ExecutionPlan {
             1
         };
 
-        // Reuse the validated stage evidence on every prefill-chunk retry.
-        let min_kv_blocks = crate::exl3::min_blocks(config, stage, mtp_steps);
-        let mut resolved_prefill_chunk = config.prefill_chunk.max(1);
-        let budget_for = |chunk| {
-            compute_vram_budget(
-                config,
-                model_cfg,
-                (accel.spec.policy, mtp_steps),
-                dcp_size,
-                chunk,
-                (min_total_vram, min_free_vram),
-                stage,
-            )
-        };
-        let mut vram = budget_for(resolved_prefill_chunk)?;
-        // PP0 schedules the step. PP1 cannot independently shrink its receive
-        // buffers (including layer-20 candidates) below the requested chunk.
-        let can_shrink = stage.is_none() || config.pp_stage == 0;
-        while can_shrink && vram.num_kv_blocks < min_kv_blocks && resolved_prefill_chunk > 512 {
-            let next_chunk = (resolved_prefill_chunk / 2).max(512);
-            let candidate = budget_for(next_chunk)?;
-            if candidate.num_kv_blocks > vram.num_kv_blocks
-                || (stage.is_some() && vram.num_kv_blocks == 0)
-            {
-                resolved_prefill_chunk = next_chunk;
-                vram = candidate;
-            } else {
-                break;
-            }
-        }
+        // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware default concurrency
+        //    (`config.max_concurrency == 0` auto-sizes down from 64 only when tight VRAM would
+        //    starve context or GDN prefix snapshots; explicit `--max-concurrency N` is honored).
+        let first = selected_hw[0];
+        let spec_budget = (accel.spec.policy, mtp_steps);
+        let budget = resolve_budget_and_concurrency(
+            &effective,
+            model_cfg,
+            first,
+            crate::lane_policy::LanePolicy {
+                nvlink_full_mesh,
+                compact: scheduler.compact_prefill_lane,
+            },
+            spec_budget,
+            scheduler.prefix_state_vram_ratio,
+            dcp_size,
+            min_total_vram,
+            min_free_vram,
+            stage,
+        )?;
+        let resolved_max_concurrency = budget.max_concurrency;
+        let resolved_prefill_chunk = budget.prefill_chunk;
+        let vram = budget.vram;
+        let prefill_lane = budget.prefill_lane;
         if vram.num_kv_blocks < 16 {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            let total_gib = min_total_vram as f64 / gib;
+            let free_gib = min_free_vram as f64 / gib;
+            let usable_gib = vram.usable_vram_bytes as f64 / gib;
+            let weights_gib = vram.estimated_weights_bytes as f64 / gib;
+            let scratch_gib = vram.activation_workspace_bytes as f64 / gib;
+            let gdn_gib = vram.gdn_state_bytes as f64 / gib;
+            let occupied_hint = if min_total_vram > 0 && min_free_vram * 5 < min_total_vram * 4 {
+                format!(
+                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
+                     (another process may be occupying {:.2} GiB)",
+                    min_total_vram.saturating_sub(min_free_vram) as f64 / gib
+                )
+            } else {
+                String::new()
+            };
+            let kv_hint = if stage.is_some() {
+                "a smaller --prefill-chunk"
+            } else {
+                "--kv-codec fp8/int8"
+            };
             bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {:.2} GiB weights",
+                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
+                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
+                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
+                 try {kv_hint}, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
                 vram.num_kv_blocks,
                 vram.kv_capacity_tokens,
-                vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
-
-        if let Some(stage) = stage {
-            stage.check_context(config, &vram)?;
+        if let Some(stage) = stage
+            && vram.kv_capacity_tokens < config.block_size
+        {
+            bail!(
+                "{}: no usable KV after reserving DSpark staging",
+                stage.description()
+            );
         }
+        vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
 
         let graph_buckets = if config.enable_cudagraph {
             DEFAULT_GRAPH_BUCKETS
                 .into_iter()
-                .filter(|&b| b <= config.max_concurrency.max(1))
+                .filter(|&b| b <= resolved_max_concurrency.max(1))
                 .collect()
         } else {
             Vec::new()
         };
 
+        let native_ctx = if model_cfg.max_position_embeddings > 0 {
+            model_cfg.max_position_embeddings
+        } else {
+            32_768
+        };
         let resolved_max_context = if config.max_context > 0 {
             config.max_context
         } else {
-            let native = if model_cfg.max_position_embeddings > 0 {
-                model_cfg.max_position_embeddings
-            } else {
-                32_768
-            };
             let kv_cap = (vram.kv_capacity_tokens / config.block_size) * config.block_size;
-            native
+            native_ctx
                 .min(kv_cap.max(config.block_size))
                 .max(config.block_size)
         };
+        if stage.is_some() {
+            if config.max_context == 0 && resolved_max_context < native_ctx {
+                warn!(
+                    resolved_max_context,
+                    native_ctx, "EXL3 context limited by local MLA capacity"
+                );
+            }
+        } else if let Some(msg) = format_tight_capacity_warning(
+            model_cfg.num_gdn_layers() > 0,
+            config.enable_prefix_cache,
+            !budget.auto_concurrency,
+            resolved_max_concurrency,
+            config.max_context,
+            native_ctx,
+            resolved_max_context,
+            budget.prefix_gdn_slots_est,
+            effective.kv_codec,
+        ) {
+            warn!("{msg}");
+        }
 
-        let first = selected_hw[0];
-        let mut lane_cfg = config.clone();
-        lane_cfg.prefill_chunk = resolved_prefill_chunk;
-        let prefill_lane = PrefillLanePlan::resolve_for_plan(
-            &lane_cfg,
-            first,
-            model_cfg,
-            nvlink_full_mesh,
-            vram.kv_cache_bytes,
-        );
         let spec_dynamic =
             accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
         Ok(Self {
@@ -492,14 +647,14 @@ impl SM70ExecutionPlan {
             sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
-            kv_codec: config.kv_codec,
+            kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,
-            max_concurrency: config.max_concurrency,
+            max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
             enable_prefix_cache: config.enable_prefix_cache,
-            hicache_cpu_gb: config.hicache_cpu_gb,
+            hicache_cpu_gb,
             spec_dynamic,
             mtp_steps,
             graph_buckets,
@@ -507,286 +662,15 @@ impl SM70ExecutionPlan {
             vram,
             accel,
             prefill_lane,
+            scheduler,
         })
     }
-}
-
-fn estimate_weights(
-    config: &EngineConfig,
-    model_cfg: &ModelConfig,
-    mtp_steps: usize,
-) -> Result<u64> {
-    let bits_or = |fallback: f64| {
-        if model_cfg.quant_bits_per_weight > 0.0 {
-            (model_cfg.quant_bits_per_weight as f64) / 8.0
-        } else {
-            fallback
-        }
-    };
-    let bytes_per_linear_param = match model_cfg.quant_scheme {
-        QuantScheme::Nvfp4 | QuantScheme::Mxfp4 => 0.5625_f64, // 4b code + 8b/16 scale
-        QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::GgufNative => {
-            bits_or(0.5625_f64)
-        }
-        QuantScheme::W8A16 => bits_or(1.03125_f64),
-        QuantScheme::Exl3Mul1 => bail!("EXL3 requires validated stage arenas"),
-        QuantScheme::Fp8Block => 1.02_f64,
-        QuantScheme::Fp16 => 2.0_f64,
-    };
-
-    let tp = config.tp_size as f64;
-    let pp = config.pp_size.max(1) as f64;
-    let h = model_cfg.hidden_size as f64;
-    let vocab_bytes = (model_cfg.vocab_size as f64) * h * 2.0; // FP16
-    let lm_head_bytes = if model_cfg.tie_word_embeddings {
-        0.0
-    } else if config.tp_size > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size) {
-        vocab_bytes / tp
-    } else {
-        vocab_bytes
-    };
-    // With PP > 1, embed_tokens lives on stage 0 and lm_head on stage PP-1 (never both on one rank).
-    let embed_and_lm_bytes = if config.pp_size > 1 {
-        vocab_bytes.max(lm_head_bytes)
-    } else {
-        vocab_bytes + lm_head_bytes
-    };
-
-    let n_gdn = model_cfg.num_gdn_layers() as f64;
-    let n_full = model_cfg.num_full_attention_layers() as f64;
-    let gdn_params_per_layer = h
-        * ((model_cfg.gdn_qkv_dim()
-            + model_cfg.gdn_v_dim()
-            + 2 * model_cfg.linear_num_value_heads
-            + model_cfg.gdn_v_dim()) as f64);
-    let q_mult = if model_cfg.attn_output_gate { 2.0 } else { 1.0 };
-    let full_q_dim = (model_cfg.num_attention_heads * model_cfg.head_dim) as f64;
-    let full_kv_dim = (model_cfg.num_key_value_heads * model_cfg.head_dim) as f64;
-    let full_params_per_layer = h * (q_mult * full_q_dim + 2.0 * full_kv_dim + full_q_dim);
-
-    let mlp_params_per_layer = if model_cfg.num_experts > 0 {
-        (model_cfg.num_experts as f64) * 3.0 * h * (model_cfg.moe_intermediate_size as f64)
-            + 3.0 * h * (model_cfg.shared_expert_intermediate_size as f64)
-    } else {
-        3.0 * h * (model_cfg.intermediate_size as f64)
-    };
-
-    let total_linear_params = n_gdn * gdn_params_per_layer
-        + n_full * full_params_per_layer
-        + (model_cfg.num_hidden_layers as f64) * mlp_params_per_layer;
-    let sharded_linear_bytes = (total_linear_params / (tp * pp)) * bytes_per_linear_param;
-
-    let mtp_weight_bytes = if mtp_steps > 0 {
-        if model_cfg.family == ModelFamily::DeepseekV41 {
-            // DSpark5 sidecar lives on the final PP stage (~2.0 GiB/rank on TP4).
-            2.0 * 1024.0 * 1024.0 * 1024.0
-        } else {
-            let mtp_fc_params = 2.0 * h * h;
-            ((mtp_fc_params + full_params_per_layer + mlp_params_per_layer) / tp) * 2.0
-        }
-    } else {
-        0.0
-    };
-
-    let gemma4_ple_vision_bytes = if model_cfg.family == ModelFamily::Gemma4 {
-        let ple_bytes = if model_cfg.num_experts == 0 && model_cfg.hidden_size <= 2560 {
-            (model_cfg.vocab_size as f64) * (model_cfg.num_hidden_layers as f64) * 256.0 * 2.0
-        } else {
-            0.0
-        };
-        ple_bytes + (1.5 * 1024.0 * 1024.0 * 1024.0)
-    } else {
-        0.0
-    };
-
-    // Add 3% alignment + norm + conv headroom.
-    let estimated_weights_bytes =
-        ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + gemma4_ple_vision_bytes)
-            * 1.03)
-            .ceil() as u64;
-    Ok(estimated_weights_bytes)
-}
-
-fn compute_vram_budget(
-    config: &EngineConfig,
-    model_cfg: &ModelConfig,
-    (spec_policy, mtp_steps): (SpecAccelPolicy, usize),
-    dcp_size: usize,
-    prefill_chunk: usize,
-    (total_vram_bytes, free_vram_bytes): (u64, u64),
-    stage: Option<StageBudget>,
-) -> Result<VramBudget> {
-    // Limit physical VRAM by utilization and actual free bytes independently.
-    let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
-    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
-
-    let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
-    let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
-    let h_u64 = model_cfg.hidden_size as u64;
-    // Hidden/residual/QKV/MLP buffers + dequant/cuBLASLt workspace + logits buffer.
-    // Quantized prefill GEMMs strip-chunk along N when workspace is smaller than the full
-    // gate+up tile, matching `Qwen35Scratch::d_workspace`'s 256 MiB cap + GDN WY / FP8 prepack
-    // room so TP=1/TP=2 scale to `prefill_chunk=2048/4096` without over-reserving or OOMing.
-    let act_buffers = max_tokens * (8 * h_u64 + 4 * inter_local) * 2;
-    let logits_bytes = (config.max_concurrency.max(16) as u64) * (model_cfg.vocab_size as u64) * 4;
-    let largest_w_fp16 = (2 * inter_local).max(h_u64) * h_u64 * 2;
-    let fused_gu_extra = max_tokens * (2 * inter_local) * 2;
-    let prefill_fused_gu_ws = largest_w_fp16
-        .saturating_add(fused_gu_extra)
-        .min(256 * 1024 * 1024);
-    let gdn_wy_ws = if model_cfg.num_gdn_layers() > 0 {
-        let k_h = (model_cfg.linear_num_key_heads / config.tp_size).max(1) as u64;
-        let v_h = (model_cfg.linear_num_value_heads / config.tp_size).max(1) as u64;
-        max_tokens.saturating_mul(k_h * 512 + v_h * 1160)
-    } else {
-        0
-    };
-    let fp8_prepack_ws = largest_w_fp16 / 2;
-    let dequant_workspace: u64 = (256 * 1024 * 1024).max(
-        prefill_fused_gu_ws
-            .max(gdn_wy_ws)
-            .max(fp8_prepack_ws)
-            .saturating_add(4 * 1024 * 1024),
-    );
-    let cuda_runtime_overhead: u64 = 512 * 1024 * 1024;
-    let dcp_scratch_bytes: u64 = if dcp_size > 1 {
-        let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1) as u64;
-        let q_slice = max_tokens * local_q * (model_cfg.head_dim as u64) * 2;
-        let slot_bytes = (q_slice + max_tokens * local_q * 4).next_multiple_of(16);
-        let send_bytes = if dcp_size == 2 {
-            slot_bytes
-        } else {
-            (dcp_size as u64) * slot_bytes
-        };
-        (config.tp_size as u64) * (q_slice + send_bytes)
-            + (dcp_size as u64) * slot_bytes
-            + max_tokens * 4
-    } else {
-        0
-    };
-    let activation_workspace_bytes =
-        act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
-
-    if let Some(stage) = stage {
-        return Ok(stage.budget(
-            config,
-            (total_vram_bytes, free_vram_bytes, usable_vram_bytes),
-            activation_workspace_bytes,
-            max_tokens,
-            mtp_steps,
-        ));
-    }
-
-    let estimated_weights_bytes = estimate_weights(config, model_cfg, mtp_steps)?;
-    // GDN recurrent state pool per rank (decoupled physical slots when 3-in-1 verify replay holds).
-    let gdn_replay = mtp_steps > 0
-        && mtp_steps < 8
-        && model_cfg.linear_key_head_dim == 128
-        && model_cfg.linear_value_head_dim == 128
-        && model_cfg.linear_conv_kernel_dim == 4;
-    let mtp_gdn_slots = if mtp_steps > 0 && !gdn_replay {
-        (config.max_concurrency.clamp(1, 16) * (mtp_steps + 2) + 4) as u64
-    } else {
-        0
-    };
-    let gdn_slots = ((config.max_concurrency + 4) as u64).max(mtp_gdn_slots) + 1;
-    let local_qkv = (model_cfg.gdn_qkv_dim() / config.tp_size) as u64;
-    let local_k_heads = (model_cfg.linear_num_key_heads / config.tp_size) as u64;
-    let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size) as u64;
-    let conv_per_slot = local_qkv * (model_cfg.linear_conv_kernel_dim.saturating_sub(1) as u64) * 2;
-    let ssm_per_slot = local_v_heads
-        * (model_cfg.linear_key_head_dim as u64)
-        * (model_cfg.linear_value_head_dim as u64)
-        * 4;
-    let gdn_slot_bytes = (model_cfg.num_gdn_layers() as u64) * (conv_per_slot + ssm_per_slot);
-    let gdn_prefix_slots = if config.enable_prefix_cache && gdn_slot_bytes > 0 {
-        ((384 * 1024 * 1024) / gdn_slot_bytes).min(16)
-    } else {
-        0
-    };
-    let gdn_replay_bytes = if gdn_replay && model_cfg.num_gdn_layers() > 0 {
-        let spec_b = config.max_concurrency.clamp(1, 16) as u64;
-        let per_layer =
-            2 * spec_b * 8 * (local_k_heads * 512 + local_v_heads * 520 + local_qkv * 2);
-        (model_cfg.num_gdn_layers() as u64) * per_layer
-    } else {
-        0
-    };
-    let gdn_state_bytes = (gdn_slots + gdn_prefix_slots) * gdn_slot_bytes + gdn_replay_bytes;
-
-    let reserved = estimated_weights_bytes
-        .saturating_add(activation_workspace_bytes)
-        .saturating_add(gdn_state_bytes);
-    let kv_cache_bytes = usable_vram_bytes.saturating_sub(reserved);
-
-    // Per-block KV size across full-attention layers owned by this PP stage (+ MTP/DSpark layers).
-    let mtp_kv_layers = match (mtp_steps > 0, model_cfg.family) {
-        (true, ModelFamily::Inkling2 | ModelFamily::Qwen4Moe) => {
-            model_cfg.mtp_num_hidden_layers.max(1) as u64
-        }
-        (true, _) => 1u64,
-        (false, _) => 0u64,
-    };
-    let local_full_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
-    let full_layers = (local_full_layers as u64 + mtp_kv_layers).max(1);
-    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
-    let head_dim = model_cfg.head_dim as u64;
-    let block_size = config.block_size as u64;
-    let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
-    let data_per_kv = (block_size * local_kv_heads * head_dim * kv_bpe_x2) / 2;
-    let scale_per_kv = if config.kv_codec.has_scales() {
-        block_size * local_kv_heads * 4
-    } else {
-        0
-    };
-    let dcp_div = dcp_size.max(1) as u64;
-    let kv_block_bytes = if model_cfg.family == ModelFamily::Qwen4Moe {
-        let qsa_layers = (local_full_layers as u64).max(1);
-        let main_bytes = (qsa_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div;
-        let qsa_idx_bytes = if model_cfg.has_qsa_layers() {
-            qsa_layers * (block_size / 4).max(1) * 256
-        } else {
-            0
-        };
-        let spec_kv_bytes = if mtp_steps == 0 {
-            0
-        } else if spec_policy == SpecAccelPolicy::DFlash2Parallel {
-            let df_data = (block_size * local_kv_heads * 128 * kv_bpe_x2) / 2;
-            5 * 2 * (df_data + scale_per_kv)
-        } else {
-            (mtp_kv_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div
-        };
-        main_bytes + qsa_idx_bytes + spec_kv_bytes
-    } else if model_cfg.family == ModelFamily::DeepseekV41 {
-        let stage_layers = if config.pp_size == 4 && model_cfg.num_hidden_layers == 40 {
-            12u64
-        } else {
-            (local_full_layers as u64).max(1)
-        };
-        let comp_blocks = (block_size / 4).max(1) + (block_size / 16).max(1);
-        stage_layers * block_size * 1024 + comp_blocks * 1280
-    } else {
-        full_layers * 2 * (data_per_kv + scale_per_kv)
-    };
-    let num_kv_blocks = kv_cache_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
-    // Every arena reserves its last physical block for padded graph rows.
-    let kv_capacity_tokens = num_kv_blocks
-        .saturating_sub(1)
-        .saturating_mul(config.block_size);
-
-    Ok(VramBudget {
-        total_vram_bytes,
-        usable_vram_bytes,
-        estimated_weights_bytes,
-        activation_workspace_bytes,
-        gdn_state_bytes,
-        kv_cache_bytes: (num_kv_blocks as u64) * kv_block_bytes,
-        kv_block_bytes,
-        num_kv_blocks,
-        kv_capacity_tokens,
-    })
 }
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan_flags_tests.rs"]
+mod flag_tests;

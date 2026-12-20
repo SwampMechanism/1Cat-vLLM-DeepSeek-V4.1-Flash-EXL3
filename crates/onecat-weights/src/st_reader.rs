@@ -290,6 +290,18 @@ impl RawSafetensorsStore {
         &self.keys
     }
 
+    // Partial banks must enter strict EXL3 validation too. Never classify a
+    // target by an embedded draft or by an unrelated dense projection.
+    pub(crate) fn has_exl3_routed_keys(&self) -> bool {
+        self.keys.iter().any(|key| {
+            is_routed(key)
+                && matches!(
+                    key.rsplit('.').next(),
+                    Some("trellis" | "mul1" | "suh" | "svh")
+                )
+        })
+    }
+
     pub(crate) fn resolve_key(&self, candidates: &[&str]) -> Option<String> {
         candidates
             .iter()

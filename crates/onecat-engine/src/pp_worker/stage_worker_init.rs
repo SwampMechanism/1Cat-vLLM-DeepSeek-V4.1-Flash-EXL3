@@ -603,7 +603,9 @@ pub(super) fn stage_rank_init(
         #[cfg(feature = "pp-adaptive-b1")]
         paired_horizons: sampler_bufs.sampled_k5_horizons,
         has_dspark: runner.has_dspark(),
+        has_vision_tower: runner.has_vision_tower(),
         usable_kv_blocks: runner.usable_kv_blocks(),
+        window_slots: runner.mla_window_slots(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,

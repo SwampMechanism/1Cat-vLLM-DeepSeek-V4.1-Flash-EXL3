@@ -5,6 +5,7 @@
 mod lane_boot;
 mod lane_worker;
 mod lora;
+mod pd_api;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
@@ -16,7 +17,7 @@ mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
 pub mod telemetry;
-mod types;
+pub(crate) mod types;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
@@ -24,22 +25,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_kv::PagedKvPool;
 use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
-use tokenizers::Tokenizer;
+use onecat_plan::{
+    EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
+};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
-use crate::pp_worker::PpCoordinator;
+use crate::pd_disagg::PdOrchestrator;
 use crate::request::{
     CancellationToken, GenerateRequest, GenerationHandle, SamplingParams, TokenMaskProvider,
     VisionImageInput,
 };
 use crate::scheduler::ContinuousScheduler;
+use crate::tokenizer::OnecatTokenizer;
 
-use self::pp_loop::pp_coordinator_loop;
+use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 pub use self::rolling::RollingThroughput;
 use self::single_node::coordinator_loop;
@@ -50,7 +52,7 @@ pub use self::telemetry::{
 use self::telemetry::{build_single_node_startup, print_ready_and_kv_banner};
 use self::types::{
     ControlCmd, RankInitReport, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
-    intersect_captured_spec_ks, update_stats,
+    update_stats,
 };
 pub use self::types::{EngineStats, SleepReport, SleepState, WakeReport};
 
@@ -87,18 +89,27 @@ pub struct OnecatEngine {
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
     startup: StartupBreakdown,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<OnecatTokenizer>,
     eos_token_ids: Vec<i32>,
     shared: Arc<SharedState>,
+    pd_orchestrator: Arc<PdOrchestrator>,
     coordinator: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
     worker_txs: Vec<std_mpsc::Sender<WorkerCmd>>,
+    has_vision_tower: bool,
 }
 
 impl OnecatEngine {
-    /// Boots the single-process multi-thread TP1/TP2/TP4 engine:
-    /// probe -> plan -> sessions -> NVLink P2P comm -> parallel .1cw load -> CUDA graph capture.
+    /// Boots the single-process multi-thread TP1/TP2/TP4 engine with default scheduler policies.
     pub fn start(config: EngineConfig) -> Result<Self> {
+        Self::start_with_scheduler_config(config, SchedulerPolicyConfig::default())
+    }
+
+    /// Boots the engine with an explicit SGLang-aligned [`SchedulerPolicyConfig`].
+    pub fn start_with_scheduler_config(
+        config: EngineConfig,
+        scheduler_policy: SchedulerPolicyConfig,
+    ) -> Result<Self> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
 
@@ -108,7 +119,12 @@ impl OnecatEngine {
         }
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
-        let mut plan = crate::resolve_execution_plan(&config, &hw_infos, &model_cfg)?;
+        let mut plan = crate::resolve_execution_plan_with_scheduler(
+            &config,
+            &hw_infos,
+            &model_cfg,
+            scheduler_policy,
+        )?;
         if plan.prefill_lane.enabled {
             let all_supported = plan.devices.iter().all(|&dev| {
                 SmPartition::supported(dev)
@@ -120,24 +136,13 @@ impl OnecatEngine {
         plan.print_manifest();
         info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
 
-        let tok_path = {
-            let primary = config.model_path.join("tokenizer.json");
-            let packed = config.pack_dir.join("tokenizer.json");
-            if primary.is_file() {
-                primary
-            } else if packed.is_file() {
-                packed
-            } else {
-                primary
-            }
-        };
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
         }
-        let tokenizer = Arc::new(
-            Tokenizer::from_file(&tok_path)
-                .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?,
-        );
+        let tokenizer = Arc::new(OnecatTokenizer::from_model_dirs(
+            &config.model_path,
+            &config.pack_dir,
+        )?);
 
         let mut eos_token_ids = model_cfg.eos_token_ids.clone();
         for &id in model_cfg.family.extra_eos_token_ids() {
@@ -148,95 +153,7 @@ impl OnecatEngine {
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
         if config.pp_size > 1 {
-            let (
-                pp_coord,
-                mut startup,
-                usable_kv_blocks,
-                usable_gdn_slots,
-                captured_buckets,
-                graph_max_kv_len,
-            ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
-            plan.reconcile_context(&config, usable_kv_blocks)?;
-            let allow_prefix_reuse = plan.enable_prefix_cache && model_cfg.num_gdn_layers() == 0;
-            plan.enable_prefix_cache = allow_prefix_reuse;
-            let window_slots = if plan.exl3_partition.is_some() && allow_prefix_reuse {
-                onecat_plan::exl3::WINDOW_CHECKPOINTS
-            } else {
-                0
-            };
-            startup.kv_resident = ResidentKvSummary::from_post_load(
-                &plan,
-                usable_kv_blocks,
-                0,
-                vec![usable_kv_blocks],
-                usable_gdn_slots,
-                window_slots,
-            );
-            print_ready_and_kv_banner(&startup);
-
-            let shared = Arc::new(SharedState::new(EngineStats {
-                ready_secs: startup.total_ready_s,
-                kv_blocks_free: usable_kv_blocks,
-                kv_blocks_total: usable_kv_blocks,
-                mtp_steps: startup.mtp_steps,
-                ..EngineStats::default()
-            }));
-
-            let kv_pool = PagedKvPool::new(usable_kv_blocks, plan.block_size, allow_prefix_reuse)
-                .with_dcp_size(plan.dcp_size);
-            let mut scheduler = ContinuousScheduler::new(
-                kv_pool,
-                usable_gdn_slots,
-                plan.max_concurrency,
-                plan.prefill_chunk,
-                plan.max_context,
-                allow_prefix_reuse,
-                0,
-                0,
-                eos_token_ids.clone(),
-            )
-            .with_vocab_size(model_cfg.vocab_size)
-            .with_model_family(model_cfg.family)
-            .with_spec_dynamic(plan.spec_dynamic);
-            if plan.exl3_partition.is_some() {
-                scheduler = scheduler.with_pp_mla_windows(window_slots);
-                if startup.mtp_steps > 0 {
-                    scheduler = scheduler
-                        .with_prefix_replay(onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW);
-                }
-            }
-
-            let coord_shared = Arc::clone(&shared);
-            let coord_tok = Arc::clone(&tokenizer);
-            let pp_mtp_steps = startup.mtp_steps;
-            let coordinator = thread::Builder::new()
-                .name("onecat-pp-scheduler".to_string())
-                .spawn(move || {
-                    pp_coordinator_loop(
-                        scheduler,
-                        coord_shared,
-                        coord_tok,
-                        pp_coord,
-                        captured_buckets,
-                        graph_max_kv_len,
-                        pp_mtp_steps,
-                    );
-                })
-                .context("failed to spawn PP scheduler coordinator thread")?;
-
-            return Ok(Self {
-                loras: Default::default(),
-                config,
-                model_cfg,
-                plan,
-                startup,
-                tokenizer,
-                eos_token_ids,
-                shared,
-                coordinator: Some(coordinator),
-                workers: Vec::new(),
-                worker_txs: Vec::new(),
-            });
+            return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
         }
 
         let devices = plan.devices.clone();
@@ -399,7 +316,19 @@ impl OnecatEngine {
             .min()
             .unwrap_or(0);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
+        let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
+        // The lane is optional. Do not start allocating a second communicator and
+        // private scratch if graph capture consumed the planned reserve on any rank.
+        if plan.prefill_lane.enabled
+            && let Some(rank) = reports.iter().min_by_key(|r| r.free_after_capture)
+        {
+            plan.prefill_lane
+                .apply_capture_budget(rank.rank, rank.free_after_capture);
+            if let Some(reason) = &plan.prefill_lane.disabled_reason {
+                warn!(%reason, "Skipping Prefill Lane");
+            }
+        }
         let startup = build_single_node_startup(
             &reports,
             &plan,
@@ -411,7 +340,7 @@ impl OnecatEngine {
             usable_gdn_slots,
             num_gdn_prefix_slots,
         );
-        print_ready_and_kv_banner(&startup);
+        print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
         let lane_pool = lane_boot::try_boot_prefill_lane(&mut plan, &devices, &starting.txs);
         let shared = Arc::new(SharedState::new(EngineStats {
@@ -423,9 +352,8 @@ impl OnecatEngine {
             ..EngineStats::default()
         }));
 
-        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1
-        // (KV + C2/Engram), and hybrid GDN/SConv models (Qwen3.5/3.8 Dense, Qwen4-MoE, Inkling-2)
-        // when dedicated recurrent prefix-snapshot slots are available.
+        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
+        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
         let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
@@ -446,6 +374,7 @@ impl OnecatEngine {
             dcp_size: plan.dcp_size,
             eos_token_ids: eos_token_ids.clone(),
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
+            scheduler_policy: plan.scheduler,
         };
         let scheduler = sched_cfg
             .build(
@@ -485,6 +414,22 @@ impl OnecatEngine {
             })
             .context("failed to spawn scheduler coordinator thread")?;
 
+        let pd_orchestrator = PdOrchestrator::new(
+            PdRole::Colocated,
+            config.effective_served_name(),
+            1,
+            world_size,
+            plan.dcp_size,
+            plan.block_size,
+            plan.max_context,
+            usable_kv_blocks,
+            model_cfg.vocab_size,
+            eos_token_ids.clone(),
+            Arc::clone(&tokenizer),
+            Arc::clone(&shared),
+            None,
+        );
+
         Ok(Self {
             loras: Default::default(),
             config,
@@ -494,18 +439,17 @@ impl OnecatEngine {
             tokenizer,
             eos_token_ids,
             shared,
+            pd_orchestrator,
             coordinator: Some(coordinator),
             workers: std::mem::take(&mut starting.handles),
             worker_txs: std::mem::take(&mut starting.txs),
+            has_vision_tower,
         })
     }
 
     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let enc = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        let ids = self.tokenizer.encode_prompt(text)?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
     pub fn eos_token_ids(&self) -> &[i32] {
@@ -527,11 +471,8 @@ impl OnecatEngine {
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let formatted = self.model_cfg.family.format_prompt(text);
-        let enc = self
-            .tokenizer
-            .encode(formatted.as_ref(), false)
-            .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        let ids = self.tokenizer.encode_prompt(formatted.as_ref())?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
     pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
@@ -540,21 +481,23 @@ impl OnecatEngine {
             .filter(|&&t| t >= 0)
             .map(|&t| t as u32)
             .collect();
-        self.tokenizer
-            .decode(&ids, true)
-            .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {e}"))
+        self.tokenizer.decode(&ids, true)
     }
 
-    /// Decodes token IDs without stripping special tokens (matches OpenAI/vLLM `top_logprobs` labels).
     pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
         let ids: Vec<u32> = token_ids
             .iter()
             .filter(|&&t| t >= 0)
             .map(|&t| t as u32)
             .collect();
-        self.tokenizer
-            .decode(&ids, false)
-            .map_err(|e| anyhow::anyhow!("tokenizer raw decode failed: {e}"))
+        self.tokenizer.decode(&ids, false)
+    }
+
+    pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
+        if token_id < 0 {
+            return (String::new(), None);
+        }
+        crate::scheduler::decode_token_with_raw_bytes(&self.tokenizer, token_id as u32)
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -613,10 +556,6 @@ impl OnecatEngine {
         }
     }
 
-    /// Computes real GPU last-layer hidden-state L2-normalized embeddings for pre-tokenized
-    /// sequences, returning `(embedding, tokens)` per input with optional Matryoshka `dimensions`
-    /// truncation. Returns an `embeddings_unsupported:` error if the loaded model runner or
-    /// execution mode does not support native hidden-state embeddings.
     pub fn embed_token_sequences(
         &self,
         token_seqs: &[Vec<i32>],
@@ -624,7 +563,7 @@ impl OnecatEngine {
     ) -> Result<Vec<(Vec<f32>, usize)>> {
         if self.config.pp_size > 1 {
             bail!(
-                "embeddings_unsupported: pipeline-parallel mode (pp_size={}) does not support native GPU hidden-state embeddings",
+                "embeddings_unsupported: pp_size={} does not support native embeddings",
                 self.config.pp_size
             );
         }
@@ -652,8 +591,6 @@ impl OnecatEngine {
             .context("scheduler coordinator stopped while computing embeddings")?
     }
 
-    /// Tokenizes `inputs` and computes L2-normalized embeddings, returning `(embedding, prompt_tokens)`
-    /// per input with optional Matryoshka `dimensions` truncation.
     pub fn embed_texts(
         &self,
         inputs: &[String],
@@ -763,6 +700,8 @@ impl OnecatEngine {
         if self.shared.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
+        self.pd_orchestrator.shutdown_transport();
         self.shared.wake.notify_all();
         if let Some(coord) = self.coordinator.take() {
             let _ = coord.join();
@@ -775,18 +714,4 @@ impl Drop for OnecatEngine {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-/// Derives HuggingFace `mrope_position_deltas = max_coord + 1 - seq_len` from prompt 3D M-RoPE
-/// coordinates for backward-compatible callers of `submit_multimodal_mrope`.
-fn derive_mrope_position_delta(positions: &[[i32; 3]]) -> i32 {
-    if positions.is_empty() {
-        return 0;
-    }
-    let max_coord = positions
-        .iter()
-        .flat_map(|p| p.iter().copied())
-        .max()
-        .unwrap_or(0);
-    max_coord + 1 - positions.len() as i32
 }

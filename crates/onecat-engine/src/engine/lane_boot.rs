@@ -144,7 +144,7 @@ pub(super) fn try_boot_prefill_lane(
             return None;
         }
         Err(e) => {
-            warn!(error = %e, "Prefill Lane runner creation failed; falling back to Main Path");
+            warn!(error = %format_args!("{e:#}"), "Prefill Lane runner creation failed; falling back to Main Path");
             plan.prefill_lane
                 .disable(format!("lane runner init failed: {e}"));
             drop(lane_comms);
@@ -712,6 +712,7 @@ mod tests {
                 mtp_seq_slots: vec![0; num_seqs as usize],
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
+                draft_sampling: Vec::new(),
             },
             seq_ids: vec![1; num_seqs as usize],
             sampling: Vec::new(),

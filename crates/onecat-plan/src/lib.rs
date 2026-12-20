@@ -7,9 +7,17 @@ pub mod capabilities;
 mod capacity;
 pub mod config;
 pub mod exl3;
+pub mod inkling2_layout;
 pub mod lane;
+mod lane_policy;
+pub mod mistral5_config;
 pub mod model_config;
 pub mod plan;
+mod prefix_budget;
+pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
+mod qwen4_budget;
+pub mod scheduler_config;
+mod vram_budget;
 
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
@@ -20,6 +28,15 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, KvCodecKind};
+pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
-pub use plan::{DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget};
+pub use plan::{
+    ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
+};
+pub use scheduler_config::{
+    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
+    MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
+    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+};
+pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

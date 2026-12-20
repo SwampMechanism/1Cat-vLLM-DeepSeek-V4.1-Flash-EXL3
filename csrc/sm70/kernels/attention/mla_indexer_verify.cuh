@@ -20,15 +20,12 @@ OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
     return ONECAT_ERR_INVALID_ARG;
   }
   const int rows = d->num_rows, width = d->max_comp_len;
-  // Compact TP4 one-shot and dense RS+AG use the same FP32 vector reducer:
-  // (rank0 + rank2) + (rank1 + rank3), up to operand swaps. Neither has
-  // scalar tails or takes the <=256 KiB LL path. Padding is written but not
-  // considered by the selector. Keep all eligibility guards before enqueue.
-  static_assert(5 * kCandidateWindow * sizeof(float) > onecat::comm::kLlArMaxBytes);
-  static_assert(6 * kCandidateWindow <= onecat::comm::kOneShotMaxElems);
+  // Release LOCAL_P2P: aligned compact FP32 always takes LL. Dense is
+  // LL or RS+AG; both add ranks 0,1,2,3 in order. Exclude the pairwise
+  // one-shot path. The LL dispatch limit is payload, not channel capacity.
   static_assert(kCandidateWindow % 16 == 0);
-  // Only consumers move down one tier. Their aligned dense reference still
-  // uses RS+AG, with the same rank pairing as the compact one-shot AR.
+  static_assert(6 * kCandidateWindow * sizeof(float) <=
+                16u * onecat::comm::kLlArMaxPayloadU4);
   constexpr int kFirstConsumer = 98304;
   static_assert(5 * kFirstConsumer > onecat::comm::kOneShotMaxElems);
   if ((rows != 5 && rows != 6) || d->idx_heads != 8 || d->ratio != 1 ||
@@ -36,7 +33,7 @@ OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
       int64_t(d->max_blocks_per_seq) * d->page_size_comp != sel->max_pages_cap ||
       width < kFirstConsumer || width > 262144 || width % 32768 || width > sel->max_pages_cap ||
       d->history.shards != 4 || d->history.packed ||
-      comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      comm->backend != onecat::comm::CommBackend::LOCAL_P2P || !comm->has_nvlink_p2p ||
       comm->world_size != 4 || !comm->p2p_group || !comm->p2p_group->all_p2p ||
       (uintptr_t(d->out_scores) & 15u)) {
     return ONECAT_ERR_UNSUPPORTED;

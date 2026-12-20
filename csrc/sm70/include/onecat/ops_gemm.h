@@ -102,6 +102,13 @@ typedef struct OnecatGemmFp8Desc {
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
                              OnecatStream stream);
 
+// Fused 2-group FP8-QPN8 GEMM for grouped low-rank projections (e.g., MLA wo_a):
+// input is [2, M, K] FP16, weights are contiguous [2, N/2, K] FP8-QPN8, and
+// output is [M, N] FP16 directly (group 0 -> cols [0..N/2), group 1 -> [N/2..N)).
+OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
+                                           const OnecatGemmFp8Desc* desc,
+                                           OnecatStream stream);
+
 // ---- Fast Quantization & Bounded INT8 LM-Head Helpers ----
 OnecatStatus onecat_fp16_absmax(const void* data, int64_t numel,
                                 float* dev_out_max, OnecatStream stream);
@@ -247,6 +254,14 @@ typedef struct OnecatGemmFp16M8PackedDesc {
   int32_t tile;
   int32_t warps;
   float alpha;
+  float beta;              // 0.0 = overwrite C; != 0.0 = accumulate into FP16 C
+  float clamp_limit;       // >0: Clamped-ReLU^2; <0: ReLU^2; 0: linear
+  int32_t a_row_stride;    // Row stride of A in FP16 elems (0 = contiguous k)
+  int32_t out_fp32;        // Non-zero: write FP32 output (single linear c)
+  const void* a1;          // Optional 2nd input [M, k1] for K-concat weight (NULL = single A)
+  int32_t k0;              // Columns of `a` (mult of 16; 0 when a1 == NULL)
+  int32_t k1;              // Columns of `a1` (mult of 16; 0 when a1 == NULL)
+  int32_t a1_row_stride;   // Row stride of `a1` in FP16 elems (0 = contiguous k1)
 } OnecatGemmFp16M8PackedDesc;
 
 OnecatStatus onecat_gemm_fp16_m8_packed(const OnecatGemmFp16M8PackedDesc* desc,
@@ -338,6 +353,9 @@ typedef struct OnecatGemmInt8Qpn8Desc {
 } OnecatGemmInt8Qpn8Desc;
 
 OnecatStatus onecat_gemm_int8_qpn8_sm70(const OnecatGemmInt8Qpn8Desc* desc,
+                                        OnecatStream stream);
+
+OnecatStatus onecat_gemm_int4_qpn4_sm70(const OnecatGemmInt8Qpn8Desc* desc,
                                         OnecatStream stream);
 
 typedef struct OnecatLmHeadQpnDesc {

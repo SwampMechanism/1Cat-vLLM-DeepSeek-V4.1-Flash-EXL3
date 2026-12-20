@@ -201,10 +201,21 @@ OnecatStatus onecat_spec_markov_step_local_argmax_bf16(
 OnecatStatus onecat_spec_markov_pick_global_argmax(
     const OnecatSpecMarkovDesc* desc, OnecatStream stream);
 
-// Single-launch 80-CTA persistent multi-step Markov transition + inline
-// 1-hop NVLink P2P-LL top-1 argmax (CUDA-Graph safe, lmem == 0).
+// Multi-step Markov + NVLink P2P-LL top-1. Supply 16 KiB zeroed workspace.
+// Default: split scan/reduce. ONECAT_PROPOSAL_{GROUPS,SHADOW,TILE4}: persistent
+// 80-CTA scan; use identical builds on all ranks. GROUPS emits the TP4 B1 K5
+// packet at byte 13312 on rank zero; SHADOW independently uses byte 12288.
 OnecatStatus onecat_spec_markov_multi_step_bf16(
     const OnecatSpecMarkovDesc* desc, OnecatStream stream);
+
+// Zero-CPU-sync greedy verify accept + coalesced draft-metadata packer
+// (`[tokens, positions, slots, anchors, markov_prev]`, 1-CTA, lmem == 0).
+OnecatStatus onecat_spec_greedy_pack_draft_meta(
+    const int32_t* verify_tokens, const int32_t* input_tokens,
+    const int32_t* positions, const int32_t* state_slots,
+    int32_t* out_draft_meta, int32_t actual_b, int32_t run_b,
+    int32_t verify_k, int32_t draft_block_size, int32_t max_draft_batch,
+    int32_t dummy_state_slot, int32_t noise_token_id, OnecatStream stream);
 
 // ============================================================================
 // GPU-Fused Penalties, Bitmask, Sparse Top-K & Speculative Rejection Sampling
@@ -306,6 +317,9 @@ typedef struct OnecatTpMergeSampleDesc {
 OnecatStatus onecat_tp_merge_topk_and_sample(
     const OnecatTpMergeSampleDesc* desc, OnecatStream stream);
 
+// Build capability, no GPU or communicator required.
+bool onecat_spec_markov_has_groups(void);
+
 typedef struct OnecatSpecRejectionTopkDesc {
   // Total verify rows = num_seqs * verify_k.
   // Either provide gathered_packed [tp_size, num_seqs * verify_k, 2*k + 2] OR separate arrays:
@@ -318,7 +332,7 @@ typedef struct OnecatSpecRejectionTopkDesc {
   // Draft tokens for sequence s, draft j in [0, verify_k - 1):
   //   draft_tokens[s * draft_row_stride + draft_col_offset + j]
   const int32_t* draft_tokens;         // [num_seqs * draft_row_stride]
-  const float* draft_probs;            // Optional [num_seqs, verify_k - 1] (NULL => one-hot q=1.0)
+  const float* draft_probs;            // Must be NULL. Use the sparse API for a non-point proposal.
 
   const float* temperatures;           // Optional [num_seqs] (NULL => 0.0 greedy)
   const float* top_ps;                 // Optional [num_seqs] (NULL => 1.0)

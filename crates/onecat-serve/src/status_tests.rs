@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use onecat_engine::{
-    EngineStats, PleWarmupSnapshot, ResidentKvSummary, RollingThroughput, SpecTelemetryStats,
-    StartupBreakdown,
+    EngineStats, PleWarmupSnapshot, ResidentKvSummary, SpecTelemetryStats, StartupBreakdown,
+    engine::RollingThroughput,
 };
 use serde_json::json;
 
@@ -345,6 +345,20 @@ fn startup_status_serializes_ple_warmup_pending_and_progress() {
 }
 
 #[test]
+fn kv_full_context_slots_round_each_sequence_up_to_whole_blocks() {
+    let stats = EngineStats {
+        kv_blocks_total: 5,
+        ..EngineStats::default()
+    };
+    let startup = StartupBreakdown::default();
+    let slots = |len| build_kv_status(&stats, &startup, 16, len, 8)["kv_full_ctx_slots"].clone();
+    assert_eq!(slots(16), 5);
+    assert_eq!(slots(17), 2);
+    assert_eq!(slots(32), 2);
+    assert_eq!(slots(33), 1);
+}
+
+#[test]
 fn rsi_0048_and_0049_status_kv_and_speculative_json_contract() {
     let startup = StartupBreakdown {
         kv_resident: ResidentKvSummary {
@@ -386,6 +400,7 @@ fn rsi_0048_and_0049_status_kv_and_speculative_json_contract() {
     assert_eq!(kv["kv_full_ctx_slots"], 3);
     assert_eq!(kv["usable_gdn_slots"], 16);
     assert_eq!(kv["prefix_gdn_slots"], 48);
+    assert_eq!(kv["prefix_state_slots"], 48);
     assert_eq!(kv["warm_prefix_streams"], 16);
     assert_eq!(kv["warm_prefix_limited_by"], "configured_max_conc");
 
@@ -617,4 +632,43 @@ fn rsi0075_moe_accel_path_and_metrics_agree_for_nvfp4_and_fallbacks() {
     assert!(prom.contains(
         "onecat_moe_accel_info{model=\"flash-next\",quant=\"nvfp4_group16\",policy=\"skinny_nvfp4_qpn2_hcx\",kernel=\"sm70_moe_fused_nvfp4\"} 1"
     ));
+}
+
+#[test]
+fn scheduler_status_exposes_sglang_policy_phase_and_itl_quantiles() {
+    let stats = EngineStats {
+        scheduler: onecat_engine::SchedulerMetricsSnapshot {
+            policy: "lpm",
+            phase: "decode_yield",
+            conservativeness: 1.5,
+            prefill_time_us: 250_000,
+            decode_time_us: 750_000,
+            prefill_time_share_pct: 25.0,
+            decode_time_share_pct: 75.0,
+            prefill_yields: 7,
+            preemptions_total: 1,
+            queue_wait_p50_ms: 4.2,
+            queue_wait_p95_ms: 19.5,
+            itl_p50_ms: 28.0,
+            itl_p95_ms: 110.0,
+            itl_p99_ms: 240.0,
+            itl_max_ms: 310.0,
+            itl_samples: 64,
+        },
+        ..EngineStats::default()
+    };
+    let cfg = onecat_engine::SchedulerPolicyConfig {
+        schedule_conservativeness: 1.5,
+        ..onecat_engine::SchedulerPolicyConfig::default()
+    };
+    let sched = super::build_scheduler_status(&stats, &cfg);
+    assert_eq!(sched["policy"], "lpm");
+    assert_eq!(sched["phase"], "decode_yield");
+    assert_eq!(sched["radix_eviction_policy"], "state_cost");
+    assert_eq!(sched["hybrid_checkpoints_level"], "fork_endpoint");
+    assert_eq!(sched["prefill_yields"], 7);
+    assert_eq!(sched["preemptions_total"], 1);
+    assert_eq!(sched["itl_samples"], 64);
+    assert!((sched["itl_p99_ms"].as_f64().unwrap() - 240.0).abs() < 1e-6);
+    assert!((sched["prefill_time_share_pct"].as_f64().unwrap() - 25.0).abs() < 1e-6);
 }

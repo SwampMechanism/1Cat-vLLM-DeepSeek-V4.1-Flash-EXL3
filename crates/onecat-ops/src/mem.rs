@@ -12,7 +12,7 @@ use onecat_sys::{DeviceBuffer, Event, OnecatStream, PinnedRing, check, ffi};
 
 pub use crate::host::{
     HostMutPtr, HostPtr, MmapReadOnly, decode_fp8_row_lut, fadvise_dontneed, fadvise_willneed,
-    prefetch_t0,
+    prefetch_t0, set_thread_numa_interleave_all,
 };
 
 // ============================================================================
@@ -548,6 +548,11 @@ pub fn stream_wait_event(stream: OnecatStream, event: &Event) -> Result<()> {
 pub fn event_record(event: &Event, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_event_record(event.raw(), stream) })?;
     Ok(())
+}
+
+#[inline]
+pub fn event_is_ready(event: &Event) -> Result<bool> {
+    Ok(event.is_ready()?)
 }
 
 /// Copies `len` elements from device pointer `src` into a newly allocated host `Vec<T>` and syncs `stream`.

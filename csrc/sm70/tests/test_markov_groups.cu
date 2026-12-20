@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// test_markov_groups: four reserved NVLink SM70s, GROUPS + SHADOW + TILE4.
+// test_markov_groups: four reserved NVLink SM70s, GROUPS (optional SHADOW/TILE4).
 // Only the public Markov entry point touches the P2P-LL mailboxes.
 #include "onecat/comm.h"
 #include "onecat/ops_spec_decode.h"
@@ -196,8 +196,12 @@ void verify(const std::vector<Rank>& gpu, int n) {
     const uint32_t* ws = out.scratch + kGuard;
     const bool observe = r == 0 && shape.rows == 1;
     const bool groups = observe && shape.bytes[r] >= kLarge;
+#if defined(ONECAT_PROPOSAL_SHADOW)
     const bool shadow =
         observe && shape.bytes[r] >= 4 * (kShadow + kShadowWords);
+#else
+    constexpr bool shadow = false;
+#endif
     if (groups) {
       check_record(n, "groups", ws + kGrouped, 0x57473136u, anchor, ref.groups);
     }

@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use onecat_ops::DeviceInfo;
 use onecat_plan::exl3::Exl3Stage;
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig};
 use onecat_weights::{
     EXL3_MUL1_LAYOUT, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES, ONECW_TENSOR_ALIGN,
     OnecwFile, OnecwHeader, OnecwManifest, OnecwTensorMeta, WeightArena, fnv1a_64,
@@ -44,8 +44,32 @@ pub fn resolve_execution_plan(
     hw: &[DeviceInfo],
     model: &ModelConfig,
 ) -> Result<SM70ExecutionPlan> {
+    resolve_execution_plan_with_scheduler(config, hw, model, SchedulerPolicyConfig::default())
+}
+
+/// One admission path for the read-only CLI, stage zero and every PP peer.
+pub fn resolve_execution_plan_with_scheduler(
+    config: &EngineConfig,
+    hw: &[DeviceInfo],
+    model: &ModelConfig,
+    scheduler: SchedulerPolicyConfig,
+) -> Result<SM70ExecutionPlan> {
+    scheduler.validate()?;
+    ensure!(
+        !scheduler.pd_role.is_disaggregated(),
+        "this colocated V100 build cannot transfer FP16 MLA slots over the release INT8 PD protocol"
+    );
+    let ordinary = || {
+        SM70ExecutionPlan::resolve_with_scheduler_config(
+            config,
+            hw,
+            model,
+            model.dcp_enabled,
+            scheduler,
+        )
+    };
     if config.pack_dir.as_os_str().is_empty() {
-        return SM70ExecutionPlan::resolve(config, hw, model);
+        return ordinary();
     }
     let Some(stage) = Exl3Stage::read(config, model, EXL3_MUL1_LAYOUT)? else {
         // A single-bank fixture, a lost stage_info or a mixed set of ranks must
@@ -66,8 +90,21 @@ pub fn resolve_execution_plan(
                 );
             }
         }
-        return SM70ExecutionPlan::resolve(config, hw, model);
+        // A config-only estimate may describe stock 1CatRT. A live rank in
+        // this build uses the 1214 FP16 window runner, not INT8+DCP. Never
+        // admit an ordinary V4.1 pack using the stock runner's larger capacity.
+        ensure!(
+            !Exl3Stage::supports(model),
+            "stock V4.1 INT8+DCP needs the upstream engine; this build requires a 1214 EXL3 stage"
+        );
+        return ordinary();
     };
+    if cfg!(feature = "pp-sparse-q") && config.mtp_steps > 0 {
+        ensure!(
+            onecat_ops::spec::markov_has_groups(),
+            "pp-sparse-q needs a matching SM70 library with ONECAT_PROPOSAL_GROUPS=ON"
+        );
+    }
 
     let mut arenas = [0; 4];
     let mut root = None;
@@ -95,7 +132,7 @@ pub fn resolve_execution_plan(
     } else {
         None
     };
-    stage.resolve(config, hw, model, arenas, draft)
+    stage.resolve_with_scheduler_config(config, hw, model, arenas, draft, scheduler)
 }
 
 fn open_rank(path: &Path, stage: Option<&Exl3Stage>) -> Result<OnecwFile> {

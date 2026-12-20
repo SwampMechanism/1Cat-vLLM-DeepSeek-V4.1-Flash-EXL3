@@ -116,6 +116,67 @@ fn dspark_requires_final_stage_arena_and_counts_staging_once() -> Result<()> {
 }
 
 #[test]
+fn pp2_auto_batch_preserves_scheduler_and_local_fp16_capacity() -> Result<()> {
+    let scheduler = SchedulerPolicyConfig {
+        schedule_policy: crate::SchedulePolicyKind::Fcfs,
+        prefix_state_vram_ratio: 0.25,
+        ..Default::default()
+    };
+    for stage in 0..2 {
+        let mut cfg = config(stage);
+        cfg.max_concurrency = 0;
+        cfg.max_context = 262_144;
+        cfg.mtp_steps = DRAFT_STEPS;
+        let draft = (stage == 1).then_some(DraftArena {
+            arena_bytes: 3 * GIB,
+            manifest_hashes: [1; 4],
+        });
+        let resolve = |policy| {
+            Exl3Stage(info(stage, 20)).resolve_with_scheduler_config(
+                &cfg,
+                &hardware(),
+                &model(),
+                [20 * GIB; 4],
+                draft.clone(),
+                policy,
+            )
+        };
+        let p = resolve(scheduler)?;
+        assert_eq!(p.scheduler, scheduler);
+        assert_eq!(p.max_concurrency, 4);
+        assert_eq!(p.max_context, cfg.max_context);
+        assert_eq!(p.vram.kv_capacity_tokens, 4 * cfg.max_context);
+        assert_eq!(p.vram.num_kv_blocks, 65_536 + 1 + 16);
+        let part = p.exl3_partition.as_ref().unwrap();
+        assert_eq!(part.staging_blocks, 16);
+        assert_eq!(
+            part.extra_window_slots.is_some(),
+            cfg!(feature = "pp-agent-cache")
+        );
+        assert_eq!(p.kv_codec, KvCodecKind::Fp16);
+        assert_eq!(p.kernels.kv_codec, "fp16");
+        assert_eq!(p.kernels.attention, "flash_v100_mla_sm70_window128_tp4");
+        assert_eq!(p.dcp_size, 1);
+        assert!(p.spec_dynamic && p.mtp_steps == 5 && p.enable_prefix_cache);
+        assert_eq!(MlaLayout::new(4, 512, true, p.kv_codec).checkpoints, 16);
+        let invalid = SchedulerPolicyConfig {
+            prefix_state_vram_ratio: 1.0,
+            ..scheduler
+        };
+        assert!(resolve(invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_quant_tag_cannot_replace_arena_evidence() {
+    let mut forged = model();
+    forged.quant_scheme = QuantScheme::Exl3Mul1;
+    let err = SM70ExecutionPlan::resolve(&config(0), &hardware(), &forged).unwrap_err();
+    assert!(err.to_string().contains("validated stage arenas"));
+}
+
+#[test]
 fn max_resident_arena_replaces_only_the_packed_weight_estimate() {
     let cfg = config(0);
     let source = model();
@@ -144,6 +205,8 @@ fn max_resident_arena_replaces_only_the_packed_weight_estimate() {
     stock.pp_size = 4;
     let ordinary = SM70ExecutionPlan::resolve(&stock, &hardware(), &source).unwrap();
     assert_eq!(ordinary.quant_scheme, QuantScheme::Mxfp4);
+    assert_eq!(ordinary.kv_codec, KvCodecKind::Int8PerTokenHead);
+    assert!(ordinary.exl3_partition.is_none());
     assert_eq!(ordinary.accel.moe.policy, MoeAccelPolicy::Mxfp4QpnOverlap);
 }
 
@@ -212,6 +275,14 @@ fn score_horizon_includes_only_locally_ranked_keys() {
 }
 
 #[test]
+fn padded_table_and_slot_cache_are_both_budgeted_monotonically() {
+    assert_eq!(device_table_bytes(4, 262_144), 2 * 4 * (16_384 + 1) * 4);
+    let boundary = ((32 << 20) / (512 * 4) - 1) * BLOCK;
+    assert_eq!(device_table_bytes(512, boundary), 64 << 20);
+    assert!(device_table_bytes(512, boundary + 1) > device_table_bytes(512, boundary));
+}
+
+#[test]
 fn candidates_only_on_layer_20_above_16k() {
     for cut in [19, 20] {
         for stage in 0..2 {
@@ -228,21 +299,31 @@ fn candidates_only_on_layer_20_above_16k() {
                     0
                 };
                 // Both acquire one column, but scores reuse existing scratch.
-                // Only the PP1 RoPE, table and persistent candidate list grow.
+                // Both padded tables grow. Only PP1 grows RoPE and candidates.
                 assert_eq!(
                     after.activation_workspace_bytes - before.activation_workspace_bytes,
-                    u64::from(stage == 1) * 512 + 4 + candidates as u64
+                    u64::from(stage == 1) * 512 + 2 * 4 + candidates as u64
                 );
             }
         }
     }
 }
 
+// Tight arena fixtures must exclude discretionary snapshots when deriving
+// the minimum workspace for a 20-layer stage from a roomy reference plan.
+fn base_budget(p: SM70ExecutionPlan) -> VramBudget {
+    let mut v = p.vram;
+    if let Some(extra) = p.exl3_partition.unwrap().extra_window_slots {
+        v.activation_workspace_bytes -= (extra * 20 * WINDOW_TOKENS * WINDOW_ROW_BYTES) as u64;
+    }
+    v
+}
+
 #[test]
 fn auto_context_accounts_for_candidate_discontinuity_and_dummy_page() {
     let mut cfg = config(1);
     cfg.max_context = 16384;
-    let v = plan(&cfg, 20, [22 * GIB; 4]).unwrap().vram;
+    let v = base_budget(plan(&cfg, 20, [22 * GIB; 4]).unwrap());
     // Round the artificial arena down to a pack boundary; 255 spare bytes
     // cannot buy an extra page. Include the padded device table stride.
     let base =
@@ -256,7 +337,17 @@ fn auto_context_accounts_for_candidate_discontinuity_and_dummy_page() {
     assert_eq!(expanded.max_context, 16400);
     assert_eq!(expanded.vram.num_kv_blocks, 1026);
     cfg.max_context = 16401;
-    assert!(plan(&cfg, 20, [base - extra; 4]).is_err());
+    let err = plan(&cfg, 20, [base - extra; 4]).unwrap_err().to_string();
+    assert!(err.contains("pre-load hard ceiling"));
+    assert!(!err.contains("--kv-codec int8"));
+    cfg.strict_plan = false;
+    let mut relaxed = plan(&cfg, 20, [base - extra; 4]).unwrap();
+    let cap = relaxed.vram.kv_capacity_tokens;
+    assert!(cap < cfg.max_context);
+    relaxed
+        .reconcile_context(&cfg, cap / cfg.block_size)
+        .unwrap();
+    assert_eq!(relaxed.max_context, cap);
 }
 
 #[test]
@@ -270,6 +361,13 @@ fn retry_uses_same_arena_and_worker_never_shrinks_receive_buffers() {
     cfg.pp_stage = 1;
     let p = plan(&cfg, 20, [22 * GIB; 4]).unwrap();
     assert_eq!(p.prefill_chunk, 4096);
+    // At this boundary PP1 could fit by shrinking its buffers, but doing so
+    // independently of PP0 would leave it unable to receive a full step.
+    let v = base_budget(p);
+    let tight = (v.usable_vram_bytes - v.activation_workspace_bytes) & !255;
+    assert!(plan(&cfg, 20, [tight; 4]).is_err());
+    cfg.prefill_chunk = 512;
+    assert!(plan(&cfg, 20, [tight; 4]).is_ok());
 }
 
 #[test]
@@ -298,6 +396,7 @@ fn tp4_window_and_history_are_independent_at_long_context() -> Result<()> {
                     [20 * GIB; 4],
                     draft,
                 )?;
+                assert_eq!(p.kv_codec, codec);
                 assert_eq!(p.vram.kv_block_bytes, page);
                 assert_eq!(p.vram.kv_capacity_tokens, (p.vram.num_kv_blocks - 17) * 16);
                 assert!(p.vram.num_kv_blocks >= context / 16 + 17);
@@ -319,6 +418,53 @@ fn tp4_window_and_history_are_independent_at_long_context() -> Result<()> {
     );
     assert_eq!(index_score_bytes(MLA_MAX_CONTEXT), 64 << 20);
     assert_eq!(index_score_bytes(0), 0);
+    Ok(())
+}
+
+#[test]
+fn agent_windows_charge_only_spare_bytes_and_recheck_live_rank() -> Result<()> {
+    let mut cfg = config(0);
+    cfg.max_context = 262_144;
+    cfg.max_concurrency = 4;
+    cfg.prefill_chunk = 1024;
+    cfg.mtp_steps = DRAFT_STEPS;
+    cfg.kv_codec = KvCodecKind::Fp16;
+    cfg.enable_prefix_cache = true;
+    let p = plan(&cfg, 20, [20 * GIB; 4])?;
+    assert_eq!(p.vram.num_kv_blocks, 65_536 + 17);
+    assert_eq!(p.vram.kv_capacity_tokens, 4 * 262_144);
+    let opt = p.exl3_partition.as_ref().unwrap().extra_window_slots;
+    assert_eq!(opt, cfg!(feature = "pp-agent-cache").then_some(240));
+    let mut v = p.vram;
+    let used = v.estimated_weights_bytes + v.activation_workspace_bytes + v.kv_cache_bytes;
+    let slot = 20 * 128 * 1024;
+    v.usable_vram_bytes = used + 2 * slot - 1;
+    assert_eq!(kv::reserve_agent_windows(&mut v, 20), 0);
+    v.usable_vram_bytes += 1;
+    assert_eq!(kv::reserve_agent_windows(&mut v, 20), 1);
+    assert_eq!(v.num_kv_blocks, 65_553);
+    let layout = MlaLayout::new(4, 1024, true, cfg.kv_codec);
+    let base = 20 * layout.window_layer_bytes() as u64 + v.kv_cache_bytes;
+    let fit = |extra, free| {
+        layout
+            .with_agent_windows(20, extra, free, v.kv_cache_bytes)
+            .checkpoints
+    };
+    assert_eq!(fit(240, 0), 16);
+    assert_eq!(fit(240, base + 2 * slot - 1), 16);
+    assert_eq!(fit(240, base + 2 * slot), 17);
+    assert_eq!(fit(5, u64::MAX), 21);
+    assert_eq!(fit(usize::MAX, u64::MAX), 256);
+    let off = MlaLayout::new(4, 1024, false, cfg.kv_codec);
+    assert_eq!(off.with_agent_windows(20, 240, u64::MAX, 0), off);
+    cfg.kv_codec = KvCodecKind::Nvfp4Planar;
+    assert_eq!(
+        plan(&cfg, 20, [20 * GIB; 4])?
+            .exl3_partition
+            .unwrap()
+            .extra_window_slots,
+        None
+    );
     Ok(())
 }
 

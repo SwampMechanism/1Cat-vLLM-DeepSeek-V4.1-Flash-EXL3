@@ -76,7 +76,7 @@ pub(super) fn common_multimodal_prefix_len(
 fn image_hash_at(images: &[VisionImageInput], pos: usize) -> Option<(u64, usize)> {
     images
         .iter()
-        .find(|img| pos >= img.token_offset && pos < img.token_offset + img.num_vision_tokens)
+        .find(|img| overlaps_chunk(img, pos, pos.saturating_add(1)))
         .map(|img| (img.effective_prefix_hash(), pos - img.token_offset))
 }
 
@@ -139,7 +139,7 @@ pub(super) fn collect_chunk_vision_inputs(
         }
         let mut step_token_positions = Vec::with_capacity(img.num_vision_tokens);
         for local_idx in 0..img.num_vision_tokens {
-            let prompt_pos = img.token_offset + local_idx;
+            let prompt_pos = img.token_offset.saturating_add(local_idx);
             if prompt_pos >= start && prompt_pos < end {
                 step_token_positions.push((seq_step_base + (prompt_pos - start)) as i32);
             } else {
@@ -157,6 +157,28 @@ pub(super) fn collect_chunk_vision_inputs(
 }
 
 impl ContinuousScheduler {
+    /// Raw L1 match, reserving just the terminal token. PD transfers the terminal
+    /// state separately; a rolling ACK must detect *any* canonical page adoption.
+    pub(super) fn raw_prompt_prefix_blocks(
+        &self,
+        prompt_tokens: &[i32],
+        images: &[VisionImageInput],
+        tenant: u64,
+    ) -> usize {
+        if images.is_empty() {
+            return self
+                .kv_pool
+                .match_prompt_prefix_blocks_for_lora(prompt_tokens, tenant);
+        }
+        let key = PrefixKey::from_tokens_with_images_for_lora(
+            &prompt_tokens[..prompt_tokens.len().saturating_sub(1)],
+            &image_spans(images),
+            self.kv_pool.block_size(),
+            tenant,
+        );
+        self.kv_pool.match_prefix_len(key.as_slice())
+    }
+
     /// Peeks contiguous L1 blocks, reserving the replay suffix. For PP rings even
     /// LPM tie-breaking must not credit KV beyond a restorable window.
     pub(super) fn peek_resident_hashes(
@@ -195,14 +217,13 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> usize {
-        if images.is_empty() && !self.pp_mla_windows {
-            let len = self.prefix_search_len(prompt_tokens.len());
+        if self.pp_mla_windows {
             return self
-                .kv_pool
-                .match_prompt_prefix_blocks_for_lora(&prompt_tokens[..len], tenant);
+                .peek_resident_hashes(prompt_tokens, images, tenant)
+                .len();
         }
-        self.peek_resident_hashes(prompt_tokens, images, tenant)
-            .len()
+        let len = self.prefix_search_len(prompt_tokens.len());
+        self.raw_prompt_prefix_blocks(&prompt_tokens[..len], images, tenant)
     }
 
     pub(super) fn detect_kv_split_boundaries(

@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::{
     EngineConfig, KvCodecKind, LayerKind, ModelConfig, ModelFamily, QuantScheme, SM70ExecutionPlan,
-    VramBudget,
+    SchedulerPolicyConfig, VramBudget,
 };
 
 const GIB: u64 = 1 << 30;
@@ -81,6 +81,9 @@ pub struct Exl3Partition {
     pub dspark: Option<DraftArena>,
     #[serde(default)]
     pub staging_blocks: usize,
+    /// Optional extra MLA snapshots per rank, charged after the full history pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_window_slots: Option<usize>,
 }
 
 /// Peak dense score columns for the local 1214 indexers. C2 sources see half
@@ -202,9 +205,9 @@ impl Exl3Stage {
         );
         ensure!(
             config.max_context <= MLA_MAX_CONTEXT
-                && (1..=256).contains(&config.max_concurrency)
+                && config.max_concurrency <= 256
                 && config.prefill_chunk <= 65535,
-            "1214 limits: context <= 1048576, batch 1..256, prefill <= 65535"
+            "1214 limits: context <= 1048576, batch auto or 1..256, prefill <= 65535"
         );
         Ok(Self(info))
     }
@@ -256,6 +259,26 @@ impl Exl3Stage {
         arenas: [u64; 4],
         dspark: Option<DraftArena>,
     ) -> Result<SM70ExecutionPlan> {
+        self.resolve_with_scheduler_config(
+            config,
+            hw,
+            model,
+            arenas,
+            dspark,
+            SchedulerPolicyConfig::default(),
+        )
+    }
+
+    /// Like `resolve`, preserving the caller's scheduler and prefix-cache policy.
+    pub fn resolve_with_scheduler_config(
+        self,
+        config: &EngineConfig,
+        hw: &[DeviceInfo],
+        model: &ModelConfig,
+        arenas: [u64; 4],
+        dspark: Option<DraftArena>,
+        scheduler: SchedulerPolicyConfig,
+    ) -> Result<SM70ExecutionPlan> {
         let stage = Self::validate(self.0, config, model)?;
         ensure!(
             dspark.is_some() == (stage.index() == 1 && config.mtp_steps > 0),
@@ -285,25 +308,30 @@ impl Exl3Stage {
         let mut packed = model.clone();
         packed.quant_scheme = QuantScheme::Exl3Mul1;
         packed.max_position_embeddings = budget.native_context as usize;
-        let mut plan = SM70ExecutionPlan::resolve_inner(config, hw, &packed, false, Some(budget))?;
+        let mut plan =
+            SM70ExecutionPlan::resolve_inner(config, hw, &packed, false, scheduler, Some(budget))?;
         ensure!(
             plan.nvlink_full_mesh,
             "striped MLA history requires a full TP4 NVLink mesh"
         );
-        plan.kernels.attention = "flash_v100_mla_sm70_window128_tp4".to_string();
-        if config.kv_codec == KvCodecKind::Nvfp4Planar {
-            plan.kernels.kv_codec = "mla_fp16_window_fp4_e4m3_e8m0_history".to_string();
-        }
         ensure!(
             plan.mtp_steps == config.mtp_steps,
             "DSpark5 unexpectedly disabled during EXL3 planning"
         );
+        let full_pool = config.max_context.div_ceil(plan.block_size) * plan.max_concurrency;
+        let extra_window_slots = (cfg!(feature = "pp-agent-cache")
+            && plan.enable_prefix_cache
+            && config.max_context > 0
+            && plan.vram.kv_capacity_tokens / plan.block_size >= full_pool
+            && plan.kv_codec == KvCodecKind::Fp16)
+            .then(|| kv::reserve_agent_windows(&mut plan.vram, budget.end - budget.start));
         plan.exl3_partition = Some(Exl3Partition {
             split: stage.0.pp_partition[0],
             ep: stage.is_ep(),
             widths_fnv64: stage.0.widths_fnv64,
             dspark,
-            staging_blocks: staging_blocks(config.max_concurrency, plan.mtp_steps),
+            staging_blocks: staging_blocks(plan.max_concurrency, plan.mtp_steps),
+            extra_window_slots,
         });
         Ok(plan)
     }
@@ -320,6 +348,14 @@ pub(crate) struct StageBudget {
     native_context: u64,
 }
 
+// StepDeviceStaging allocates a full padded table and, when it fits, a
+// second per-state-slot copy. Use a monotone upper bound at the 32 MiB
+// cutoff: automatic context sizing binary-searches this function.
+fn device_table_bytes(rows: u64, context: u64) -> u64 {
+    let active = rows * (context.div_ceil(BLOCK) + 1) * 4;
+    active + active.min(32 << 20)
+}
+
 impl StageBudget {
     pub(crate) fn description(self) -> String {
         format!(
@@ -332,29 +368,13 @@ impl StageBudget {
         )
     }
 
-    pub(crate) fn check_context(self, config: &EngineConfig, vram: &VramBudget) -> Result<()> {
-        ensure!(
-            vram.kv_capacity_tokens >= BLOCK as usize,
-            "{}: no usable KV after reserving DSpark staging",
-            self.description()
-        );
-        ensure!(
-            !config.strict_plan || config.max_context <= vram.kv_capacity_tokens,
-            "{}: requested max_context={} exceeds planned KV capacity of {} tokens",
-            self.description(),
-            config.max_context,
-            vram.kv_capacity_tokens
-        );
-        Ok(())
-    }
-
     fn context_scratch(self, context: u64, rows: u64, tokens: u64) -> u64 {
         let layers = self.start..self.end;
         let (win, comp) = rope_rows(self.start == 0, context as usize, tokens as usize);
         let rope = (win + comp) as u64 * 64 * 4;
         // Scores live only between Q projection and attention on the compute
         // stream. The <=64 MiB tile fits the existing >=160 MiB workspace.
-        let block_table = rows * (context.div_ceil(BLOCK) + 1) * 4;
+        let block_table = device_table_bytes(rows, context);
         // Layer 20 selects 2048 candidate blocks per step token, not per
         // compressed column, query chunk row, KV page or downstream layer.
         let candidates = if layers.contains(&20) && context > 16384 {

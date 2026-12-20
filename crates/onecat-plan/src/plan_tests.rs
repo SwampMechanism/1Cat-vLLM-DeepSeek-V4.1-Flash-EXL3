@@ -376,7 +376,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
     assert_eq!(p_q4.kernels.moe, "sm70_moe_fused_fp8_block");
     assert_eq!(p_q4.mtp_steps, 4);
 
-    // TP4 x PP4 DeepSeek-V4.1 MXFP4
+    // TP4 x PP4 DeepSeek-V4.1 MXFP4 (INT8 Group-64 KV + DCP=4 + Window Ring + Layer-20 Pruning)
     let cfg_pp4 = EngineConfig {
         tp_size: 4,
         pp_size: 4,
@@ -386,7 +386,8 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
     let p_v41 = SM70ExecutionPlan::resolve(&cfg_pp4, &hw4, &deepseek_v41_cfg()).unwrap();
     assert_eq!(p_v41.tp_size, 4);
     assert_eq!(p_v41.pp_size, 4);
-    assert_eq!(p_v41.kernels.attention, "flash_v100_mla_sm70");
+    assert_eq!(p_v41.dcp_size, 4);
+    assert_eq!(p_v41.kernels.attention, "flash_v100_mla_dcp_int8_sm70");
     assert_eq!(p_v41.kernels.moe, "sm70_moe_fused_mxfp4");
     assert_eq!(p_v41.mtp_steps, 5);
     assert!(p_v41.vram.num_kv_blocks >= 16);
@@ -421,13 +422,11 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     bad_ecc[1].ecc_uncorrected = 1;
     assert!(SM70ExecutionPlan::resolve(&cfg, &bad_ecc, &model).is_err());
 
-    // 4. Missing NVLink mesh rejected under strict_plan=true, falls back to NCCL when false.
+    // 4. Missing NVLink mesh on SM70 succeeds under strict_plan=true via PCIe LL comm.
     let no_nvl = vec![make_v100(0, 0, 1530, 0), make_v100(1, 0, 1530, 0)];
-    assert!(SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).is_err());
-    cfg.strict_plan = false;
-    let p_nccl = SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).unwrap();
-    assert!(!p_nccl.nvlink_full_mesh);
-    assert_eq!(p_nccl.kernels.comm, "nccl_allreduce_fallback");
+    let p_pcie = SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).unwrap();
+    assert!(!p_pcie.nvlink_full_mesh);
+    assert_eq!(p_pcie.kernels.comm, "pcie_ll_sm70");
 
     // 5. Invalid config parameters & VRAM exhaustion rejected.
     let hw4 = full_mesh_v100s(4);

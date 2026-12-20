@@ -3,7 +3,7 @@
 //! scheduling resumes after the drain. Only the submitted cursor (kv_len) may run ahead.
 
 use anyhow::{Result, ensure};
-use onecat_kv::{CheckpointTier, PrefixKey};
+use onecat_kv::CheckpointTier;
 use onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
 
 use super::{ActiveSequence, ContinuousScheduler, ScheduledStep, vision_prefix};
@@ -27,24 +27,13 @@ impl ContinuousScheduler {
             .kv_pool
             .sequence_last_block_hash(seq.req.id)
             .map_or(0, |(n, _)| n);
-        // A text-only lookup would miss resident pages after the first image.
-        // Compare the same image/tenant keys ACK will publish, without applying
-        // the window/DSpark replay cap. Pure text keeps its streaming lookup.
-        let resident = if seq.req.vision_images.is_empty() {
-            self.kv_pool
-                .match_prompt_prefix_blocks(&seq.req.prompt_tokens)
-        } else {
-            let Some(tokens) = seq.req.prompt_tokens.get(..end) else {
-                return false;
-            };
-            let key = PrefixKey::from_tokens_with_images_for_lora(
-                tokens,
-                &vision_prefix::image_spans(&seq.req.vision_images),
-                self.kv_pool.block_size(),
-                seq.req.lora_hash(),
-            );
-            self.kv_pool.match_prefix_len(key.as_slice())
+        // Include one suffix token so the raw lookup sees every block through
+        // `end`, including pages after the first image, without the replay cap.
+        let Some(tokens) = seq.req.prompt_tokens.get(..=end) else {
+            return false;
         };
+        let resident =
+            self.raw_prompt_prefix_blocks(tokens, &seq.req.vision_images, seq.req.lora_hash());
         self.hybrid_cache.is_some()
             && self.kv_pool.prefix_cache_enabled()
             && *id == seq.req.id
@@ -58,10 +47,60 @@ impl ContinuousScheduler {
         self.pp_successor_tokens(current).is_some()
     }
 
-    fn pp_successor_tokens(&self, current: &ScheduledStep) -> Option<usize> {
-        let ([seq], [meta]) = (self.running.as_slice(), current.seqs.as_slice()) else {
+    /// Called before any early retirement. A mixed pair is different from a
+    /// four-frame turn between cold prompts: only one decoder, no live FIFO,
+    /// and only for medium prompts where blocking the second stage on every
+    /// physical frame materially increases TTFT. Never re-cut the prompt.
+    pub(crate) fn pp_prompt_frame_limit(&self) -> usize {
+        if self.running.len() == 1 {
+            return usize::MAX;
+        }
+        if !cfg!(feature = "pp-cold-pipe")
+            || !self.isolated_pp_prefill()
+            || self
+                .running
+                .iter()
+                .any(|s| s.req.cancel.is_cancelled() || s.req.tx.is_closed())
+        {
+            return 1;
+        }
+        let mut prompts = self.running.iter().filter(|s| s.is_prefilling());
+        let Some(first) = prompts.next() else {
+            return 1;
+        };
+        let count = 1 + prompts.count();
+        if count == self.running.len() {
+            return 4;
+        }
+        if cfg!(feature = "pp-mixed-pair")
+            && self.running.len() == 2
+            && self.prefill_chunk == 1024
+            && (4096..=20480).contains(&first.req.prompt_tokens.len())
+            && first.req.vision_images.is_empty()
+            && self.decoders_fit()
+        {
+            return 2;
+        }
+        1
+    }
+
+    fn pp_successor_tokens(&self, current: &ScheduledStep) -> Option<(usize, usize)> {
+        let [meta] = current.seqs.as_slice() else {
             return None;
         };
+        let owner = self.running.iter().position(|s| s.req.id == meta.seq_id)?;
+        let seq = &self.running[owner];
+        if !seq.is_prefilling()
+            || self.pp_prompt_frame_limit() == 1
+            || self.running.iter().any(|s| {
+                s.req.id != meta.seq_id
+                    && s.is_prefilling()
+                    && s.req.prompt_tokens.len().saturating_sub(s.prompt_processed)
+                        <= self.prefill_chunk
+            })
+        {
+            return None;
+        }
         let eligible = self.pp_mla_windows
             && self.mtp_steps == 0 // PP speculation belongs to the coordinator, not scheduler MTP
             && (self.hybrid_cache.is_some() || !self.allow_prefix_reuse)
@@ -94,7 +133,7 @@ impl ContinuousScheduler {
         // Test the real scheduler cut (including C2 alignment and replay), not
         // the nominal budget. Never invent an extra cut to fit the draft window.
         let left = seq.req.prompt_tokens.len().checked_sub(seq.kv_len)?;
-        let chunk = self.choose_prefill_chunk(0, seq.kv_len, left, self.prefill_chunk);
+        let chunk = self.choose_prefill_chunk(owner, seq.kv_len, left, self.prefill_chunk);
         if chunk == 0 || left - chunk < DSPARK_CONTEXT_WINDOW {
             return None;
         }
@@ -123,7 +162,7 @@ impl ContinuousScheduler {
             return None;
         }
         self.pp_can_retire_early(seq, current, seq.kv_len)
-            .then_some(chunk)
+            .then_some((owner, chunk))
     }
 
     /// The caller must retire `current` before asking for another lookahead.
@@ -132,9 +171,9 @@ impl ContinuousScheduler {
         &mut self,
         current: &ScheduledStep,
     ) -> Option<ScheduledStep> {
-        let budget = self.pp_successor_tokens(current)?;
-        let start = self.running.first()?.kv_len;
-        self.build_prefill_from(budget, Some(start))
+        let (owner, budget) = self.pp_successor_tokens(current)?;
+        let start = self.running.get(owner)?.kv_len;
+        self.build_prefill_from(budget, Some((owner, start)))
     }
 
     /// Retire the older prompt-only frame after its FIFO ACK. No sampling or
@@ -145,12 +184,16 @@ impl ContinuousScheduler {
         current: &ScheduledStep,
         next: &ScheduledStep,
     ) -> Result<usize> {
-        let ([seq], [prev], [succ]) = (
-            self.running.as_slice(),
-            current.seqs.as_slice(),
-            next.seqs.as_slice(),
-        ) else {
+        let ([prev], [succ]) = (current.seqs.as_slice(), next.seqs.as_slice()) else {
             anyhow::bail!("PP lookahead lost its single sequence");
+        };
+        let Some((owner, seq)) = self
+            .running
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.req.id == prev.seq_id)
+        else {
+            anyhow::bail!("PP lookahead lost the reservation owner");
         };
         let end = seq.prompt_processed + prev.chunk_tokens;
         ensure!(
@@ -187,7 +230,7 @@ impl ContinuousScheduler {
             );
             self.commit_pending_gdn_saves(&current.pending_gdn_saves);
         }
-        self.running[0].prompt_processed = end;
+        self.running[owner].prompt_processed = end;
         Ok(prev.chunk_tokens)
     }
 }

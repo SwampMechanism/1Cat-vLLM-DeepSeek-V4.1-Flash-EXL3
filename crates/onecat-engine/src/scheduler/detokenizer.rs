@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — O(1) Sliding-Window Incremental Detokenizer & Deferred SSE Emission.
 
+use std::time::Instant;
+#[cfg(test)]
 use tokenizers::Tokenizer;
+
 use tokio::sync::mpsc;
 
-use crate::request::{FinishReason, TokenLogprobInfo, TokenOutput};
+use crate::request::{FinishReason, RequestTelemetry, TokenLogprobInfo, TokenOutput};
+use crate::tokenizer::TokenizerDecode;
 
 /// Per-sequence incremental detokenizer state & SSE channel sender.
 ///
@@ -30,15 +34,27 @@ pub(crate) struct SeqDetokState {
     pub(super) cached_tokens: usize,
     pub(super) stop_strings: Vec<String>,
     pub(super) tx: mpsc::UnboundedSender<TokenOutput>,
+    pub(super) queued_at: Instant,
+    pub(super) scheduled_at: Instant,
+    pub(super) first_token_at: Option<Instant>,
+    pub(super) spec_steps: usize,
+    pub(super) draft_tokens: usize,
+    pub(super) accepted_draft_tokens: usize,
 }
 
 impl SeqDetokState {
+    pub(super) fn mask_prefix(&self, provider: &dyn crate::request::TokenMaskProvider) -> &str {
+        provider.set_pending_tokens(&self.generated_u32[self.read_offset..]);
+        &self.decoded_text
+    }
+
     pub(super) fn new(
         prompt_len: usize,
         cached_tokens: usize,
         stop_strings: Vec<String>,
         tx: mpsc::UnboundedSender<TokenOutput>,
     ) -> Self {
+        let now = Instant::now();
         Self {
             generated_u32: Vec::new(),
             prefix_offset: 0,
@@ -51,7 +67,25 @@ impl SeqDetokState {
             cached_tokens,
             stop_strings,
             tx,
+            queued_at: now,
+            scheduled_at: now,
+            first_token_at: None,
+            spec_steps: 0,
+            draft_tokens: 0,
+            accepted_draft_tokens: 0,
         }
+    }
+
+    pub(super) fn with_queued_at(mut self, queued_at: Instant) -> Self {
+        self.queued_at = queued_at;
+        self
+    }
+
+    #[inline]
+    pub(super) fn record_spec_round(&mut self, proposed: usize, accepted: usize) {
+        self.spec_steps += 1;
+        self.draft_tokens += proposed;
+        self.accepted_draft_tokens += accepted;
     }
 }
 
@@ -70,11 +104,14 @@ pub struct DeferredToken {
 /// parsers (`ReasoningStreamParser`, `ToolCallParser`) even when the model's tokenizer marks
 /// them `special: true` (e.g. Qwen4 `<think>` / `</think>` / `<tool_call>`, Gemma 4
 /// `<|channel>` / `<channel|>` / `<|tool_call>` / `<tool_call|>` / `<|"|>`).
-fn preserved_structural_tag(tokenizer: &Tokenizer, tok: i32) -> Option<String> {
+fn preserved_structural_tag<T: TokenizerDecode + ?Sized>(
+    tokenizer: &T,
+    tok: i32,
+) -> Option<String> {
     if tok < 0 {
         return None;
     }
-    let piece = tokenizer.id_to_token(tok as u32)?;
+    let piece = tokenizer.id_to_token_str(tok as u32)?;
     match piece.as_str() {
         "<think>"
         | "</think>"
@@ -95,7 +132,15 @@ fn preserved_structural_tag(tokenizer: &Tokenizer, tok: i32) -> Option<String> {
         | "<channel|>"
         | "<|tool_call>"
         | "<tool_call|>"
-        | "<|\"|>" => Some(piece),
+        | "<|\"|>"
+        | "[THINK]"
+        | "[/THINK]"
+        | "[TOOL_CALLS]"
+        | "[ARGS]"
+        | "[CALL_ID]"
+        | "<|start|>"
+        | "<|message|>"
+        | "<|eom|>" => Some(piece),
         _ => None,
     }
 }
@@ -140,28 +185,47 @@ fn parse_byte_fallback_piece(piece: &str) -> Option<u8> {
     }
 }
 
-/// Recovers the raw pre-UTF8 bytes for a single non-special token across ByteLevel BPE,
-/// SentencePiece ByteFallback (`<0xHH>`), and plain UTF-8 vocabularies.
-fn token_raw_bytes(tokenizer: &Tokenizer, id: u32) -> Vec<u8> {
-    let dec_skip = tokenizer.decode(&[id], true).unwrap_or_default();
-    let dec_raw = tokenizer.decode(&[id], false).unwrap_or_default();
-    if dec_skip.is_empty() && !dec_raw.is_empty() {
-        return Vec::new();
+/// Decodes a single token ID into `(raw_label, raw_content_bytes)`:
+/// - Special tokens (`decode(skip_special=true)` empty while `decode(skip_special=false)`
+///   non-empty, such as `<|im_end|>`) return `(dec_raw, None)` so callers can clearly distinguish
+///   special stop/EOS IDs (OpenAI Chat `bytes: null`) from visible text tokens.
+/// - Visible tokens (including split UTF-8 ByteLevel BPE fragments, SentencePiece `<0xHH>`
+///   ByteFallback tokens, combining marks, and literal `U+FFFD`) return `(dec_raw, Some(bytes))`
+///   containing the exact pre-UTF-8 byte sequence.
+pub fn decode_token_with_raw_bytes<T: TokenizerDecode + ?Sized>(
+    tokenizer: &T,
+    id: u32,
+) -> (String, Option<Vec<u8>>) {
+    if let Some(exact) = tokenizer.decode_token_raw(id) {
+        return exact;
     }
-    let Some(piece) = tokenizer.id_to_token(id) else {
-        return dec_skip.into_bytes();
+    let dec_skip = tokenizer.decode_ids(&[id], true).unwrap_or_default();
+    let dec_raw = tokenizer.decode_ids(&[id], false).unwrap_or_default();
+    if dec_skip.is_empty() && !dec_raw.is_empty() {
+        return (dec_raw, None);
+    }
+    let Some(piece) = tokenizer.id_to_token_str(id) else {
+        return (dec_raw, Some(dec_skip.into_bytes()));
     };
     if let Some(byte) = parse_byte_fallback_piece(&piece)
         && dec_skip != piece
     {
-        return vec![byte];
+        return (dec_raw, Some(vec![byte]));
     }
     if let Some(bytes) = decode_gpt2_byte_level_piece(&piece)
         && dec_skip == String::from_utf8_lossy(&bytes)
     {
-        return bytes;
+        return (dec_raw, Some(bytes));
     }
-    dec_skip.into_bytes()
+    (dec_raw, Some(dec_skip.into_bytes()))
+}
+
+/// Recovers the raw pre-UTF8 bytes for a single non-special token across ByteLevel BPE,
+/// SentencePiece ByteFallback (`<0xHH>`), and plain UTF-8 vocabularies.
+fn token_raw_bytes<T: TokenizerDecode + ?Sized>(tokenizer: &T, id: u32) -> Vec<u8> {
+    decode_token_with_raw_bytes(tokenizer, id)
+        .1
+        .unwrap_or_default()
 }
 
 /// Splits `bytes` into `(complete_prefix, trailing_incomplete_len)`:
@@ -202,7 +266,10 @@ fn split_complete_utf8_prefix(bytes: &[u8]) -> (String, usize) {
     (out, 0)
 }
 
-fn decode_complete_utf8_prefix(ids: &[u32], tokenizer: &Tokenizer) -> (String, usize) {
+fn decode_complete_utf8_prefix<T: TokenizerDecode + ?Sized>(
+    ids: &[u32],
+    tokenizer: &T,
+) -> (String, usize) {
     let mut bytes = Vec::new();
     for &id in ids {
         bytes.extend_from_slice(&token_raw_bytes(tokenizer, id));
@@ -270,10 +337,10 @@ fn max_partial_stop_overlap(text: &str, stop_strings: &[String]) -> usize {
 /// Detokenizes one [`DeferredToken`] using an O(1) bounded sliding window and emits it to the
 /// sequence's SSE channel. Returns `true` if the sequence is now finished (either via
 /// `item.finish_reason` or via a `stop_strings` match).
-pub(super) fn emit_deferred_token(
+pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
     detok: &mut SeqDetokState,
     item: &DeferredToken,
-    tokenizer: &Tokenizer,
+    tokenizer: &T,
 ) -> bool {
     let prev_len = detok.generated_u32.len();
     let next_tok = item.token_id;
@@ -311,7 +378,7 @@ pub(super) fn emit_deferred_token(
     } else {
         // Bounded sliding-window decode: O(1) per token instead of decoding 0..L every step.
         let window_text = tokenizer
-            .decode(&detok.generated_u32[detok.prefix_offset..], true)
+            .decode_ids(&detok.generated_u32[detok.prefix_offset..], true)
             .unwrap_or_default();
 
         let raw_delta = if window_text.starts_with(&detok.prefix_text) {
@@ -337,7 +404,7 @@ pub(super) fn emit_deferred_token(
                     detok.prefix_offset = detok.read_offset;
                     detok.read_offset = cur_len;
                     detok.prefix_text = tokenizer
-                        .decode(
+                        .decode_ids(
                             &detok.generated_u32[detok.prefix_offset..detok.read_offset],
                             true,
                         )
@@ -353,7 +420,7 @@ pub(super) fn emit_deferred_token(
         } else {
             // Defensive fallback if an exotic tokenizer normalizes across the window anchor.
             let full_decoded = tokenizer
-                .decode(&detok.generated_u32, true)
+                .decode_ids(&detok.generated_u32, true)
                 .unwrap_or_default();
             let cur_len = detok.generated_u32.len();
             if full_decoded.len() >= detok.raw_decoded_len
@@ -377,7 +444,7 @@ pub(super) fn emit_deferred_token(
                     detok.prefix_offset = cur_len.saturating_sub(2);
                     detok.read_offset = cur_len;
                     detok.prefix_text = tokenizer
-                        .decode(
+                        .decode_ids(
                             &detok.generated_u32[detok.prefix_offset..detok.read_offset],
                             true,
                         )
@@ -429,6 +496,28 @@ pub(super) fn emit_deferred_token(
         }
     };
 
+    let now = Instant::now();
+    let first = *detok.first_token_at.get_or_insert(now);
+    let telemetry = finish_reason.is_some().then(|| {
+        let sched = detok.scheduled_at.max(detok.queued_at);
+        let first = first.max(sched);
+        let last = now.max(first);
+        Box::new(RequestTelemetry {
+            queue_s: sched
+                .saturating_duration_since(detok.queued_at)
+                .as_secs_f64(),
+            prefill_s: first.saturating_duration_since(sched).as_secs_f64(),
+            decode_s: last.saturating_duration_since(first).as_secs_f64(),
+            inference_s: last.saturating_duration_since(sched).as_secs_f64(),
+            ttft_s: first
+                .saturating_duration_since(detok.queued_at)
+                .as_secs_f64(),
+            num_spec_steps: detok.spec_steps,
+            num_draft_tokens: detok.draft_tokens,
+            num_accepted_draft_tokens: detok.accepted_draft_tokens,
+        })
+    });
+
     let _ = detok.tx.send(TokenOutput {
         token_id: next_tok,
         text_delta: delta,
@@ -438,6 +527,7 @@ pub(super) fn emit_deferred_token(
         completion_tokens: item.completion_tokens,
         logprob_info: item.logprob_info.clone(),
         matched_stop,
+        telemetry,
     });
 
     finish_reason.is_some()

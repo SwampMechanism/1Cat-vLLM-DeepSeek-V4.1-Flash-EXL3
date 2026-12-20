@@ -17,6 +17,9 @@
 namespace onecat::sm70::moe_detail {
 
 static __device__ __forceinline__ half2 qpn_e8m0_to_half2(uint8_t b) {
+  if (b == 255u) {
+    return __half2half2(__ushort_as_half(0x7E00u));
+  }
   const unsigned bits =
       (b == 0u) ? (1u << 22) : (static_cast<unsigned>(b) << 23);
   return __float2half2_rn(__uint_as_float(bits));
@@ -51,8 +54,8 @@ OnecatStatus launch_moe_count_experts(const int32_t* expert_ids,
 
 OnecatStatus launch_moe_scatter_slots(const int32_t* expert_ids,
                                       int32_t* cursors, int32_t* perm,
-                                      int total_slots, int num_experts,
-                                      cudaStream_t cu_stream);
+                                      int32_t* inv_perm, int total_slots,
+                                      int num_experts, cudaStream_t cu_stream);
 
 OnecatStatus launch_moe_qpn_decode_fused(
     const half* hidden, const uint8_t* w13_qcodes, const uint8_t* w13_qscales,
@@ -73,5 +76,10 @@ OnecatStatus launch_moe_qpn_w13_k5120(
     half* act_buf, const int32_t* perm, const int32_t* gids,
     const int32_t* goff, int I, int top_k, int ngroups_max, float swiglu_limit,
     cudaStream_t cu_stream);
+
+OnecatStatus launch_v41_router_hmma_scores(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float2* out_pairs, int32_t num_tokens, int32_t num_experts,
+    int32_t hidden_size, cudaStream_t cu_stream);
 
 }  // namespace onecat::sm70::moe_detail

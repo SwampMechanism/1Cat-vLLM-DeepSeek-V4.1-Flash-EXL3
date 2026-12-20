@@ -178,6 +178,345 @@ impl StepDeviceStaging {
         Ok(())
     }
 
+    // Watermarks belong to device rows, not pinned banks. Only an unpadded B1
+    // decode can shorten its transfer; the graph's row stride never changes.
+    pub(super) fn decode_table_span(
+        last: &mut [usize],
+        actual: usize,
+        bucket: usize,
+        src: usize,
+        cap: usize,
+    ) -> usize {
+        if bucket == 1 && actual == 1 && src > 0 {
+            return std::mem::replace(&mut last[0], src).max(src).min(cap);
+        }
+        last[..actual].fill(src);
+        last[actual..bucket].fill(1);
+        cap
+    }
+
+    /// Stages only the minimal changed range `[start..start+len)` of row `s` into
+    /// `h_pad_block_table` against the host shadow of `d_block_table`, reducing steady-state
+    /// 128K-1M verify H2D traffic from 32-256 KiB/seq down to 0-8 bytes!
+    pub(super) fn stage_sparse_bt_row(&mut self, s: usize, src: &[i32], dst_stride: usize) {
+        self.row_upload_target_slot[s] = -1;
+        self.row_d2d_slot[s] = -1;
+        self.row_cached_slot[s] = -1;
+        let d0 = s * dst_stride;
+        let (start, len) = Self::stage_sparse_prefix(
+            &mut self.h_pad_block_table[d0..d0 + dst_stride],
+            &mut self.bt_shadow[s],
+            self.bt_shadow_valid[s],
+            &mut self.last_row_bt_len[s],
+            src,
+        );
+        self.row_upload_starts[s] = start;
+        self.row_upload_lens[s] = len;
+        self.bt_shadow_valid[s] = true;
+    }
+
+    pub(super) fn stage_sparse_prefix(
+        host: &mut [i32],
+        shadow: &mut Vec<i32>,
+        valid: bool,
+        last_len: &mut usize,
+        src_valid: &[i32],
+    ) -> (usize, usize) {
+        let copy_len = src_valid.len();
+        let upload_len = std::mem::replace(last_len, copy_len)
+            .max(copy_len)
+            .min(host.len());
+        if valid {
+            if shadow.len() == copy_len && shadow.as_slice() == src_valid && upload_len <= copy_len
+            {
+                return (0, 0);
+            }
+            if shadow.len() < copy_len
+                && upload_len <= copy_len
+                && shadow.as_slice() == &src_valid[..shadow.len()]
+            {
+                let beg = shadow.len();
+                host[beg..copy_len].copy_from_slice(&src_valid[beg..copy_len]);
+                shadow.extend_from_slice(&src_valid[beg..copy_len]);
+                return (beg, copy_len - beg);
+            }
+            let total = upload_len.max(shadow.len()).min(host.len());
+            let mut first = total;
+            for i in 0..total {
+                let tv = if i < copy_len { src_valid[i] } else { -1 };
+                let ov = if i < shadow.len() { shadow[i] } else { -1 };
+                if tv != ov {
+                    first = i;
+                    break;
+                }
+            }
+            let mut last = total;
+            if first == total {
+                first = 0;
+                last = 0;
+            } else {
+                while last > first {
+                    let i = last - 1;
+                    let tv = if i < copy_len { src_valid[i] } else { -1 };
+                    let ov = if i < shadow.len() { shadow[i] } else { -1 };
+                    if tv != ov {
+                        break;
+                    }
+                    last -= 1;
+                }
+                let c_end = last.min(copy_len);
+                if first < c_end {
+                    host[first..c_end].copy_from_slice(&src_valid[first..c_end]);
+                }
+                if c_end < last {
+                    host[c_end..last].fill(-1);
+                }
+            }
+            shadow.clear();
+            shadow.extend_from_slice(src_valid);
+            return (first, last - first);
+        }
+        host[..copy_len].copy_from_slice(src_valid);
+        host[copy_len..upload_len].fill(-1);
+        shadow.clear();
+        shadow.extend_from_slice(src_valid);
+        (0, upload_len)
+    }
+
+    // A slot can reside in multiple rows across micro-batches. Compare the
+    // actual pages, not just the stable slot ID or length. Invalidate even
+    // inactive rows on every change, including a shrink with no H2D payload.
+    pub(super) fn slot_replay_hits(
+        cached: &mut [i32],
+        row: usize,
+        slot: i32,
+        prev_row_len: usize,
+        shadow: Option<&[i32]>,
+        src: &[i32],
+    ) -> (bool, bool) {
+        let unchanged = shadow == Some(src);
+        if !unchanged {
+            for resident in cached.iter_mut() {
+                if *resident == slot {
+                    *resident = -1;
+                }
+            }
+        }
+        let same_row = unchanged && cached[row] == slot && prev_row_len == src.len();
+        cached[row] = slot;
+        (unchanged, same_row)
+    }
+
+    /// Stages only the minimal changed range of sequence `slot` against `slot_bt_shadow[slot]`
+    /// into `d_slot_block_table[slot]`, eliminating 100% of multi-micro-batch (`C=2..32`) PCIe
+    /// `block_table` re-uploads and replacing them with 900 GB/s HBM2 D2D copies!
+    pub(super) fn stage_slot_bt_row(
+        &mut self,
+        s: usize,
+        slot: usize,
+        src: &[i32],
+        dst_stride: usize,
+    ) {
+        let copy_len = src.len().min(dst_stride);
+        let src_valid = &src[..copy_len];
+        let d0 = s * dst_stride;
+        let prev_row_len = self.last_row_bt_len[s];
+        let (unchanged, same_resident) = Self::slot_replay_hits(
+            &mut self.row_cached_slot,
+            s,
+            slot as i32,
+            prev_row_len,
+            self.slot_bt_shadow_valid[slot].then_some(self.slot_bt_shadow[slot].as_slice()),
+            src_valid,
+        );
+        let (up_start, up_len) = if unchanged {
+            (0, 0)
+        } else if self.slot_bt_shadow_valid[slot] {
+            let shadow = &mut self.slot_bt_shadow[slot];
+            if shadow.len() < copy_len && shadow.as_slice() == &src_valid[..shadow.len()] {
+                let beg = shadow.len();
+                self.h_pad_block_table[d0 + beg..d0 + copy_len]
+                    .copy_from_slice(&src_valid[beg..copy_len]);
+                shadow.extend_from_slice(&src_valid[beg..copy_len]);
+                (beg, copy_len - beg)
+            } else if copy_len > 0
+                && shadow.len() == copy_len
+                && shadow[..copy_len - 1] == src_valid[..copy_len - 1]
+            {
+                let last = copy_len - 1;
+                self.h_pad_block_table[d0 + last] = src_valid[last];
+                shadow[last] = src_valid[last];
+                (last, 1)
+            } else {
+                let common = shadow.len().min(copy_len);
+                let mut first = common;
+                for i in 0..common {
+                    if shadow[i] != src_valid[i] {
+                        first = i;
+                        break;
+                    }
+                }
+                if first < copy_len {
+                    let mut last = copy_len;
+                    while last > first
+                        && last <= shadow.len()
+                        && shadow[last - 1] == src_valid[last - 1]
+                    {
+                        last -= 1;
+                    }
+                    self.h_pad_block_table[d0 + first..d0 + last]
+                        .copy_from_slice(&src_valid[first..last]);
+                    shadow.clear();
+                    shadow.extend_from_slice(src_valid);
+                    (first, last - first)
+                } else {
+                    shadow.truncate(copy_len);
+                    (0, 0)
+                }
+            }
+        } else {
+            if copy_len > 0 {
+                self.h_pad_block_table[d0..d0 + copy_len].copy_from_slice(src_valid);
+            }
+            self.slot_bt_shadow[slot].clear();
+            self.slot_bt_shadow[slot].extend_from_slice(src_valid);
+            self.slot_bt_shadow_valid[slot] = true;
+            (0, copy_len)
+        };
+
+        self.row_upload_starts[s] = up_start;
+        self.row_upload_lens[s] = up_len;
+        self.row_upload_target_slot[s] = if up_len > 0 { slot as i32 } else { -1 };
+
+        if same_resident {
+            self.row_d2d_slot[s] = -1;
+            self.row_d2d_len[s] = 0;
+            self.row_d2d_clear_end[s] = 0;
+        } else {
+            self.row_d2d_slot[s] = slot as i32;
+            self.row_d2d_len[s] = copy_len;
+            self.row_d2d_clear_end[s] = prev_row_len.max(copy_len);
+        }
+        self.last_row_bt_len[s] = copy_len;
+        self.bt_shadow_valid[s] = false;
+    }
+
+    /// Variant of `flush_padded_h2d` that transfers only `[start..start+len]` per row
+    /// (preserving `-1` tail invariants in `d_block_table` without DMA-ing unused `65536`-wide tails).
+    pub(super) fn flush_padded_h2d_sparse_bt(
+        &mut self,
+        num_tokens: usize,
+        batch_bucket: usize,
+        dst_stride: usize,
+        flags: [bool; 3],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let [copy_slots, copy_t2s, copy_state] = flags;
+        let xfer = if let (Some(cp), Some(ev_comp)) = (
+            self.copy_stream.filter(|c| !c.is_null() && *c != stream),
+            self.compute_done_event.as_ref(),
+        ) && self.h2d_ready_event.is_some()
+        {
+            ops_mem::event_record(ev_comp, stream)?;
+            ops_mem::stream_wait_event(cp, ev_comp)?;
+            cp
+        } else {
+            stream
+        };
+        let copies = [
+            (&self.d_token_ids, &self.h_pad_tokens[..num_tokens]),
+            (&self.d_positions, &self.h_pad_positions[..num_tokens]),
+            (
+                &self.d_slot_mapping,
+                opt_slice(copy_slots, &self.h_pad_slots, num_tokens),
+            ),
+            (&self.d_seq_lens, &self.h_pad_seq_lens[..batch_bucket]),
+            (
+                &self.d_query_start_loc,
+                &self.h_pad_q_start[..=batch_bucket],
+            ),
+            (
+                &self.d_token_to_seq,
+                opt_slice(copy_t2s, &self.h_pad_token_to_seq, num_tokens),
+            ),
+            (
+                &self.d_state_slots,
+                opt_slice(copy_state, &self.h_pad_state_slots, batch_bucket),
+            ),
+        ];
+        for (dst, src) in copies {
+            if !src.is_empty() {
+                dst.copy_from_host_slice(src, xfer)?;
+            }
+        }
+        for s in 0..batch_bucket {
+            let len = self.row_upload_lens[s];
+            if len == 0 {
+                continue;
+            }
+            let start = self.row_upload_starts[s];
+            let src_off = s * dst_stride + start;
+            let target_slot = self.row_upload_target_slot[s];
+            let dst = if target_slot >= 0
+                && let Some(ref d_slot_bt) = self.d_slot_block_table
+            {
+                let dst_off = (target_slot as usize) * dst_stride + start;
+                DeviceMutPtr::from_buf_offset(d_slot_bt, dst_off * 4)
+            } else {
+                DeviceMutPtr::from_buf_offset(&self.d_block_table, src_off * 4)
+            };
+            ops_mem::memcpy_h2d_slice_async(
+                dst,
+                &self.h_pad_block_table[src_off..src_off + len],
+                xfer,
+            )?;
+        }
+        if xfer != stream
+            && let Some(ev_ready) = self.h2d_ready_event.as_ref()
+        {
+            ops_mem::event_record(ev_ready, xfer)?;
+            let idx = self.active_buf & 1;
+            if let Some(ev_slot) = self.slot_dma_done[idx].as_ref() {
+                ops_mem::event_record(ev_slot, xfer)?;
+                self.slot_dma_inflight[idx] = true;
+            }
+            ops_mem::stream_wait_event(stream, ev_ready)?;
+            self.swap_pinned_bank();
+        }
+        if let Some(ref d_slot_bt) = self.d_slot_block_table {
+            for s in 0..batch_bucket {
+                let slot = self.row_d2d_slot[s];
+                if slot < 0 {
+                    continue;
+                }
+                let copy_len = self.row_d2d_len[s];
+                let dst_base = s * dst_stride;
+                if copy_len > 0 {
+                    let src_base = (slot as usize) * dst_stride;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(&self.d_block_table, dst_base * 4),
+                        DevicePtr::from_buf_offset(d_slot_bt, src_base * 4),
+                        copy_len * 4,
+                        stream,
+                    )?;
+                }
+                let clear_end = self.row_d2d_clear_end[s];
+                if copy_len < clear_end {
+                    ops_mem::memset_async(
+                        DeviceMutPtr::from_buf_offset(
+                            &self.d_block_table,
+                            (dst_base + copy_len) * 4,
+                        ),
+                        0xFF,
+                        (clear_end - copy_len) * 4,
+                        stream,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Uploads only the active prefix of `block_table` rows into `d_block_table`.
     pub fn upload_active_block_table_row(
         &mut self,
@@ -186,8 +525,17 @@ impl StepDeviceStaging {
         dummy_kv_block: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        if row_idx >= self.max_batch || src_row.len() > self.max_blocks_per_seq_cap {
+            bail!(
+                "block table row {row_idx} of length {} exceeds staging",
+                src_row.len()
+            );
+        }
         let off = row_idx * self.max_blocks_per_seq_cap;
         let dst = DeviceMutPtr::from_buf_offset(&self.d_block_table, off * 4);
+        self.last_row_bt_len[row_idx] = self.last_row_bt_len[row_idx].max(src_row.len().max(1));
+        self.bt_shadow_valid[row_idx] = false;
+        self.row_cached_slot[row_idx] = -1;
         if !src_row.is_empty() {
             ops_mem::memcpy_h2d_slice_async(dst, src_row, stream)
         } else {
@@ -225,7 +573,7 @@ impl StepDeviceStaging {
         }
     }
 
-    /// Take the current chunk's images for a model-specific vision tower.
+    /// Takes staged multimodal inputs for model-specific vision towers (e.g. DeepSeek-V4.1 ViT).
     #[inline]
     pub fn take_staged_vision_inputs(&mut self) -> Vec<VisionStepInput> {
         std::mem::take(&mut self.pending_vision_inputs)

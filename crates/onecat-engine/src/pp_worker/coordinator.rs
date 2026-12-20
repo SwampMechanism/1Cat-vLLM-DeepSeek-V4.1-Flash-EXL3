@@ -19,10 +19,11 @@ use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
-    PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
-    TAG_CLUSTER_READY, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS,
-    WireReader, WireWriter, master_endpoint, read_frame, write_frame,
+    PpStepWire, PpWireFrame, PrefixControlDelta, StageStepReply, TAG_CLUSTER_READY, TAG_NCCL_INIT,
+    TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireReader, WireWriter, master_endpoint,
+    read_frame, write_frame,
 };
+use super::wire_ext::StageReadiness;
 
 #[derive(Debug, Clone)]
 pub(super) struct InFlightSeq {
@@ -61,6 +62,8 @@ fn window_graph_limit(
 }
 
 pub(crate) struct PpCoordinator {
+    #[cfg(feature = "pp-c1-timing")]
+    pub(super) c1: super::c1_timing::Probe,
     pub(super) stage0_pool: LocalPpStagePool,
     pub(super) peer_streams: Vec<TcpStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
     pub(super) pp_size: usize,
@@ -87,12 +90,21 @@ pub(crate) struct PpCoordinator {
     shutdown_sent: bool,
 }
 
+pub(crate) struct PpClusterGeometry {
+    pub(crate) usable_kv_blocks: usize,
+    pub(crate) usable_gdn_slots: usize,
+    pub(crate) num_prefix_slots: usize,
+    pub(crate) captured_buckets: Vec<usize>,
+    pub(crate) graph_max_kv_len: i32,
+    pub(crate) has_vision_tower: bool,
+}
+
 impl PpCoordinator {
     pub(crate) fn start(
         config: &EngineConfig,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
-    ) -> Result<(Self, StartupBreakdown, usize, usize, Vec<usize>, i32)> {
+    ) -> Result<(Self, StartupBreakdown, PpClusterGeometry)> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
         let pp_size = config.pp_size;
@@ -193,7 +205,7 @@ impl PpCoordinator {
             if tag != TAG_STAGE_READY {
                 bail!("expected TAG_STAGE_READY from stage {stage_id}, got tag {tag}");
             }
-            let rep = StageReadyReport::decode(&payload)?;
+            let rep = StageReadiness::decode(&payload)?;
             info!(
                 stage = stage_id,
                 usable_kv_blocks = rep.usable_kv_blocks,
@@ -205,6 +217,24 @@ impl PpCoordinator {
             all_reports.push(rep);
         }
 
+        let num_prefix_slots = if plan.exl3_partition.is_some()
+            && plan.enable_prefix_cache
+            && model_cfg.num_gdn_layers() == 0
+        {
+            let slots = all_reports
+                .iter()
+                .map(|r| r.window_slots)
+                .min()
+                .unwrap_or(0);
+            ensure!(slots > 0, "missing PP window snapshot bank");
+            info!(
+                window_slots = slots,
+                "PP minimum resident MLA snapshot slots"
+            );
+            slots
+        } else {
+            0
+        };
         let raw_usable_kv_blocks = all_reports
             .iter()
             .map(|r| r.usable_kv_blocks)
@@ -263,6 +293,13 @@ impl PpCoordinator {
                 pages == part.staging_blocks && raw_usable_kv_blocks > pages,
                 "EXL3 insufficient or inconsistent DSpark KV staging: {raw_usable_kv_blocks} usable, {pages} required"
             );
+            if part.extra_window_slots.is_some() {
+                let full = config.max_context.div_ceil(plan.block_size) * plan.max_concurrency;
+                ensure!(
+                    raw_usable_kv_blocks - pages >= full,
+                    "PP agent cache requires all {full} target pages after DSpark staging"
+                );
+            }
             ensure!(
                 !config.strict_plan
                     || config.max_context
@@ -382,8 +419,11 @@ impl PpCoordinator {
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
 
+        let has_vision_tower = stage0_pool.has_vision_tower;
         Ok((
             Self {
+                #[cfg(feature = "pp-c1-timing")]
+                c1: Default::default(),
                 stage0_pool,
                 peer_streams,
                 pp_size,
@@ -412,16 +452,42 @@ impl PpCoordinator {
                 shutdown_sent: false,
             },
             startup,
-            usable_kv_blocks,
-            usable_gdn_slots,
-            captured_buckets,
-            graph_max_kv_len,
+            PpClusterGeometry {
+                usable_kv_blocks,
+                usable_gdn_slots,
+                num_prefix_slots,
+                captured_buckets,
+                graph_max_kv_len,
+                has_vision_tower,
+            },
         ))
     }
 
     #[inline]
     pub(crate) fn vocab_size(&self) -> usize {
         self.vocab_size
+    }
+
+    pub(crate) fn slot_pending_drafts(&self, slot: i32) -> Option<[i32; DSPARK_BLOCK_SIZE]> {
+        self.spec_slots
+            .get(usize::try_from(slot).ok()?)?
+            .pending_drafts
+            .map(|(_, _, d)| d)
+    }
+
+    pub(crate) fn inject_pd_initial_drafts(
+        &mut self,
+        slot: i32,
+        pos: i32,
+        first_token: i32,
+        drafts: [i32; DSPARK_BLOCK_SIZE],
+    ) {
+        if self.dspark_enabled
+            && let Some(st) = self.spec_slots.get_mut(slot as usize)
+        {
+            st.clear();
+            st.pending_drafts = Some((pos, first_token, drafts));
+        }
     }
 
     pub(super) fn record_radix_step(&mut self, step: &PpStepWire) {
@@ -495,6 +561,10 @@ impl PpCoordinator {
         self.shutdown_sent = true;
         if !self.in_flight.is_empty() {
             let _ = self.drain_in_flight();
+        }
+        #[cfg(feature = "pp-q-profile")]
+        for slot in &mut self.spec_slots {
+            slot.q_profile.reset();
         }
         if self.dspark_rounds > 0 {
             let avg = self.dspark_accepted_tokens as f64 / self.dspark_rounds as f64;

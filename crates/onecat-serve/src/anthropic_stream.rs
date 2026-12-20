@@ -255,11 +255,10 @@ impl AnthropicStreamDriver {
             self.handle_event(ev, &mut out);
         }
         if let Some(fr) = finish_reason {
-            if fr.is_capacity_error() {
-                out.extend(self.finish_error(
-                    crate::openai::openai_prompt::KV_CAPACITY_ERR_TYPE,
-                    crate::openai::openai_prompt::KV_CAPACITY_ERR_MSG,
-                ));
+            if let Some((_, err_type, err_msg)) =
+                crate::openai::openai_prompt::finish_reason_error_spec(fr)
+            {
+                out.extend(self.finish_error(err_type, err_msg));
                 return out;
             }
             for ev in self
@@ -394,7 +393,6 @@ impl AnthropicStreamDriver {
             }
             ParsedEvent::ToolStart { id, name, .. } => {
                 self.close_active_block(out);
-                self.saw_tool_use = true;
                 let idx = self.next_block_index;
                 self.next_block_index += 1;
                 let start = json!({
@@ -424,6 +422,7 @@ impl AnthropicStreamDriver {
                 }
             }
             ParsedEvent::ToolComplete { .. } => {
+                self.saw_tool_use = true;
                 if matches!(self.active, ActiveBlock::ToolUse { .. }) {
                     self.close_active_block(out);
                 }
@@ -562,10 +561,7 @@ pub(crate) fn stream_anthropic_sse(
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        if tok
-                            .finish_reason
-                            .is_some_and(FinishReason::is_capacity_error)
-                        {
+                        if tok.finish_reason.is_some_and(FinishReason::is_error) {
                             st.guard.mark_err();
                         } else {
                             st.guard.mark_ok();
@@ -700,8 +696,10 @@ mod tests {
             10,
             4,
         );
+        // Incremental streaming (#1926) may open the tool_use block, but truncation MUST report
+        // `stop_reason = "max_tokens"` (never `"tool_use"`) and never leak raw XML into text.
         assert!(events.iter().all(|(name, data)| {
-            *name != "content_block_start" || !data.contains("\"tool_use\"")
+            *name != "content_block_delta" || !data.contains("\"text_delta\"")
         }));
         let delta_ev = events.iter().find(|(k, _)| *k == "message_delta").unwrap();
         let delta: Value = serde_json::from_str(&delta_ev.1).unwrap();

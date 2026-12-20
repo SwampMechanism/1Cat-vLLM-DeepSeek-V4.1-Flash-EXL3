@@ -14,7 +14,7 @@ use super::wire::{PpStepWire, PpWireFrame};
 
 const VOCAB: i32 = 129_280;
 
-fn eligible(s: &PpStepWire) -> bool {
+pub(super) fn eligible(s: &PpStepWire) -> bool {
     s.b1_sampling()
         && s.top_ks == [64]
         && s.top_ps == [1.0]

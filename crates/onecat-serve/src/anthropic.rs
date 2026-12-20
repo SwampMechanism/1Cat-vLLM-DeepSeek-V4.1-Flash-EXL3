@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -26,7 +27,7 @@ use crate::grammar::{
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai::openai_prompt::{
-    KV_CAPACITY_ERR_MSG, KV_CAPACITY_ERR_TYPE, validate_kv_capacity,
+    ReasoningParse, finish_reason_error_spec, resolve_reasoning_parse, validate_kv_capacity,
 };
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
@@ -38,7 +39,7 @@ use crate::parsers::{
     OutputStreamParser, ParserFamily, ToolParamSchemaIndex,
     parse_complete_with_finish_stop_and_tools,
 };
-use crate::sampling_defaults::ThinkingBudgetMask;
+use crate::sampling_defaults::{hash_session_key, wrap_thinking_budget};
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::vision_input;
 
@@ -68,7 +69,11 @@ pub(crate) fn resolve_anthropic_thinking(
     (None, None)
 }
 
-fn anthropic_error(status: StatusCode, err_type: &str, msg: impl Into<String>) -> Response {
+pub(crate) fn anthropic_error(
+    status: StatusCode,
+    err_type: &str,
+    msg: impl Into<String>,
+) -> Response {
     (
         status,
         Json(json!({
@@ -148,16 +153,20 @@ pub(crate) fn prepare_anthropic_prompt(
         inject_constraint_instruction(&mut tmpl_msgs, &inst);
     }
 
-    let (enable_thinking, reasoning_effort) = resolve_anthropic_thinking(
+    let (mut enable_thinking, reasoning_effort) = resolve_anthropic_thinking(
         input.thinking.as_ref(),
         input
             .output_config
             .as_ref()
             .and_then(|c| c.effort.as_deref()),
     );
-    let parse_reasoning = enable_thinking != Some(false)
-        || matches!(parser_family, ParserFamily::Gemma4 | ParserFamily::Inkling2);
-
+    if enable_thinking.is_none() {
+        enable_thinking = input
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(Value::as_bool);
+    }
     let rendered = chat_renderer.render(
         &tmpl_msgs,
         &RenderOptions {
@@ -168,8 +177,10 @@ pub(crate) fn prepare_anthropic_prompt(
             extra_kwargs: input.chat_template_kwargs.as_ref(),
         },
     );
-    let implicit_thinking = enable_thinking != Some(false)
-        && (rendered.implicit_thinking || rendered.text.trim_end().ends_with("<think>"));
+    let ReasoningParse {
+        parse_reasoning,
+        implicit_thinking,
+    } = resolve_reasoning_parse(enable_thinking, parser_family, &rendered);
     let constraint = constraint.map(|c| {
         if parse_reasoning && !implicit_thinking && c.kind.is_json() {
             c.with_optional_thinking(parser_family)
@@ -209,7 +220,7 @@ pub(crate) fn prepare_anthropic_prompt(
 pub async fn anthropic_messages_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    ApiJson(req): ApiJson<AnthropicMessagesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::AnthropicMessages);
@@ -217,6 +228,10 @@ pub async fn anthropic_messages_handler(
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
         max_tokens: req.max_tokens,
         ..SamplingValidationInput::default()
     }) {
@@ -235,6 +250,12 @@ pub async fn anthropic_messages_handler(
         .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
         .and_then(|th| th.budget_tokens)
         .filter(|&b| b > 0);
+    let has_thinking = req.thinking.is_some();
+    let has_effort = req
+        .output_config
+        .as_ref()
+        .and_then(|c| c.effort.as_deref())
+        .is_some();
     let prepared = match prepare_anthropic_prompt(
         &state.chat_renderer,
         state.parser_family,
@@ -246,7 +267,12 @@ pub async fn anthropic_messages_handler(
             parallel_tool_calls: req.parallel_tool_calls,
             thinking: req.thinking,
             output_config: req.output_config,
-            chat_template_kwargs: req.chat_template_kwargs,
+            chat_template_kwargs: crate::openai::openai_prompt::merge_chat_template_kwargs(
+                state.ops.config.default_chat_template_kwargs.as_ref(),
+                req.chat_template_kwargs,
+                has_thinking,
+                has_effort,
+            ),
             min_pixels: req.min_pixels,
             max_pixels: req.max_pixels,
         },
@@ -342,14 +368,24 @@ pub async fn anthropic_messages_handler(
         guard.finish_err();
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     }
+    let anthropic_session = req
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str);
     let sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
             top_p: req.top_p,
             top_k: req.top_k,
+            min_p: req.min_p,
+            repetition_penalty: req.repetition_penalty,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop_sequences.unwrap_or_default(),
+            session_id: hash_session_key(anthropic_session),
             ..Default::default()
         },
     );
@@ -369,17 +405,13 @@ pub async fn anthropic_messages_handler(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
         }
     };
-    let token_mask: Option<Arc<dyn TokenMaskProvider>> =
-        if let (Some(budget), Some((close_id, close_tag))) =
-            (thinking_budget, state.close_think_token)
-        {
-            Some(Arc::new(
-                ThinkingBudgetMask::new(budget, close_id, close_tag, implicit_thinking, base_mask)
-                    .with_open_think_token(state.open_think_token),
-            ))
-        } else {
-            base_mask
-        };
+    let token_mask: Option<Arc<dyn TokenMaskProvider>> = wrap_thinking_budget(
+        base_mask,
+        thinking_budget,
+        state.close_think_token,
+        state.open_think_token,
+        implicit_thinking,
+    );
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
@@ -550,15 +582,11 @@ pub(crate) async fn collect_anthropic_nonstream(
             "generation ended unexpectedly before completion",
         )));
     };
-    if finish.is_capacity_error() {
+    if let Some((status, err_type, err_msg)) = finish_reason_error_spec(finish) {
         span.record_tokens(prompt_len, completion_tokens);
         guard.metrics().record_tokens(prompt_len, completion_tokens);
         guard.finish_err();
-        return Err(Box::new(anthropic_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            KV_CAPACITY_ERR_TYPE,
-            KV_CAPACITY_ERR_MSG,
-        )));
+        return Err(Box::new(anthropic_error(status, err_type, err_msg)));
     }
 
     if let Some(ft) = first_tok_t {

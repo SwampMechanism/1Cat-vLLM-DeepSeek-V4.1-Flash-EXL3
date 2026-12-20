@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Studio-compatible /v1/1cat/status, /v1/sm70/acceleration & shared context budgeting.
 
+use crate::json_extract::ApiJson;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use onecat_engine::{
-    EngineStats, PleWarmupSnapshot, RollingThroughput, StartupBreakdown, ple_warmup_status,
+    EngineStats, PleWarmupSnapshot, SchedulerPolicyConfig, StartupBreakdown,
+    engine::RollingThroughput, ple_warmup_status,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -189,6 +191,7 @@ pub(crate) fn build_kv_status(
     max_concurrency: usize,
 ) -> Value {
     let kv_capacity_tokens = st.kv_blocks_total.saturating_mul(block_size);
+    let blocks_per_context = max_context.div_ceil(block_size.max(1));
     json!({
         "block_size": block_size,
         "blocks_free": st.kv_blocks_free,
@@ -200,13 +203,15 @@ pub(crate) fn build_kv_status(
         "graph_padding_blocks_excluded": startup.kv_resident.graph_padding_blocks_excluded,
         "effective_max_context": max_context,
         "configured_max_concurrency": max_concurrency,
-        "kv_full_ctx_slots": st.kv_blocks_total.checked_div(max_context.div_ceil(block_size.max(1))).unwrap_or(0),
+        "kv_full_ctx_slots": st.kv_blocks_total.checked_div(blocks_per_context).unwrap_or(0),
         "usable_gdn_slots": startup.kv_resident.usable_gdn_slots,
         "prefix_gdn_slots": startup.kv_resident.prefix_gdn_slots,
+        "prefix_state_slots": startup.kv_resident.prefix_gdn_slots,
         "warm_prefix_streams": startup.kv_resident.warm_prefix_streams(),
         "warm_prefix_limited_by": startup.kv_resident.warm_prefix_limited_by(),
         "utilization": st.kv_util,
         "hicache_l2_blocks": st.hicache_l2_blocks,
+        "hicache_l2_bytes": st.hicache_l2_bytes,
     })
 }
 
@@ -240,6 +245,31 @@ pub(crate) fn build_speculative_status(
             "regular_decode_steps": st.spec.regular_decode_steps,
             "regular_decode_tokens": st.spec.regular_decode_tokens,
         })
+    })
+}
+
+/// Builds the `/v1/1cat/status` `scheduler` payload exposing SGLang-aligned policy, phase,
+/// time split, preemption count, and rolling queue-wait / ITL latency percentiles.
+pub(crate) fn build_scheduler_status(st: &EngineStats, cfg: &SchedulerPolicyConfig) -> Value {
+    let sc = &st.scheduler;
+    json!({
+        "policy": sc.policy,
+        "phase": sc.phase,
+        "conservativeness": sc.conservativeness,
+        "radix_eviction_policy": cfg.radix_eviction_policy.as_str(),
+        "hybrid_checkpoints_level": cfg.hybrid_checkpoints_level.as_str(),
+        "prefix_state_vram_ratio": cfg.prefix_state_vram_ratio,
+        "prefill_time_share_pct": sc.prefill_time_share_pct,
+        "decode_time_share_pct": sc.decode_time_share_pct,
+        "prefill_yields": sc.prefill_yields,
+        "preemptions_total": sc.preemptions_total,
+        "queue_wait_p50_ms": sc.queue_wait_p50_ms,
+        "queue_wait_p95_ms": sc.queue_wait_p95_ms,
+        "itl_p50_ms": sc.itl_p50_ms,
+        "itl_p95_ms": sc.itl_p95_ms,
+        "itl_p99_ms": sc.itl_p99_ms,
+        "itl_max_ms": sc.itl_max_ms,
+        "itl_samples": sc.itl_samples,
     })
 }
 
@@ -323,6 +353,8 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "waiting": st.waiting_reqs,
             "inflight": state.ops.inflight(),
         },
+        "scheduler": build_scheduler_status(&st, &plan.scheduler),
+        "pd": state.engine.pd_status(),
         "prefix_cache": {
             "enabled": plan.enable_prefix_cache,
             "hit_tokens": st.prefix_cache_hit_tokens,
@@ -330,6 +362,21 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "hit_rate": prefix_hit_rate,
             "hits": st.prefix_cache_hits,
             "lookups": st.prefix_cache_lookups,
+            "unit_evictions": st.prefix_unit_eviction.unit_evictions,
+            "unit_kv_blocks_reclaimed": st.prefix_unit_eviction.unit_kv_blocks_reclaimed,
+            "orphan_kv_blocks_reclaimed": st.prefix_unit_eviction.orphan_kv_blocks_reclaimed,
+            "state_slots": st.prefix_state_tiers.map(|t| json!({
+                "capacity": t.capacity,
+                "free": t.free_slots,
+                "endpoints": t.endpoint_count,
+                "forks": t.fork_count,
+                "periodic": t.periodic_count,
+                "superseded": t.superseded_count,
+                "periodic_reserve": t.periodic_reserve,
+                "evictions": t.evictions,
+                "eviction_policy": t.eviction_policy.as_str(),
+                "checkpoint_level": t.checkpoint_level.as_str(),
+            })),
         },
         "throughput": build_throughput_status(&st, &state.metrics),
         "startup": build_startup_status(startup, ple_warmup_status()),
@@ -441,13 +488,13 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "kernel": plan.kernels.ssm,
             },
             "comm": {
-                "enabled": has_tp && plan.nvlink_full_mesh,
+                "enabled": has_tp,
                 "reason": if !has_tp {
                     "not_applicable"
                 } else if plan.nvlink_full_mesh {
                     "nvlink_p2p"
                 } else {
-                    "nccl_fallback"
+                    "pcie_ll"
                 },
                 "kernel": plan.kernels.comm,
             },
@@ -552,13 +599,21 @@ impl From<AnthropicCountTokensRequest> for AnthropicPromptInput {
 /// `POST /v1/messages/count_tokens` — Anthropic-compatible prompt token counting (used by Claude Code).
 pub async fn anthropic_count_tokens_handler(
     State(state): State<ServeState>,
-    Json(req): Json<AnthropicCountTokensRequest>,
+    ApiJson(req): ApiJson<AnthropicCountTokensRequest>,
 ) -> Response {
-    let prepared = match prepare_anthropic_prompt(
-        &state.chat_renderer,
-        state.parser_family,
-        AnthropicPromptInput::from(req),
-    ) {
+    let mut input = AnthropicPromptInput::from(req);
+    input.chat_template_kwargs = crate::openai::openai_prompt::merge_chat_template_kwargs(
+        state.ops.config.default_chat_template_kwargs.as_ref(),
+        input.chat_template_kwargs,
+        input.thinking.is_some(),
+        input
+            .output_config
+            .as_ref()
+            .and_then(|c| c.effort.as_deref())
+            .is_some(),
+    );
+    let prepared = match prepare_anthropic_prompt(&state.chat_renderer, state.parser_family, input)
+    {
         Ok(p) => p,
         Err(err) => {
             return (
@@ -617,22 +672,13 @@ mod tests {
 
     #[test]
     fn context_budget_uses_remaining_context_by_default() {
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, None).unwrap(),
-            260_144
-        );
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-            8192
-        );
-        assert_eq!(
-            resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-            2144
-        );
-        assert_eq!(
-            resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-            512
-        );
+        let budget = |prompt, requested, cap| {
+            resolve_context_budget(prompt, requested, 262_144, cap).unwrap()
+        };
+        assert_eq!(budget(2000, None, None), 260_144);
+        assert_eq!(budget(2000, None, Some(8192)), 8192);
+        assert_eq!(budget(260_000, Some(8192), None), 2144);
+        assert_eq!(budget(100, Some(512), None), 512);
     }
 
     #[test]

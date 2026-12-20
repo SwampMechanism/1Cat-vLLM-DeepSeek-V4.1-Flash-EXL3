@@ -51,9 +51,12 @@ fn test_chat_sse_driver_reasoning_and_tool_calls() {
             .iter()
             .any(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "ping")
     );
-    let last = chunks.last().unwrap();
-    assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(last["usage"]["total_tokens"], 16);
+    let finish_chunk = &chunks[chunks.len() - 2];
+    assert_eq!(finish_chunk["choices"][0]["finish_reason"], "tool_calls");
+    assert!(finish_chunk["usage"].is_null());
+    let usage_chunk = chunks.last().unwrap();
+    assert_eq!(usage_chunk["choices"], json!([]));
+    assert_eq!(usage_chunk["usage"]["total_tokens"], 16);
 }
 
 #[test]
@@ -278,6 +281,7 @@ fn test_completions_logprobs_schema_includes_top_logprobs_and_text_offset() {
         completion_tokens: 2,
         logprob_info: Some(lp2),
         matched_stop: None,
+        telemetry: None,
     };
     let sse_lp = format_completion_token_logprob_with(&tok, 6, decode).unwrap();
     assert_eq!(sse_lp["text_offset"], json!([6]));
@@ -296,6 +300,7 @@ fn test_completions_logprobs_schema_includes_top_logprobs_and_text_offset() {
         completion_tokens: 3,
         logprob_info: Some(lp1),
         matched_stop: None,
+        telemetry: None,
     };
     let partial_lp = format_completion_token_logprob_with(&partial_tok, 7, decode).unwrap();
     assert_eq!(partial_lp["tokens"], json!([" world"]));
@@ -324,17 +329,19 @@ fn test_chat_sse_length_drops_unclosed_tool_call_and_keeps_closed_call() {
         .iter()
         .map(|p| serde_json::from_str::<Value>(p).unwrap())
         .collect();
-    assert!(
-        chunks
-            .iter()
-            .all(|c| c["choices"][0]["delta"].get("tool_calls").is_none())
-    );
+    // Incremental streaming (#1926) streams deltas live, but Length truncation MUST end with
+    // `finish_reason = "length"` (never `"tool_calls"`) and never leak raw XML into content.
+    let visible: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(visible, "Checking.\n");
     assert_eq!(
         chunks.last().unwrap()["choices"][0]["finish_reason"],
         "length"
     );
 
-    // Cleanly closed 1st call is emitted while trailing truncated 2nd call is dropped.
+    // Cleanly closed 1st call emits complete args while trailing truncated 2nd call ends with `length`.
     let parser2 = OutputStreamParser::new(ParserFamily::Qwen4, false, true, true);
     let mut driver2 = ChatSseDriver::new(
         "chatcmpl-len2".to_string(),
@@ -361,13 +368,17 @@ fn test_chat_sse_length_drops_unclosed_tool_call_and_keeps_closed_call() {
         .iter()
         .map(|p| serde_json::from_str::<Value>(p).unwrap())
         .collect();
-    let names: Vec<&str> = chunks2
+    let call0_args: String = chunks2
         .iter()
         .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array())
         .flat_map(|arr| arr.iter())
-        .filter_map(|tc| tc["function"]["name"].as_str())
+        .filter(|tc| tc["index"] == 0)
+        .filter_map(|tc| tc["function"]["arguments"].as_str())
         .collect();
-    assert_eq!(names, vec!["lookup"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&call0_args).unwrap(),
+        json!({"id": 1})
+    );
     assert_eq!(
         chunks2.last().unwrap()["choices"][0]["finish_reason"],
         "length"
@@ -440,6 +451,7 @@ fn test_rsi0013_unmatched_stop_holdback_preserves_completion_labels_and_offsets(
                     top_logprobs: vec![(tid, lp)],
                 }),
                 matched_stop: None,
+                telemetry: None,
             };
             text.push_str(&tok.text_delta);
             let chunk_lp = format_completion_token_logprob_tracked_with(
@@ -483,6 +495,7 @@ fn test_rsi0013_unmatched_stop_holdback_preserves_completion_labels_and_offsets(
             top_logprobs: vec![(315, -0.09)],
         }),
         matched_stop: None,
+        telemetry: None,
     };
     let lp_val = format_completion_token_logprob_with(&flushed, 13, decode_raw).unwrap();
     assert_eq!(lp_val["tokens"], json!([" of"]));
@@ -498,12 +511,12 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
 
     // 1. Emoji sequence with unmatched cross-token stop "🚀🧊❌" flushing "🚀🧊🍋" on token 3.
     let emoji_decode = |tid: i32| match tid {
-        1 => "🦊".to_string(),
-        2 => "🚀".to_string(),
-        3 => "🧊".to_string(),
-        4 => "🍋".to_string(),
-        5 => "<|im_end|>".to_string(),
-        _ => String::new(),
+        1 => ("🦊".to_string(), Some("🦊".as_bytes().to_vec())),
+        2 => ("🚀".to_string(), Some("🚀".as_bytes().to_vec())),
+        3 => ("🧊".to_string(), Some("🧊".as_bytes().to_vec())),
+        4 => ("🍋".to_string(), Some("🍋".as_bytes().to_vec())),
+        5 => ("<|im_end|>".to_string(), None),
+        _ => (String::new(), Some(Vec::new())),
     };
     let emoji_steps = [
         (1, "🦊", None),
@@ -535,6 +548,7 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
                 top_logprobs: vec![(tid, -0.01 * (idx as f32 + 1.0))],
             }),
             matched_stop: None,
+            telemetry: None,
         };
         let lp = format_chat_token_logprob_with(&tok, emoji_decode);
         payloads.extend(driver.push_token_full(
@@ -608,8 +622,14 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
                 top_logprobs: vec![(tid, -0.05)],
             }),
             matched_stop: None,
+            telemetry: None,
         };
-        let chat_lp = format_chat_token_logprob_with(&tok, utf_decode).unwrap();
+        let chat_lp = format_chat_token_logprob_with(&tok, |id| {
+            let s = utf_decode(id);
+            let b = s.as_bytes().to_vec();
+            (s, Some(b))
+        })
+        .unwrap();
         let (lbl, off) = tracker.next_token_label_and_offset(&tok, utf_decode, utf_slice);
         assert_eq!(chat_lp["token"], lbl);
         assert_eq!(chat_lp["bytes"], json!(lbl.as_bytes().to_vec()));
@@ -619,7 +639,8 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
     assert_eq!(utf_labels, vec!["春", "雨", "🌧", "\u{fe0f}", "青山", "🦊"]);
     assert_eq!(utf_offsets, vec![0, 1, 2, 3, 4, 6]);
 
-    // 3. EOS flushing held-back stop prefix ("99-OMEGA") must still label EOS as "<|im_end|>".
+    // 3. EOS flushing held-back stop prefix ("99-OMEGA") must still label EOS as "<|im_end|>"
+    //    with `bytes: null` to distinguish special stop tokens from visible text (RSI-0089).
     let eos_tok = TokenOutput {
         token_id: 5,
         text_delta: "99-OMEGA".to_string(),
@@ -632,10 +653,11 @@ fn test_rsi0013_unmatched_stop_preserves_chat_emoji_cjk_and_eos_flush_bytes() {
             top_logprobs: vec![(5, -0.0001)],
         }),
         matched_stop: None,
+        telemetry: None,
     };
     let eos_lp = format_chat_token_logprob_with(&eos_tok, emoji_decode).unwrap();
     assert_eq!(eos_lp["token"], "<|im_end|>");
-    assert_eq!(eos_lp["bytes"], json!("<|im_end|>".as_bytes().to_vec()));
+    assert!(eos_lp["bytes"].is_null());
 }
 
 #[test]
@@ -684,6 +706,7 @@ fn test_rsi0013_matched_stop_truncation_and_split_utf8_offsets() {
                 top_logprobs: vec![(tid, -0.5)],
             }),
             matched_stop: matched.map(str::to_string),
+            telemetry: None,
         };
         emitted_text.push_str(&tok.text_delta);
         let (lbl, off) =
@@ -712,9 +735,43 @@ fn test_rsi0013_matched_stop_truncation_and_split_utf8_offsets() {
                 top_logprobs: vec![(tid, -0.1)],
             }),
             matched_stop: None,
+            telemetry: None,
         };
         let (_lbl, off) = utf8_tracker.next_token_label_and_offset(&tok, decode_raw, decode_slice);
         split_offsets.push(off);
     }
     assert_eq!(split_offsets, vec![0, 0, 1]);
+}
+
+#[test]
+fn chat_sse_continuous_usage_stats_emits_cumulative_usage_every_chunk() {
+    let parser = OutputStreamParser::new(ParserFamily::Qwen, false, false, false);
+    let mut driver = ChatSseDriver::new(
+        "chatcmpl-cont".to_string(),
+        "deepseek-v4.1-flash".to_string(),
+        123,
+        true,
+        16384,
+        parser,
+    )
+    .with_continuous_usage_stats(true);
+
+    let f1 = driver.push_token_full("Hello", None, 16384, 128, 1, None, None);
+    let f2 = driver.push_token_full(" world", None, 16384, 128, 2, None, None);
+    let f3 = driver.push_token_full("!", Some(FinishReason::Stop), 16384, 128, 3, None, None);
+
+    assert_eq!(f1.len(), 1);
+    assert_eq!(f2.len(), 1);
+    assert_eq!(f3.len(), 2);
+    let c1: Value = serde_json::from_str(&f1[0]).unwrap();
+    let c2: Value = serde_json::from_str(&f2[0]).unwrap();
+    let c3: Value = serde_json::from_str(&f3[0]).unwrap();
+    let cf: Value = serde_json::from_str(&f3[1]).unwrap();
+    assert_eq!(c1["usage"]["prompt_tokens"], 16384);
+    assert_eq!(c1["usage"]["completion_tokens"], 1);
+    assert_eq!(c1["usage"]["prompt_tokens_details"]["cached_tokens"], 128);
+    assert_eq!(c2["usage"]["completion_tokens"], 2);
+    assert_eq!(c3["usage"]["completion_tokens"], 3);
+    assert_eq!(cf["usage"]["completion_tokens"], 3);
+    assert_eq!(cf["choices"][0]["finish_reason"], "stop");
 }

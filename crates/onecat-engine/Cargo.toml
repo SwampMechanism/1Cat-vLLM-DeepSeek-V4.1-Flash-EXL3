@@ -25,18 +25,30 @@ pp-owner-c1 = ["pp-long-verify"]
 pp-owner-c2 = ["pp-long-verify"]
 pp-owner-verify = ["pp-owner-c1", "pp-owner-c2"]
 pp-graph-profile = ["pp-verify-horizons"]
+# Optional diagnostics only. Neither changes the serving profile by default.
+pp-q-profile = ["pp-sparse-q"]
+pp-c1-timing = []
 # Overlap only the two native 2x5 groups. Do not split a 2x6 batch into 1+1.
 pp-stable-overlap = []
 # Pipeline independent adaptive B1 rows without changing their arithmetic or proposals.
 pp-isolated-rows = ["pp-stable-overlap", "pp-sparse-q"]
 # C4-only target coalescing. Proposals, sampler and owner lifetimes remain B1.
 pp-c4-target = ["pp-isolated-rows", "onecat-models/pp-c4-target"]
+# Independent, default-off 1214 release experiments.
+pp-fair-turns = ["pp-isolated-rows"]
+pp-cold-pipe = ["pp-isolated-rows", "pp-prefill-handoff"]
+pp-mixed-pair = ["pp-cold-pipe", "pp-fair-turns"]
+pp-agent-cache = ["onecat-plan/pp-agent-cache"]
+pp-near-verify = ["pp-yield-b1", "onecat-models/pp-near-verify"]
 # Only aggregate synthetic calibration requests. This does not sample from q.
 pp-proposal-shadow = ["onecat-models/dspark-proposal-shadow"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+fancy-regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true

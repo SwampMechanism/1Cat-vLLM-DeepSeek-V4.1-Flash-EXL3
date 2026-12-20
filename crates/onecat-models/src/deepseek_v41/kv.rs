@@ -6,7 +6,11 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatMlaHistory, OnecatMlaWindow, OnecatStream};
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMlaHistory, OnecatMlaWindow, OnecatStream,
+    Session, device_query,
+};
+use onecat_plan::SM70ExecutionPlan;
 use onecat_plan::exl3::{MlaLayout, WINDOW_ROW_BYTES, WINDOW_TOKENS};
 
 use super::DeepseekV41Rank;
@@ -14,6 +18,36 @@ use crate::StepInput;
 use crate::blocks::require_comm;
 
 const TP: usize = 4;
+
+pub(super) fn allocate_windows(
+    sess: &Session,
+    plan: &SM70ExecutionPlan,
+    layout: Option<MlaLayout>,
+    layers: usize,
+    headroom: u64,
+) -> Result<(Option<MlaLayout>, Vec<DeviceBuffer>)> {
+    let mut caches = Vec::with_capacity(layers);
+    let Some(mut layout) = layout else {
+        return Ok((None, caches));
+    };
+    if let Some(extra) = plan
+        .exl3_partition
+        .as_ref()
+        .and_then(|p| p.extra_window_slots)
+    {
+        let free = device_query(sess.device_id())?.free_vram_bytes;
+        layout = layout.with_agent_windows(
+            layers,
+            extra,
+            free.saturating_sub(headroom),
+            plan.vram.kv_cache_bytes,
+        );
+    }
+    for _ in 0..layers {
+        caches.push(sess.alloc_zeroed(layout.window_layer_bytes(), sess.compute_stream())?);
+    }
+    Ok((Some(layout), caches))
+}
 
 /// Owned by one local stage, never global or serialized over PP. Addresses are
 /// published once after stream-synced initialization. The worker pool drains all
@@ -71,6 +105,11 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
+    /// Prefix tails are rank-local and never addressed through peer views.
+    pub fn mla_window_slots(&self) -> usize {
+        self.window_boundaries.len()
+    }
+
     pub fn bind_mla(&mut self, peers: &MlaPeers) -> Result<()> {
         let layout = self.mla_layout.context("missing MLA layout")?;
         let mut pages = self.usable_kv_blocks;
@@ -78,7 +117,9 @@ impl DeepseekV41Rank {
         for (rank, cell) in peers.0.iter().enumerate() {
             let shard = cell.get().context("missing MLA peer")?;
             ensure!(
-                shard.layout == layout
+                shard.layout.stride == layout.stride
+                    && shard.layout.slots == layout.slots
+                    && shard.layout.packed == layout.packed
                     && shard.layers == (self.start_layer, self.end_layer)
                     && shard.ratios == self.comp_cache_ratios
                     && shard.bases.len() == views.len(),

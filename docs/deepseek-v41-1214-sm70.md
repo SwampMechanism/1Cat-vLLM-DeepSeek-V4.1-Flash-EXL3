@@ -34,7 +34,7 @@ This reference retains the original non-cooperative, persistent Markov grid rend
 
 ## Rebuild the measured profile
 
-The checkout includes [Vision B](1214-vision.md). Historical text builds did not. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20313.
+This is the 1CatRT `b5c907b` port (ABI 20316), with [Vision B](1214-vision.md). Historical text builds did not include Vision. Benchmark tables in this guide are historical, not measurements of this port. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
 
 From the repository root, set `OUT` to a new absolute path **outside the checkout**. Populate the Cargo cache once if needed. The subsequent build runs offline. Use the feature and CMake flags below, not a default release.
 
@@ -57,6 +57,7 @@ feat=onecat-models/mla-compact-prefill,onecat-models/engram-fast-prep,onecat-mod
 feat+=,onecat-engine/pp-prefill-handoff,onecat-engine/pp-sparse-q,onecat-engine/pp-long-paired
 feat+=,onecat-engine/pp-compact-verify,onecat-engine/pp-owner-verify,onecat-engine/pp-graph-profile
 feat+=,onecat-engine/pp-stable-overlap,onecat-engine/pp-isolated-rows,onecat-engine/pp-c4-target
+feat+=,onecat-engine/pp-near-verify,onecat-engine/pp-mixed-pair,onecat-engine/pp-agent-cache
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DONECAT_TARGET_FAST=ON -DONECAT_GRAPH_TIMERS=ON -DONECAT_PROPOSAL_SHADOW=ON \
@@ -71,7 +72,7 @@ cli=$OUT/target/release/onecat
 ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram1214"
 ```
 
-The last `feat+=` line enables the [concurrent profile](1214-concurrency.md). These are Cargo features, **not** additional `serve` flags. `pp-c4-target` pulls in the isolated-row path and its dependencies; the full list above matches the benchmark build. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
+`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. The final line adds sampled verification at 8,192 tokens, fair turns and two-frame mixed prefill, and additional MLA snapshot slots subject to the full KV capacity requirement. Optional diagnostics `onecat-engine/pp-q-profile` and `onecat-engine/pp-c1-timing` are separate builds, not enabled here. These are Cargo features, **not** additional `serve` flags. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
 
 **For deployment, continue to [prepare the inputs](1214-inputs.md#external-inputs).** A regular workspace build does not create the offline example automatically.
 
@@ -97,7 +98,7 @@ cmake --build "$OUT/build" -j 3 --target test_mla_tp4 test_markov_groups
 )
 ```
 
-On a **reserved, idle** 8× V100 system only, confirm mapping, topology and library resolution before device tests. Adapt both masks to actual NVLink groups. Inspect `doctor --json` for `healthy=true`, 8 GPUs and ABI 20313. The CTest invocation below is for the second group, not 2 runs of the suite.
+On a **reserved, idle** 8× V100 system only, confirm mapping, topology and library resolution before device tests. Adapt both masks to actual NVLink groups. Inspect `doctor --json` for `healthy=true`, 8 GPUs and ABI 20316. The CTest invocation below is for the second group, not 2 runs of the suite.
 
 ```bash
 unset NVIDIA_VISIBLE_DEVICES
@@ -106,6 +107,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$cli" doctor --json
 ( cd "$OUT/build"
   export CUDA_VISIBLE_DEVICES=0
   ./test_radix_b1 --parallel
+  ./test_mxfp4_order
   ./test_sparse_q; ./test_exl3; ./test_graph_timers; ./test_radix_b1; ./test_markov_tile4; ./test_mla_layout
   for mask in 0,1,2,3 4,5,6,7; do
     export CUDA_VISIBLE_DEVICES=$mask

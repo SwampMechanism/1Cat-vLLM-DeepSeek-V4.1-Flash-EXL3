@@ -32,12 +32,16 @@ fn score_rows(bytes: usize, columns: usize, half: bool, fp32_limit: usize) -> us
 }
 
 // A short sampled graph may skip scoring entirely. Otherwise pad only the
-// score stripe, not the live KV or physical page table. Keep FP32 on the
-// same vector TP4 (0+2)+(1+3) reduction as in the full graphs. At <=256 KiB
-// LL would change the sum order; 12K columns are sufficient for K6, not K5
-// or a single decode row. Padding is masked using the live device position.
+// score stripe, not live KV or the physical page table. On v2 the aligned
+// FP32 stripes at H=8192 and 32768 (both ratios, both verify widths) fit the
+// same 6*80*256 uint4 TP4 LL path, summed in rank order. No compatibility
+// padding is needed for the new tier. Keep other captures unchanged.
 fn sampled_score_stride(columns: i32, rows: i32) -> i32 {
-    if columns <= 512 {
+    if columns <= 512
+        || (cfg!(feature = "pp-near-verify")
+            && matches!(rows, 5 | 6)
+            && matches!(columns, 4096 | 8192))
+    {
         return columns;
     }
     columns.max(match rows {
@@ -48,28 +52,9 @@ fn sampled_score_stride(columns: i32, rows: i32) -> i32 {
     })
 }
 
-#[test]
-fn short_graph_stride_preserves_reduction_and_fits_pages() {
-    for rows in [1, 5, 6] {
-        for horizon in [
-            512, 1024, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
-        ] {
-            for ratio in [1, 2] {
-                let n = horizon / ratio;
-                let stride = sampled_score_stride(n, rows);
-                assert!(stride >= n && stride <= 262_144 / ratio);
-                if n <= 512 {
-                    assert_eq!(n, stride);
-                } else {
-                    assert!(rows * stride * 4 > 256 * 1024 && (rows * stride) % 16 == 0);
-                }
-                if rows > 1 && horizon >= 32_768 {
-                    assert_eq!(stride, n);
-                }
-            }
-        }
-    }
-}
+#[cfg(test)]
+#[path = "mla_stride_tests.rs"]
+mod stride_tests;
 
 #[test]
 fn score_tile_covers_all_keys_and_expands_on_short_prefill() {

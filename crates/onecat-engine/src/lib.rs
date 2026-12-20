@@ -5,18 +5,33 @@ pub mod engine;
 #[cfg(test)]
 mod gguf_tokenizer_tests;
 mod packed_plan;
+mod pd_decode;
+pub mod pd_disagg;
+pub mod pd_wire;
 pub mod pp_worker;
 pub mod request;
 pub mod scheduler;
+pub mod tokenizer;
 
 pub use engine::{
     EngineStats, OnecatEngine, ResidentKvSummary, RollingThroughput, SpecGpuTimingSample,
     SpecGpuTimingSummary, SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
-pub use packed_plan::resolve_execution_plan;
+pub use onecat_plan::{PdRole, SchedulerPolicyConfig};
+pub use packed_plan::{resolve_execution_plan, resolve_execution_plan_with_scheduler};
+pub use pd_disagg::PdOrchestrator;
+pub use pd_wire::{
+    PdBoxFuture, PdHandshakeRequest, PdHandshakeResponse, PdPrefillRequest, PdPrefillResponse,
+    PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse, PdStatusSnapshot,
+    with_preferred_prefill_peer,
+};
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
-    SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
+    RequestTelemetry, SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
 };
-pub use scheduler::ContinuousScheduler;
+pub use scheduler::{
+    ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
+    decode_token_with_raw_bytes,
+};
+pub use tokenizer::{OnecatTokenizer, TekkenTokenizer, TokenizerDecode};

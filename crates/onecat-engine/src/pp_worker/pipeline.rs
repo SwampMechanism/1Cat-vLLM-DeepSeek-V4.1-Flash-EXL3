@@ -443,6 +443,8 @@ impl PpCoordinator {
     }
 
     pub(super) fn send_and_run_stage0(&mut self, frame: Arc<PpWireFrame>) -> Result<()> {
+        #[cfg(feature = "pp-c1-timing")]
+        let launch = self.c1.launch(&frame, self.stage0_pool.next_step_seq());
         let send = frame.encode_verify_send()?;
         for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
             match &send {
@@ -451,7 +453,11 @@ impl PpCoordinator {
             }
             .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
         }
+        #[cfg(feature = "pp-c1-timing")]
+        let sent = std::time::Instant::now();
         let _ = self.stage0_pool.execute_local_step(frame)?;
+        #[cfg(feature = "pp-c1-timing")]
+        self.c1.submitted(launch, sent);
         Ok(())
     }
 

@@ -52,11 +52,14 @@ pub trait TokenMaskProvider: Send + Sync {
     /// via [`Self::spec_verify_bitmasks`]. Providers that only implement single-step masking
     /// (e.g. stateful thinking-budget counters) return `false` so the scheduler stays on 1-token
     /// decode instead of bypassing the mask during MTP rounds.
-    fn supports_spec_verify(&self, prefix: &str) -> bool {
-        self.spec_verify_bitmasks(prefix, &[], 1).is_some()
-            || (!prefix.contains("</think>")
-                && self.spec_verify_bitmasks("</think>", &[], 1).is_some())
+    /// This capability check must never feed a synthetic prefix to a live matcher.
+    fn supports_spec_verify(&self, _prefix: &str) -> bool {
+        false
     }
+
+    /// Committed token IDs temporarily withheld by the incremental UTF-8 decoder.
+    /// A new snapshot replaces the previous suffix. It never includes draft tokens.
+    fn set_pending_tokens(&self, _tokens: &[u32]) {}
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +79,9 @@ pub struct SamplingParams {
     pub logprobs: bool,
     pub top_logprobs: usize,
     pub n: usize,
+    /// Optional stable caller/session fingerprint (hashed from OpenAI `user` / `session_id` or
+    /// Anthropic `metadata.user_id`) for SGLang-style per-session 2-turn soft radix protection.
+    pub session_id: Option<u64>,
 }
 
 impl Default for SamplingParams {
@@ -96,6 +102,7 @@ impl Default for SamplingParams {
             logprobs: false,
             top_logprobs: 0,
             n: 1,
+            session_id: None,
         }
     }
 }
@@ -169,6 +176,7 @@ pub enum FinishReason {
     Length,
     Cancelled,
     CapacityExceeded,
+    InternalError,
 }
 
 impl FinishReason {
@@ -177,7 +185,7 @@ impl FinishReason {
             Self::Stop => "stop",
             Self::Length => "length",
             Self::Cancelled => "stop",
-            Self::CapacityExceeded => "error",
+            Self::CapacityExceeded | Self::InternalError => "error",
         }
     }
 
@@ -185,6 +193,29 @@ impl FinishReason {
     pub fn is_capacity_error(self) -> bool {
         matches!(self, Self::CapacityExceeded)
     }
+
+    #[inline]
+    pub fn is_internal_error(self) -> bool {
+        matches!(self, Self::InternalError)
+    }
+
+    #[inline]
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::CapacityExceeded | Self::InternalError)
+    }
+}
+
+/// Per-request timing and speculative-decoding telemetry attached to the terminal `TokenOutput`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestTelemetry {
+    pub queue_s: f64,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub inference_s: f64,
+    pub ttft_s: f64,
+    pub num_spec_steps: usize,
+    pub num_draft_tokens: usize,
+    pub num_accepted_draft_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +229,8 @@ pub struct TokenOutput {
     pub logprob_info: Option<TokenLogprobInfo>,
     /// Exact stop sequence string that triggered `FinishReason::Stop`, if any.
     pub matched_stop: Option<String>,
+    /// Per-request timings and speculative decoding counters (populated on terminal token).
+    pub telemetry: Option<Box<RequestTelemetry>>,
 }
 
 /// Decoded multimodal image (or multi-frame video clip) attached to a `GenerateRequest`

@@ -160,6 +160,29 @@ pub(super) fn sample(
     Ok((proposals, q))
 }
 
+/// The one-hot suffix still carries all 16 original IDs, including zero-ticket
+/// bins. Keep them private to the producing trial, never in a log or on a slot.
+#[cfg(feature = "pp-q-profile")]
+#[derive(Clone)]
+pub(super) struct Candidates([[u32; WINNERS]; STEPS]);
+
+#[cfg(feature = "pp-q-profile")]
+impl Candidates {
+    pub(super) fn capture(q: &[u32]) -> Option<Self> {
+        if q.len() != WORDS {
+            return None;
+        }
+        let support = rows(q);
+        Some(Self(std::array::from_fn(|j| support[j].map(|[id, _]| id))))
+    }
+
+    pub(super) fn contains(&self, row: usize, correction: i32) -> bool {
+        self.0
+            .get(row)
+            .is_some_and(|ids| ids.contains(&(correction as u32)))
+    }
+}
+
 /// `tokens` includes the anchor. Even a shortened verify carries all five
 /// distributions; only the fifth proposal token itself can be absent.
 pub(super) fn validate(q: &[u32], tokens: &[i32], vocab: i32) -> Result<()> {

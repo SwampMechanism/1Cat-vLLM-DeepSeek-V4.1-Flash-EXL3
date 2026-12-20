@@ -33,6 +33,14 @@ impl PpCoordinator {
         scheduled: &crate::scheduler::ScheduledStep,
         scheduler: &crate::scheduler::ContinuousScheduler,
     ) -> Result<PpStepResult> {
+        #[cfg(feature = "pp-c1-timing")]
+        self.c1.enter(
+            scheduled,
+            self.pp_size == 2
+                && self.in_flight.is_empty()
+                && scheduler.running_count() == 1
+                && scheduler.waiting_count() == 0,
+        );
         self.bind_spec_slots(scheduled)?;
         // Observe KV/MLA block allocations, prefix hits, and evictions on Stage 0 (piggybacked
         // onto outgoing `PpWireFrame` with ZERO extra network RTT).
@@ -475,6 +483,8 @@ impl PpCoordinator {
                         _paired,
                         _groups,
                     ) = self.read_verify_reply()?;
+                    #[cfg(feature = "pp-c1-timing")]
+                    self.c1.reply(_paired, accepted_tokens.len());
                     if reply_mb_id != mb.micro_batch_id {
                         bail!(
                             "verify micro_batch_id mismatch: expected {}, got {reply_mb_id}",
@@ -696,6 +706,8 @@ impl PpCoordinator {
                     results[orig_i] = vec![tok];
                 }
             }
+            #[cfg(feature = "pp-c1-timing")]
+            self.c1.exit();
             return Ok(PpStepResult {
                 accepted_per_seq: results,
                 logprobs: None,

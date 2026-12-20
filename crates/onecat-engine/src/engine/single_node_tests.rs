@@ -8,9 +8,8 @@ use onecat_plan::ModelFamily;
 use onecat_weights::LoadTimings;
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::super::types::{ControlCmd, RankInitReport, SleepState};
+use super::super::types::{ControlCmd, EngineStats, RankInitReport, SleepState};
 use super::*;
-use crate::engine::EngineStats;
 use crate::request::{CancellationToken, FinishReason, GenerateRequest, SamplingParams};
 
 fn dummy_tokenizer() -> Arc<Tokenizer> {
@@ -40,9 +39,9 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
         dcp_size: 1,
         eos_token_ids: vec![63],
         prefill_lane: None,
+        scheduler_policy: Default::default(),
     }
 }
-
 fn mock_wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
         accel: None,
@@ -56,6 +55,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         mtp_captured_buckets: vec![1, 2, 4],
         mtp_lazy_buckets: vec![1, 2, 4, 8],
         captured_spec_ks: vec![(1, vec![2]), (2, vec![2]), (4, vec![2]), (8, vec![2])],
+        free_after_capture: 1 << 30,
         usable_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,
@@ -64,6 +64,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,
         supports_embeddings: true,
+        has_vision_tower: false,
     }
 }
 

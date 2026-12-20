@@ -306,8 +306,12 @@ fn sampled_keys_do_not_alias_base_or_each_other_and_tp4_counts_are_aligned() {
                     assert!(h <= 1024); // all visible keys, no score reduction
                     continue;
                 }
-                let scores = k * live.max(if k == 5 { 16_384 } else { 12_288 });
-                assert!(scores * 4 > 256 * 1024);
+                let scores = if h == 8192 {
+                    assert!(k * live <= 4 * 6 * 80 * 256);
+                    k * live
+                } else {
+                    k * live.max(if k == 5 { 16_384 } else { 12_288 })
+                };
                 assert!(scores.is_multiple_of(4 * 4)); // uint4 on each TP4 slice
                 assert!(scores * 4 <= 6 * 262_144 * 4);
             }

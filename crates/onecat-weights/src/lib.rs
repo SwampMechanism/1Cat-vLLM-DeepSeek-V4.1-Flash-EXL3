@@ -24,8 +24,14 @@ pub mod pack_dsv41;
 mod pack_dsv41_dspark;
 mod pack_dsv41_exl3;
 mod pack_dsv41_layers;
+pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_inkling2;
+pub mod pack_mistral5;
+mod pack_mistral5_layers;
+mod pack_mistral5_moe;
+mod pack_mistral5_vision;
+pub mod pack_muse_glimmer;
 pub mod pack_ops;
 pub mod pack_qwen4;
 mod pack_qwen4_aux;
@@ -34,6 +40,7 @@ pub mod pack_vision;
 pub mod pack_wna16;
 mod pack_wna16_pack;
 mod pack_wna16_unpack;
+pub mod preflight;
 pub mod rebalance_pp;
 pub mod safetensors;
 mod slice_io;
@@ -42,8 +49,9 @@ mod st_reader;
 mod stream_writer;
 
 pub use auto_pack::{
-    HfPackOptions, PackSummary, pack_hf_safetensors_to_onecw, pack_hf_safetensors_with_options,
-    resolve_or_prepare_pack_dir, resolve_or_prepare_pack_dir_with_options,
+    HfPackOptions, PackSummary, is_exl3_source, pack_hf_safetensors_to_onecw,
+    pack_hf_safetensors_with_options, resolve_or_prepare_pack_dir,
+    resolve_or_prepare_pack_dir_with_options,
 };
 pub use cache::{PackCache, PackCacheKey, TempPackDir};
 pub use exl3::{EXL3_MUL1_LAYOUT, exl3_tp_slice, is_exl3_stage, validate_exl3_mul1_v1};
@@ -62,7 +70,7 @@ pub use gguf::{
 pub use gguf_pack::{
     GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
     is_gguf_pack_tokenizer_current, pack_gguf_to_onecw, pack_gguf_to_onecw_with_dflash2,
-    refresh_gguf_tokenizer_in_pack, synthesize_gguf_tokenizer_json,
+    refresh_gguf_tokenizer_in_pack, synthesize_gguf_config_json, synthesize_gguf_tokenizer_json,
 };
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,
@@ -85,8 +93,16 @@ pub use pack_dsv41::{
 };
 pub use pack_dsv41_dspark::{DSPARK_MAX_LOCAL_INTER, paired_dspark_dir};
 pub use pack_dsv41_exl3::pack_exl3_1214_bank;
+pub use pack_engram::{
+    ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,
+};
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
+pub use pack_mistral5::{Mistral5PackOptions, pack_mistral5_to_onecw, shard_gdp_householder_rows};
+pub use pack_muse_glimmer::{
+    MUSE_GLIMMER_VOCAB_ALIGN, MuseGlimmerPackMeta, MuseGlimmerPackOptions,
+    muse_glimmer_padded_vocab, pack_muse_glimmer_to_onecw, parse_muse_glimmer_meta,
+};
 pub use pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw, pack_qwen4_to_onecw_with_mtp};
 pub use pack_vision::{
     VisionTensorEntry, collect_vision_tensors, emit_vision_tensors_for_rank,
@@ -95,6 +111,10 @@ pub use pack_vision::{
 pub use pack_wna16::{
     Wna16Config, Wna16Linear, Wna16Method, detect_wna16_config, extract_wna16_linear,
     pack_wna16_to_onecw, prepack_wna16_to_qpn,
+};
+pub use preflight::{
+    ExternalDraftKind, ValidatedOverlays, format_pack_mismatch_error, validate_onecw_pack_for_plan,
+    validate_overlays_for_source,
 };
 pub use rebalance_pp::{
     RebalanceRankSummary, RebalanceStageRequest, RebalanceSummary, rebalance_onecw_pp4,

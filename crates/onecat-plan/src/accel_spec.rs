@@ -21,17 +21,27 @@ const MAX_ONECW_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Deserialize)]
 struct MinimalOnecwManifest {
     #[serde(default)]
-    tensors: Vec<MinimalTensorName>,
+    arena_bytes: u64,
+    #[serde(default)]
+    tensors: Vec<MinimalTensorMeta>,
 }
 
 #[derive(Deserialize)]
-struct MinimalTensorName {
+struct MinimalTensorMeta {
     name: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    nbytes: u64,
+    #[serde(default)]
+    dtype: String,
+    #[serde(default)]
+    layout: String,
 }
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
 /// and sidecars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DrafterPresence {
     pub(crate) has_dflash2: bool,
     pub(crate) has_dflash2_selector: bool,
@@ -39,10 +49,27 @@ pub(crate) struct DrafterPresence {
     pub(crate) has_dspark: bool,
 }
 
+/// Read-only `.1cw` manifest summary from `rank0.1cw` used by both speculative routing and
+/// accurate pre-load VRAM budgeting without loading weights onto GPUs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OnecwPackProbe {
+    pub(crate) drafters: DrafterPresence,
+    pub(crate) arena_bytes: u64,
+    pub(crate) use_hc: bool,
+    pub(crate) has_qsa_indexer: bool,
+    pub(crate) mtp_kv_layers: usize,
+    pub(crate) has_raw_nvfp4_moe: bool,
+    pub(crate) has_fp8_block_moe: bool,
+    /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
+    pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
+    /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
+    pub(crate) df_sliding_window: Option<i32>,
+}
+
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
-/// packed speculative drafter weights without requiring `pack_meta.json` or depending on
-/// `onecat-weights`.
-pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
+/// packed speculative drafter weights, exact rank-0 arena size, and structural features without
+/// requiring `pack_meta.json` or depending on `onecat-weights`.
+pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     if pack_dir.as_os_str().is_empty() {
         return None;
     }
@@ -63,6 +90,9 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
     let manifest_bytes = u64::from_le_bytes([
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
     ]);
+    let data_offset = u64::from_le_bytes([
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+    ]);
     if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
         return None;
     }
@@ -72,15 +102,27 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
     let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
 
     let mut has_df_meta = false;
+    let mut df_meta_span: Option<(u64, u64)> = None;
     let mut has_df_fc = false;
     let mut has_sel_hp = false;
     let mut has_sel_pred = false;
     let mut has_sel_succ = false;
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
+    let mut use_hc = false;
+    let mut has_qsa_indexer = false;
+    let mut mtp_layer_mask: u16 = 0;
+    let mut has_raw_nvfp4_moe = false;
+    let mut has_fp8_block_moe = false;
     for t in &manifest.tensors {
-        match t.name.as_str() {
-            "dflash2.meta" | "dflash2.config_meta" => has_df_meta = true,
+        let name = t.name.as_str();
+        match name {
+            "dflash2.meta" | "dflash2.config_meta" => {
+                has_df_meta = true;
+                if t.nbytes >= 24 && (df_meta_span.is_none() || name == "dflash2.config_meta") {
+                    df_meta_span = Some((t.offset, t.nbytes));
+                }
+            }
             "dflash2.fc.weight" | "dflash2.fc.weight_packed" | "dflash2.fc.qweight" => {
                 has_df_fc = true;
             }
@@ -95,20 +137,94 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
             | "mtp.fc_embedding.qweight"
             | "mtp.pre_projection.weight"
             | "mtp.pre_projection.weight_packed"
-            | "mtp.pre_projection.qweight" => {
+            | "mtp.pre_projection.qweight"
+            | "mtp.eh_proj.weight"
+            | "mtp.eh_proj.weight_packed"
+            | "mtp.eh_proj.qweight" => {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
+            "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
+        }
+        if name.contains(".indexer.index_qk_proj.")
+            || name.contains(".indexer.k_proj.")
+            || name.contains(".indexer.wk.")
+        {
+            has_qsa_indexer = true;
+        }
+        if let Some(rest) = name.strip_prefix("mtp.layers.")
+            && let Some((idx_str, suffix)) = rest.split_once('.')
+            && matches!(
+                suffix,
+                "self_attn.q_proj.weight"
+                    | "self_attn.q_proj.weight_packed"
+                    | "self_attn.q_proj.qweight"
+            )
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < 16
+        {
+            mtp_layer_mask |= 1u16 << idx;
+        }
+        if name.ends_with(".experts.w13.weight_packed")
+            && t.layout.eq_ignore_ascii_case("nvfp4_raw")
+        {
+            has_raw_nvfp4_moe = true;
+        }
+        if name.ends_with(".experts.w13.weight")
+            && t.dtype.eq_ignore_ascii_case("fp8_e4m3")
+            && t.layout.eq_ignore_ascii_case("fp8_block32")
+        {
+            has_fp8_block_moe = true;
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    Some(DrafterPresence {
-        has_dflash2,
-        has_dflash2_selector: has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ,
-        has_mtp: has_mtp_fc,
-        has_dspark: has_dspark_meta,
+    let (df_kv_geom, df_sliding_window) = if has_dflash2
+        && let Some((off, nbytes)) = df_meta_span
+        && let Some(pos) = data_offset.checked_add(off)
+    {
+        let read_len = (nbytes as usize).min(44);
+        let mut raw = [0u8; 44];
+        if read_len >= 24
+            && file.seek(SeekFrom::Start(pos)).is_ok()
+            && file.read_exact(&mut raw[..read_len]).is_ok()
+        {
+            let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+            let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
+            let geom = if layers > 0 && kv_heads > 0 && head_dim > 0 {
+                Some((layers as usize, kv_heads as usize, head_dim as usize))
+            } else {
+                None
+            };
+            let win = (read_len >= 44).then(|| r(40)).filter(|&w| w > 0);
+            (geom, win)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
+    Some(OnecwPackProbe {
+        drafters: DrafterPresence {
+            has_dflash2,
+            has_dflash2_selector: has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ,
+            has_mtp: has_mtp_fc,
+            has_dspark: has_dspark_meta,
+        },
+        arena_bytes: manifest.arena_bytes,
+        use_hc,
+        has_qsa_indexer,
+        mtp_kv_layers,
+        has_raw_nvfp4_moe,
+        has_fp8_block_moe,
+        df_kv_geom,
+        df_sliding_window,
     })
+}
+
+pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
+    probe_onecw_pack(pack_dir).map(|p| p.drafters)
 }
 
 /// Canonical DFlash2 presence check shared by `ModelConfig::load`, `onecat plan`, `bench`,
@@ -130,6 +246,16 @@ pub(crate) fn resolve_drafter_presence(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
 ) -> DrafterPresence {
+    // The admitted EXL3 PP contract overrides stale pack_meta or a sibling draft.
+    // PP1 validates its own DSpark sidecar; PP0 only schedules and verifies.
+    if model_cfg.family == ModelFamily::DeepseekV41
+        && model_cfg.quant_scheme == crate::QuantScheme::Exl3Mul1
+    {
+        return DrafterPresence {
+            has_dspark: config.mtp_steps == crate::exl3::DRAFT_STEPS,
+            ..Default::default()
+        };
+    }
     let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
         config.pack_dir.as_path()
     } else {
@@ -163,12 +289,6 @@ pub(crate) fn resolve_drafter_presence(
         })
     };
     let has_dspark = match model_cfg.family {
-        // EXL3 uses an explicit PP contract: PP1 must pass the complete sidecar
-        // admission in Exl3Stage::resolve, PP0 only schedules and verifies. Do not
-        // infer PP0's mode from rank0.1cw in a sibling cache or a stale pack_meta.
-        ModelFamily::DeepseekV41 if model_cfg.quant_scheme == crate::QuantScheme::Exl3Mul1 => {
-            config.mtp_steps == crate::exl3::DRAFT_STEPS
-        }
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
                 v
@@ -223,7 +343,11 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
 }
 
 fn has_dspark_sidecar(pack_dir: &Path) -> bool {
+    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let candidates = [
+        explicit,
         Some(pack_dir.join("dspark")),
         Some(pack_dir.join("dsv41_dspark")),
         pack_dir.parent().map(|p| p.join("dspark")),
@@ -393,6 +517,62 @@ pub(crate) fn resolve_spec(
                 ),
                 k,
             )
+        }
+        ModelFamily::Mistral5 => {
+            if drafter.has_dflash2 {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "Mistral 5 uses built-in MTP3 and does not yet support external DFlash2 drafters",
+                    ),
+                    0,
+                )
+            } else if drafter.has_mtp {
+                let max_depth = if model_cfg.mtp_depth > 0 {
+                    model_cfg.mtp_depth
+                } else {
+                    3
+                };
+                let mk = k.min(max_depth).min(5);
+                let mode = spec_mode_label(config, model_cfg, mk);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::MtpAutoregressive,
+                        format!(
+                            "Mistral5 MTP-{mk} ({mode}, 1L depth={max_depth}) autoregressive draft + {n_layers}L verify"
+                        ),
+                    ),
+                    mk,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no built-in MTP drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
+        }
+        ModelFamily::MuseGlimmer => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!("DFlash2-{k} ({mode}) parallel block draft + {n_layers}L verify"),
+                    ),
+                    k,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 sidecar drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
         }
         ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
             let mode = spec_mode_label(config, model_cfg, k);

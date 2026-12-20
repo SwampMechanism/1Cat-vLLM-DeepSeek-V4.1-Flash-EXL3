@@ -39,7 +39,16 @@ fn test_openai_tool_choice_parallel_false_and_n_seed_derivation() {
         derive_choice_seeds(req.seed, req.n.unwrap()),
         vec![100, 101, 102]
     );
-    assert_eq!(derive_choice_seeds(None, 2), vec![42, 43]);
+    let random_a = derive_choice_seeds(None, 2);
+    let random_b = derive_choice_seeds(None, 2);
+    assert_eq!(random_a.len(), 2);
+    assert_eq!(random_a[1], random_a[0].wrapping_add(1));
+    assert_eq!(random_b.len(), 2);
+    assert_eq!(random_b[1], random_b[0].wrapping_add(1));
+    assert_ne!(
+        random_a[0], random_b[0],
+        "omitted seed must generate fresh entropy across requests"
+    );
 
     let choice = parse_openai_tool_choice(req.tool_choice.as_ref()).unwrap();
     assert_eq!(choice, ToolChoice::Named("get_weather".to_string()));
@@ -145,6 +154,7 @@ fn make_test_token(
         completion_tokens,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     }
 }
 
@@ -166,7 +176,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     )
     .await;
     assert_eq!(chat_zero.finish, None);
@@ -180,6 +190,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        0,
         Instant::now(),
         |_| String::new(),
         |_| String::new(),
@@ -199,7 +210,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     )
     .await;
     assert_eq!(chat_partial.finish, None);
@@ -214,6 +225,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        0,
         Instant::now(),
         |_| String::new(),
         |_| String::new(),
@@ -235,7 +247,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     )
     .await;
     assert_eq!(chat_stop.finish, Some(FinishReason::Stop));
@@ -251,6 +263,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        0,
         Instant::now(),
         |_| String::new(),
         |_| String::new(),
@@ -301,7 +314,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
             false,
             false,
             Instant::now(),
-            |_| String::new(),
+            |_| (String::new(), None),
         )
     }))
     .await;
@@ -348,6 +361,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
             Arc::clone(&metrics),
             false,
             false,
+            0,
             Instant::now(),
             |_| String::new(),
             |_| String::new(),
@@ -415,7 +429,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
         false,
         false,
         Instant::now(),
-        |_| String::new(),
+        |_| (String::new(), None),
     ));
     assert!(fut.as_mut().now_or_never().is_none());
     assert!(!cancel.is_cancelled());
@@ -631,4 +645,126 @@ fn test_rsi0042_tokenize_chat_parity_and_stable_prefix_across_tool_choices() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn issue_1925_default_chat_template_kwargs_merges_with_request_precedence() {
+    use crate::openai::openai_prompt::{
+        apply_default_kwargs_for_responses, merge_chat_template_kwargs,
+    };
+    let defs: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "enable_thinking": true,
+        "reasoning_effort": "medium",
+        "custom_flag": 42
+    }))
+    .unwrap();
+
+    // 1. Omitted request kwargs inherits all server defaults.
+    let m1 = merge_chat_template_kwargs(Some(&defs), None, false, false).unwrap();
+    assert_eq!(m1["reasoning_effort"], "medium");
+    assert_eq!(m1["enable_thinking"], true);
+    assert_eq!(m1["custom_flag"], 42);
+
+    // 2. Per-request kwargs overrides matching keys while preserving others.
+    let req_kw: serde_json::Map<String, Value> =
+        serde_json::from_value(json!({"reasoning_effort": "low"})).unwrap();
+    let m2 = merge_chat_template_kwargs(Some(&defs), Some(req_kw), false, false).unwrap();
+    assert_eq!(m2["reasoning_effort"], "low");
+    assert!(!m2.contains_key("enable_thinking"));
+    assert_eq!(m2["custom_flag"], 42);
+
+    // 3. Explicit top-level `enable_thinking` / `reasoning_effort` suppress conflicting defaults.
+    let m3 = merge_chat_template_kwargs(Some(&defs), None, true, true).unwrap();
+    assert!(!m3.contains_key("enable_thinking"));
+    assert!(!m3.contains_key("reasoning_effort"));
+    assert_eq!(m3["custom_flag"], 42);
+
+    // 4. Responses helper applies default `enable_thinking` when omitted and preserves explicit override.
+    let (et_def, extra_def) = apply_default_kwargs_for_responses(Some(&defs), None, false);
+    assert_eq!(et_def, Some(true));
+    assert_eq!(extra_def.unwrap()["reasoning_effort"], "medium");
+    let (et_exp, extra_exp) = apply_default_kwargs_for_responses(Some(&defs), Some(false), true);
+    assert_eq!(et_exp, Some(false));
+    assert!(!extra_exp.unwrap().contains_key("reasoning_effort"));
+}
+
+#[test]
+fn issue_1944_chat_sse_emits_per_request_timings_and_spec_decode_metrics() {
+    let parser = OutputStreamParser::new(ParserFamily::Qwen, false, false, false);
+    let mut driver = ChatSseDriver::new(
+        "chatcmpl-1944".to_string(),
+        "qwen4".to_string(),
+        123,
+        true,
+        35,
+        parser,
+    );
+    let _ = driver.push_token_full("1, 2", None, 35, 32, 2, None, None);
+    driver.set_request_telemetry(onecat_engine::RequestTelemetry {
+        queue_s: 0.002,
+        prefill_s: 0.045,
+        decode_s: 0.250,
+        inference_s: 0.295,
+        ttft_s: 0.047,
+        num_spec_steps: 28,
+        num_draft_tokens: 112,
+        num_accepted_draft_tokens: 71,
+    });
+    let fin = driver.push_token_full(", 3", Some(FinishReason::Stop), 35, 32, 100, None, None);
+    let usage_chunk: Value = serde_json::from_str(fin.last().unwrap()).unwrap();
+    assert_eq!(usage_chunk["usage"]["prompt_tokens"], 35);
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 100);
+    assert!(
+        (usage_chunk["usage"]["timings"]["prefill_s"]
+            .as_f64()
+            .unwrap()
+            - 0.045)
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (usage_chunk["usage"]["timings"]["decode_s"]
+            .as_f64()
+            .unwrap()
+            - 0.250)
+            .abs()
+            < 1e-9
+    );
+    assert!((usage_chunk["usage"]["timings"]["ttft_s"].as_f64().unwrap() - 0.047).abs() < 1e-9);
+    assert_eq!(
+        usage_chunk["metrics"]["speculative_decoding"]["num_spec_steps"],
+        28
+    );
+    assert_eq!(
+        usage_chunk["metrics"]["speculative_decoding"]["num_draft_tokens"],
+        112
+    );
+    assert_eq!(
+        usage_chunk["metrics"]["speculative_decoding"]["num_accepted_draft_tokens"],
+        71
+    );
+
+    // Non-speculative request omits `metrics` while still including `usage.timings`.
+    let mut no_spec = ChatSseDriver::new(
+        "chatcmpl-1944-nospec".to_string(),
+        "qwen4".to_string(),
+        124,
+        true,
+        16,
+        OutputStreamParser::new(ParserFamily::Qwen, false, false, false),
+    );
+    no_spec.set_request_telemetry(onecat_engine::RequestTelemetry {
+        queue_s: 0.0,
+        prefill_s: 0.01,
+        decode_s: 0.05,
+        inference_s: 0.06,
+        ttft_s: 0.01,
+        num_spec_steps: 0,
+        num_draft_tokens: 0,
+        num_accepted_draft_tokens: 0,
+    });
+    let fin2 = no_spec.push_token_full("ok", Some(FinishReason::Stop), 16, 0, 1, None, None);
+    let u2: Value = serde_json::from_str(fin2.last().unwrap()).unwrap();
+    assert!(u2["usage"]["timings"]["prefill_s"].is_number());
+    assert!(u2.get("metrics").is_none());
 }

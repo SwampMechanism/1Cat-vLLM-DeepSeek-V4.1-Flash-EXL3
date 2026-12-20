@@ -59,6 +59,11 @@ impl Exl3Stage {
             rep("ffn_norm.weight", &[5120])?;
             rep("ffn.gate.weight", &[384, 5120])?;
             exact(&format!("{lp}.ffn.gate.bias"), "fp32", true, &[384])?;
+            // Pre-release packs can source this bias alongside the native ViT.
+            let vision_bias = format!("{lp}.ffn.gate.bias_vl");
+            if lookup(&vision_bias).is_some() {
+                exact(&vision_bias, "fp32", true, &[384])?;
+            }
             ensure!(
                 fp8("ffn.shared_experts.gate_up_proj", false)? == (1152, 5120)
                     && fp8("ffn.shared_experts.down_proj", false)? == (5120, 576),

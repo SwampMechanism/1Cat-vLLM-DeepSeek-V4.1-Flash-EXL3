@@ -3,13 +3,63 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use onecat_plan::{
+    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
+    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+};
+
+/// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct SchedulerCliArgs {
+    /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
+    #[arg(long, default_value = "lpm")]
+    pub(crate) schedule_policy: String,
+    /// Prefix state-checkpoint eviction policy: `state_cost` (FlashStates, default) or `lru`.
+    #[arg(long, default_value = "state_cost")]
+    pub(crate) radix_eviction_policy: String,
+    /// Multi-turn hybrid checkpoint retention level: `minimal`, `fork_endpoint` (default), or `chunked`.
+    #[arg(long, default_value = "fork_endpoint")]
+    pub(crate) hybrid_checkpoints_level: String,
+    /// Admission KV watermark conservativeness multiplier in [0.0, 4.0] (default: 1.0).
+    #[arg(long, default_value_t = DEFAULT_SCHEDULE_CONSERVATIVENESS)]
+    pub(crate) schedule_conservativeness: f32,
+    /// Upper bound on post-headroom VRAM for hybrid/SWA prefix snapshots [0.05, 0.55] (default: 0.50).
+    /// GDN also reserves at least 75% for KV and respects context and slot limits.
+    #[arg(long, default_value_t = DEFAULT_PREFIX_STATE_VRAM_RATIO)]
+    pub(crate) prefix_state_vram_ratio: f32,
+    /// Disaggregated Prefill/Decode cluster role: `colocated` (default), `prefill`, or `decode`.
+    #[arg(long, default_value = "colocated")]
+    pub(crate) pd_role: String,
+    /// Reduce private Mini-PD scratch and start a lone long prompt on the main stream.
+    /// Keeps the existing hardware requirements and restricted chunk size.
+    #[arg(long)]
+    pub(crate) compact_prefill_lane: bool,
+}
+
+impl SchedulerCliArgs {
+    pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
+        let cfg = SchedulerPolicyConfig {
+            schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
+            radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
+            hybrid_checkpoints_level: HybridCheckpointLevelKind::parse_str(
+                &self.hybrid_checkpoints_level,
+            )?,
+            schedule_conservativeness: self.schedule_conservativeness,
+            prefix_state_vram_ratio: self.prefix_state_vram_ratio,
+            pd_role: PdRole::parse_str(&self.pd_role)?,
+            compact_prefill_lane: self.compact_prefill_lane,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "onecat",
     version,
-    about = "1Cat-vLLM — Pure Rust + CUDA C++ SM70 (Tesla V100) Inference Engine"
+    about = "1CatRT — Pure Rust + AOT CUDA SM70 (Tesla V100) Inference Engine"
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -86,8 +136,9 @@ pub(crate) enum Commands {
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
         #[arg(long)]
         max_context: Option<usize>,
-        #[arg(long, default_value_t = 64)]
-        max_concurrency: usize,
+        /// Maximum concurrent active sequences (default: VRAM-aware auto, up to 64).
+        #[arg(long)]
+        max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
@@ -111,6 +162,23 @@ pub(crate) enum Commands {
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        scheduler: SchedulerCliArgs,
+    },
+
+    /// Generate the DeepSeek-V4.1 Engram sidecar set (engram_hash / engram_small safetensors
+    /// and per-layer `engram-XX.rows` + `.json`) from a HuggingFace checkpoint (#1887).
+    Engram {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Engram layer ids (default: `engram_layer_ids` from the model's config.json).
+        #[arg(long, value_delimiter = ',')]
+        layers: Vec<usize>,
+        /// Skip the rows read-back CRC verification after writing.
+        #[arg(long)]
+        no_verify: bool,
     },
 
     /// Pack a HuggingFace Safetensors directory or GGUF file into `.1cw` v1 rank files (pure Rust).
@@ -303,6 +371,8 @@ pub(crate) enum Commands {
         /// Optional low-overhead CUDA Event GPU breakdown timing for speculative draft vs target verify (off by default).
         #[arg(long)]
         spec_gpu_timing: bool,
+        #[command(flatten)]
+        scheduler: SchedulerCliArgs,
     },
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
@@ -339,8 +409,9 @@ pub(crate) enum Commands {
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
         #[arg(long)]
         max_context: Option<usize>,
-        #[arg(long, default_value_t = 64)]
-        max_concurrency: usize,
+        /// Maximum concurrent active sequences (default: VRAM-aware auto, up to 64).
+        #[arg(long)]
+        max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
         #[arg(long, default_value = "fp16")]
@@ -353,6 +424,9 @@ pub(crate) enum Commands {
         /// Force greedy sampling (temperature=0.0) when clients omit sampling params, ignoring generation_config.json.
         #[arg(long)]
         default_greedy: bool,
+        /// Optional default JSON object merged under per-request `chat_template_kwargs` (request wins), e.g. `{"enable_thinking":true,"reasoning_effort":"medium"}`.
+        #[arg(long, value_name = "JSON")]
+        default_chat_template_kwargs: Option<String>,
         /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
@@ -392,19 +466,33 @@ pub(crate) enum Commands {
         /// Maximum concurrent in-flight/queued requests before HTTP 429 rejection (default: 256).
         #[arg(long, default_value_t = 256)]
         max_queue_depth: usize,
-        /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 600).
-        #[arg(long, default_value_t = 600)]
+        /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 3000).
+        #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
         /// Preload one or more LoRA adapters at startup (`NAME=PATH`, repeatable).
         #[arg(long = "lora", value_name = "NAME=PATH")]
         lora: Vec<String>,
+        /// Comma-separated Prefill cluster URLs for `--pd-role decode` (e.g. http://127.0.0.1:18000).
+        #[arg(long, value_delimiter = ',')]
+        pd_prefill: Vec<String>,
+        /// Minimum prompt tokens to offload to remote Prefill in `--pd-role decode` mode (default: 0 = all).
+        #[arg(long, default_value_t = 0)]
+        pd_min_prompt: usize,
+        #[command(flatten)]
+        scheduler: SchedulerCliArgs,
     },
 
-    /// Launch SGLang-style Prefix-Aware DP Load Balancer unifying multiple 1Cat-vLLM worker nodes.
+    /// Launch SGLang-style Prefix-Aware DP or Disaggregated PD Load Balancer (`--workers` or `--prefill` + `--decode`).
     Router {
-        /// Comma-separated list of worker base URLs (e.g. http://10.10.3.11:18000,http://10.10.3.12:18000).
-        #[arg(long, value_delimiter = ',', required = true)]
+        /// Comma-separated list of colocated DP worker base URLs (e.g. http://10.10.3.11:18000,http://10.10.3.12:18000).
+        #[arg(long, value_delimiter = ',', required_unless_present_any = ["prefill", "decode"])]
         workers: Vec<String>,
+        /// Comma-separated list of Prefill cluster base URLs for disaggregated PD routing.
+        #[arg(long, value_delimiter = ',')]
+        prefill: Vec<String>,
+        /// Comma-separated list of Decode cluster base URLs for disaggregated PD routing.
+        #[arg(long, value_delimiter = ',')]
+        decode: Vec<String>,
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
         #[arg(long, default_value_t = 18000)]
@@ -424,10 +512,27 @@ pub(crate) enum Commands {
         /// Maximum HTTP request body size in MiB (default: 32).
         #[arg(long, default_value_t = 32)]
         max_body_mb: usize,
-        /// Upstream proxy request timeout in seconds (default: 600).
-        #[arg(long, default_value_t = 600)]
+        /// Upstream proxy request timeout in seconds (default: 3000).
+        #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
     },
+}
+
+/// Parse a `--default-chat-template-kwargs <JSON>` CLI flag into a JSON object map.
+pub(crate) fn parse_default_chat_template_kwargs(
+    raw: &str,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid --default-chat-template-kwargs JSON '{raw}': {err} (expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}')"
+        )
+    })?;
+    match val {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => anyhow::bail!(
+            "invalid --default-chat-template-kwargs '{raw}': expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}'"
+        ),
+    }
 }
 
 /// Parse a `--lora NAME=PATH` CLI specification into `(adapter_name, adapter_dir)`.
@@ -446,6 +551,23 @@ pub(crate) fn parse_lora_spec(spec: &str) -> anyhow::Result<(String, PathBuf)> {
         anyhow::bail!("invalid --lora specification '{spec}': adapter path must not be empty");
     }
     Ok((name.to_string(), PathBuf::from(path)))
+}
+
+/// Resolves `--max-concurrency` for `onecat plan` and `onecat serve`.
+///
+/// - Omitted (`None`): returns `0`, letting `SM70ExecutionPlan::resolve` pick the highest healthy
+///   VRAM-aware concurrency (up to 64) without starving context or GDN prefix snapshots.
+/// - Explicit (`Some(n)`): validates `n >= 1` and passes `n` verbatim (never silently downgraded).
+pub(crate) fn resolve_explicit_or_auto_concurrency(
+    max_concurrency: Option<usize>,
+) -> anyhow::Result<usize> {
+    match max_concurrency {
+        None => Ok(0),
+        Some(0) => anyhow::bail!(
+            "--max-concurrency must be >= 1 (omit --max-concurrency for VRAM-aware auto)"
+        ),
+        Some(n) => Ok(n),
+    }
 }
 
 /// Resolves the engine resource concurrency cap for `onecat bench`.
@@ -498,299 +620,5 @@ pub(crate) fn resolve_bench_max_context(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verify_fixed_width_is_local_only() {
-        let args = ["onecat", "verify", "--model", "m", "--no-spec-dynamic"];
-        let cli = Cli::try_parse_from(args).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Verify {
-                no_spec_dynamic: true,
-                ..
-            }
-        ));
-        assert!(
-            Cli::try_parse_from(args.into_iter().chain(["--base-url", "http://localhost"]))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn cli_phase1_commercial_defaults_and_flags_parse() {
-        let cli = Cli::try_parse_from(["onecat", "serve", "--model", "/models/qwen"]).unwrap();
-        match cli.command {
-            Commands::Serve {
-                hicache_gb,
-                no_spec_dynamic,
-                otel_endpoint,
-                ..
-            } => {
-                assert_eq!(hicache_gb, 0.0);
-                assert!(!no_spec_dynamic);
-                assert!(otel_endpoint.is_none());
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        let cli = Cli::try_parse_from([
-            "onecat",
-            "serve",
-            "--model",
-            "/models/qwen",
-            "--hicache-gb",
-            "32.5",
-            "--no-spec-dynamic",
-            "--otel-endpoint",
-            "http://127.0.0.1:4318/v1/traces",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Serve {
-                hicache_gb,
-                no_spec_dynamic,
-                otel_endpoint,
-                ..
-            } => {
-                assert_eq!(hicache_gb, 32.5);
-                assert!(no_spec_dynamic);
-                assert_eq!(
-                    otel_endpoint.as_deref(),
-                    Some("http://127.0.0.1:4318/v1/traces")
-                );
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        let bench = Cli::try_parse_from([
-            "onecat",
-            "bench",
-            "--model",
-            "/models/qwen",
-            "--hicache-gb",
-            "16",
-            "--no-spec-dynamic",
-        ])
-        .unwrap();
-        match bench.command {
-            Commands::Bench {
-                hicache_gb,
-                no_spec_dynamic,
-                ..
-            } => {
-                assert_eq!(hicache_gb, 16.0);
-                assert!(no_spec_dynamic);
-            }
-            other => panic!("expected Bench, got {other:?}"),
-        }
-
-        let router = Cli::try_parse_from([
-            "onecat",
-            "router",
-            "--workers",
-            "http://127.0.0.1:18000,http://127.0.0.1:18001",
-            "--tokenizer",
-            "/models/qwen/tokenizer.json",
-        ])
-        .unwrap();
-        match router.command {
-            Commands::Router { tokenizer, .. } => {
-                assert_eq!(
-                    tokenizer,
-                    Some(PathBuf::from("/models/qwen/tokenizer.json"))
-                );
-            }
-            other => panic!("expected Router, got {other:?}"),
-        }
-
-        let serve_auto = Cli::try_parse_from([
-            "onecat",
-            "serve",
-            "--model",
-            "/models/qwen",
-            "--served-model-name",
-            "qwen4-alias",
-            "--dflash2-dir",
-            "/models/dflash2",
-            "--allowed-local-media-path",
-            "/data/imgs,/tmp/imgs",
-        ])
-        .unwrap();
-        match serve_auto.command {
-            Commands::Serve {
-                max_context,
-                served_name,
-                dflash2_dir,
-                allowed_local_media_path,
-                tp,
-                min_sm_clock,
-                default_greedy,
-                ..
-            } => {
-                assert_eq!(max_context, None);
-                assert_eq!(tp, None);
-                assert_eq!(min_sm_clock, None);
-                assert!(!default_greedy);
-                assert_eq!(served_name.as_deref(), Some("qwen4-alias"));
-                assert_eq!(dflash2_dir, Some(PathBuf::from("/models/dflash2")));
-                assert_eq!(allowed_local_media_path.len(), 2);
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        let doc = Cli::try_parse_from(["onecat", "doctor", "--json"]).unwrap();
-        assert!(matches!(doc.command, Commands::Doctor { json: true, .. }));
-        let pl = Cli::try_parse_from(
-            "onecat plan --model stage1 --pp 2 --pp-stage 1 --json".split_whitespace(),
-        )
-        .unwrap();
-        assert!(matches!(
-            pl.command,
-            Commands::Plan {
-                pp: 2,
-                pp_stage: 1,
-                json: true,
-                max_context: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn cli_serve_lora_flags_and_spec_parser() {
-        let cli = Cli::try_parse_from([
-            "onecat",
-            "serve",
-            "--model",
-            "/models/qwen",
-            "--lora",
-            "sql=/models/loras/sql",
-            "--lora",
-            "code=/models/loras/code=v2",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Serve { lora, .. } => {
-                assert_eq!(
-                    lora,
-                    vec![
-                        "sql=/models/loras/sql".to_string(),
-                        "code=/models/loras/code=v2".to_string()
-                    ]
-                );
-                let parsed: Vec<_> = lora.iter().map(|s| parse_lora_spec(s).unwrap()).collect();
-                assert_eq!(
-                    parsed,
-                    vec![
-                        ("sql".to_string(), PathBuf::from("/models/loras/sql")),
-                        ("code".to_string(), PathBuf::from("/models/loras/code=v2")),
-                    ]
-                );
-            }
-            other => panic!("expected Serve, got {other:?}"),
-        }
-
-        assert_eq!(
-            parse_lora_spec("  adapter-a = /tmp/lora_a  ").unwrap(),
-            ("adapter-a".to_string(), PathBuf::from("/tmp/lora_a"))
-        );
-        assert!(parse_lora_spec("missing_equals").is_err());
-        assert!(parse_lora_spec("=/tmp/lora").is_err());
-        assert!(parse_lora_spec("name=").is_err());
-        assert!(parse_lora_spec("   =   ").is_err());
-        assert!(parse_lora_spec("").is_err());
-    }
-
-    #[test]
-    fn bench_prefix_mode_defaults_to_cold_and_accepts_warm() {
-        let default_bench = Cli::try_parse_from(["onecat", "bench", "--model", "/m"]).unwrap();
-        assert!(matches!(
-            default_bench.command,
-            Commands::Bench {
-                prefix_mode: BenchPrefixMode::Cold,
-                ..
-            }
-        ));
-
-        let cold_args = ["onecat", "bench", "--model", "/m", "--prefix-mode", "cold"];
-        let cold_bench = Cli::try_parse_from(cold_args).unwrap();
-        assert!(matches!(
-            cold_bench.command,
-            Commands::Bench {
-                prefix_mode: BenchPrefixMode::Cold,
-                ..
-            }
-        ));
-
-        let warm_args = ["onecat", "bench", "--model", "/m", "--prefix-mode", "warm"];
-        let warm_bench = Cli::try_parse_from(warm_args).unwrap();
-        assert!(matches!(
-            warm_bench.command,
-            Commands::Bench {
-                prefix_mode: BenchPrefixMode::Warm,
-                ..
-            }
-        ));
-
-        let bad_args = ["onecat", "bench", "--model", "/m", "--prefix-mode", "hot"];
-        assert!(Cli::try_parse_from(bad_args).is_err());
-
-        // RSI-0049: --spec-gpu-timing defaults to false and toggles cleanly when passed.
-        assert!(matches!(
-            default_bench.command,
-            Commands::Bench {
-                spec_gpu_timing: false,
-                ..
-            }
-        ));
-        let timed_bench =
-            Cli::try_parse_from(["onecat", "bench", "--model", "/m", "--spec-gpu-timing"]).unwrap();
-        assert!(matches!(
-            timed_bench.command,
-            Commands::Bench {
-                spec_gpu_timing: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn verify_prefix_contract_flags_parse_with_defaults_and_overrides() {
-        let default_v = Cli::try_parse_from(["onecat", "verify"]).unwrap();
-        assert!(matches!(
-            default_v.command,
-            Commands::Verify {
-                prefix_contract: false,
-                cold_base_url: None,
-                max_prefix_logprob_delta,
-                ..
-            } if (max_prefix_logprob_delta - 0.02).abs() < 1e-12
-        ));
-
-        let custom_v = Cli::try_parse_from([
-            "onecat",
-            "verify",
-            "--base-url",
-            "http://127.0.0.1:29702",
-            "--cold-base-url",
-            "http://127.0.0.1:29701",
-            "--model",
-            "m",
-            "--prefix-contract",
-            "--max-prefix-logprob-delta",
-            "0.015",
-        ])
-        .unwrap();
-        assert!(matches!(
-            custom_v.command,
-            Commands::Verify {
-                prefix_contract: true,
-                cold_base_url: Some(ref u),
-                max_prefix_logprob_delta,
-                ..
-            } if u == "http://127.0.0.1:29701" && (max_prefix_logprob_delta - 0.015).abs() < 1e-12
-        ));
-    }
-}
+#[path = "cli_args_tests.rs"]
+mod tests;

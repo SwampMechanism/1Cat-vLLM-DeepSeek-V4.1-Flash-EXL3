@@ -13,8 +13,8 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    MAX_IMAGE_PIXELS, RgbImage, VisionArch, VisionModelMetadata, build_mrope_3d_positions,
-    decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
+    MAX_IMAGE_PIXELS, RgbImage, VisionAdapterConfig, VisionArch, VisionModelMetadata,
+    build_mrope_3d_positions, decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
 };
 use tokio::sync::Semaphore;
 
@@ -533,8 +533,8 @@ pub async fn decode_media_part_with_policy(
     .await
 }
 
-/// Expand ordered media placeholders into token spans. Native DeepSeek retains the original
-/// RGB image for the tower and uses 1D text positions, not Qwen-style 3D M-RoPE.
+/// Expand ordered media placeholders into token spans, building 3D M-RoPE only for adapters
+/// that use it. Native DeepSeek retains the original RGB image and uses 1D text positions.
 pub fn expand_media_prompt_with<F>(
     rendered_text: &str,
     decoded_media: Vec<DecodedMedia>,
@@ -561,7 +561,7 @@ fn expand_media_prompt<F>(
     meta: &VisionModelMetadata,
     request_bounds: VisionPixelBounds,
     admission: VisionAdmission,
-    mut encode_segment: F,
+    mut encode: F,
 ) -> Result<PreparedMultimodalPrompt>
 where
     F: FnMut(&str) -> Result<Vec<i32>>,
@@ -570,15 +570,19 @@ where
     let mut vision_images = Vec::with_capacity(decoded_media.len());
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
 
-    if decoded_media.is_empty() && meta.arch != VisionArch::DeepSeekVl {
+    let deepseek = meta.arch == VisionArch::DeepSeekVl;
+    let mut encode_segment = |segment: &str| {
+        let ids = encode(segment)?;
+        if deepseek && ids.contains(&meta.image_token_id) {
+            bail!("reserved DeepSeek-V4.1 image token outside an image block");
+        }
+        Ok(ids)
+    };
+    if decoded_media.is_empty() && !deepseek {
         prompt_tokens.extend(encode_segment(rendered_text)?);
     } else {
-        let segments = if meta.arch == VisionArch::DeepSeekVl {
-            if rendered_text.contains(VIDEO_PLACEHOLDER)
-                || rendered_text.contains(AUDIO_PLACEHOLDER)
-            {
-                bail!("native DeepSeek-V4.1 vision only supports image placeholders");
-            }
+        let segments = if deepseek {
+            vision_expand::check_image_placeholders(rendered_text)?;
             rendered_text.split(VISION_PLACEHOLDER).collect()
         } else {
             vision_expand::split_media_placeholders(rendered_text)
@@ -619,7 +623,9 @@ where
                 &mut prompt_tokens,
             )?;
             vision_images.push(entry);
-            media_spans.push((token_offset, grid_thw));
+            if eff.image_token_id != onecat_vision::INKLING2_IMAGE_TOKEN_ID {
+                media_spans.push((token_offset, grid_thw));
+            }
         }
         if let Some(tail) = segments.last()
             && !tail.is_empty()
@@ -627,11 +633,12 @@ where
             prompt_tokens.extend(encode_segment(tail)?);
         }
     }
-    let (mrope_positions, mrope_position_delta) = if meta.arch == VisionArch::DeepSeekVl {
-        (Vec::new(), 0)
-    } else {
-        build_mrope_3d_positions(prompt_tokens.len(), &media_spans)
-    };
+    let (mrope_positions, mrope_position_delta) =
+        if VisionAdapterConfig::for_arch(meta.arch).use_mrope_3d {
+            build_mrope_3d_positions(prompt_tokens.len(), &media_spans)
+        } else {
+            (Vec::new(), 0)
+        };
     Ok(PreparedMultimodalPrompt {
         prompt_tokens,
         vision_images,
@@ -679,20 +686,13 @@ async fn expand_decoded_media_async(
     let meta = state.vision_meta;
     let text = rendered_text.to_owned();
     run_bounded_blocking(move || {
-        let encode = |seg: &str| {
-            let ids = engine.encode_raw(seg)?;
-            if meta.arch == VisionArch::DeepSeekVl && ids.contains(&meta.image_token_id) {
-                bail!("reserved DeepSeek-V4.1 image token outside an image block");
-            }
-            Ok(ids)
-        };
         expand_media_prompt(
             &text,
             decoded_media,
             &meta,
             request_bounds,
             admission,
-            encode,
+            |seg| engine.encode_raw(seg),
         )
     })
     .await
@@ -708,6 +708,24 @@ pub async fn prepare_multimodal_prompt_async(
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
 }
 
+/// Rejects image/video media parts upfront when the running model did not load a vision tower
+/// (avoids unnecessary fetches/decodes and prevents invalid multimodal inputs from reaching PP/TP workers).
+pub fn validate_media_support(
+    media_parts: &[MediaPart],
+    has_vision_tower: bool,
+    served_name: &str,
+) -> Result<()> {
+    let has_visual_media = media_parts
+        .iter()
+        .any(|p| matches!(p, MediaPart::Image { .. } | MediaPart::Video { .. }));
+    if has_visual_media && !has_vision_tower {
+        bail!(
+            "vision_unsupported: model '{served_name}' does not have a loaded vision tower; image/video inputs are not supported"
+        );
+    }
+    Ok(())
+}
+
 /// Non-blocking async preparation for mixed `MediaPart` lists (static images + multi-frame videos)
 /// with bounded fetch concurrency, `MAX_REQUEST_DECODED_BYTES` OOM protection, and zero hardcoded
 /// cap on image/frame count.
@@ -717,8 +735,14 @@ pub async fn prepare_media_prompt_async(
     rendered_text: &str,
     request_bounds: VisionPixelBounds,
 ) -> Result<PreparedMultimodalPrompt> {
+    validate_media_support(
+        media_parts,
+        state.engine.has_vision_tower(),
+        &state.served_name,
+    )?;
     let admission = state.vision_admission.map_err(anyhow::Error::msg)?;
     if state.vision_meta.arch == VisionArch::DeepSeekVl {
+        vision_expand::check_image_placeholders(rendered_text)?;
         if media_parts.is_empty()
             || rendered_text.matches(VISION_PLACEHOLDER).count() != media_parts.len()
         {

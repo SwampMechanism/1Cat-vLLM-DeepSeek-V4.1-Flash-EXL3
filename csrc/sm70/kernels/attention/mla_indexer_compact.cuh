@@ -32,11 +32,9 @@ __device__ __forceinline__ int compact_key(const int32_t* lists, int row,
   return key >= 0 && key < length ? key : length;
 }
 
-// Aligned TP4 RS+AG uses reduce4_sym_fp16_u4: (0+2)+(1+3) in FP32.
-// Chunk/slice ownership only swaps operands of these pairs and their sum.
-// But each chunk's <8-element scalar tail adds ranks serially! All nonfinal
-// chunks are multiples of 8. Append the original final scalar suffix after
-// the vector region and read it instead of the corresponding compact lanes.
+// Keep the original scalar suffix after the vector region. This preserves
+// the dense packet alignment (including LL eligibility) and scratch layout.
+// Both release LL and RS+AG accumulate FP16 inputs in FP32 rank order.
 __host__ __device__ constexpr int scalar_suffix(int rows, int width) {
   return static_cast<int>((static_cast<uint32_t>(rows) * uint32_t(width)) & 7u);
 }

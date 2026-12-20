@@ -22,6 +22,15 @@ OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
                                          double yarn_factor,
                                          OnecatStream stream);
 
+// Extended FP64 RoPE cache initializer honoring explicit YaRN
+// `original_max_position_embeddings` (`yarn_original_max_position > 0`) so
+// `--max-context` only sizes table rows without shifting the YaRN correction
+// range (#1935). Pass 0 to fall back to `max_position / yarn_factor`.
+OnecatStatus onecat_rope_init_fp64_cache_ex(
+    void* cos_sin_cache_fp32, int32_t max_position, int32_t rotary_dim,
+    double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
+    OnecatStream stream);
+
 typedef struct OnecatQkNormRopeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+rope)
   void* k;  // [num_tokens, num_kv_heads, head_dim] FP16
@@ -450,11 +459,8 @@ typedef struct OnecatPagedLatentWriteDesc {
   const int32_t* block_table;
   const int32_t* token_to_seq;
   const int32_t* positions;
-  int32_t num_tokens;
-  int32_t max_blocks_per_seq;
-  int32_t block_size;
-  int32_t ratio;
-  int32_t dim;
+  int32_t num_tokens, max_blocks_per_seq, block_size;
+  int32_t ratio, dim;
   OnecatMlaHistory history;
 } OnecatPagedLatentWriteDesc;
 OnecatStatus onecat_attn_paged_latent_write_fp16(
@@ -468,12 +474,9 @@ typedef struct OnecatMlaIndexPartialDesc {
   const int32_t* token_to_seq;
   const int32_t* positions;
   void* out_scores;  // FP32 for partial/owner, FP16 for partial_fp16
-  int32_t num_rows;
-  int32_t idx_heads;
-  int32_t page_size_comp;
-  int32_t max_blocks_per_seq;
-  int32_t ratio;
-  int32_t max_comp_len;
+  int32_t num_rows, idx_heads;
+  int32_t page_size_comp, max_blocks_per_seq;
+  int32_t ratio, max_comp_len;
   OnecatMlaHistory history;
 } OnecatMlaIndexPartialDesc;
 OnecatStatus onecat_attn_mla_index_score_partial(
@@ -543,11 +546,8 @@ typedef struct OnecatMlaAttnDesc {
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t head_dim;  // <= 0 defaults to 512
-  int32_t max_blocks_per_seq;
-  int32_t block_size;
-  int32_t ratio;
-  int32_t window_size;
-  int32_t topk;
+  int32_t max_blocks_per_seq, block_size, ratio;
+  int32_t window_size, topk;
   float softmax_scale;
   OnecatMlaHistory history;
   OnecatMlaWindow window;
@@ -574,9 +574,7 @@ typedef struct OnecatMlaPrepDesc {
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t head_dim;  // <= 0 defaults to 512
-  int32_t max_blocks_per_seq;
-  int32_t block_size;
-  int32_t max_position;
+  int32_t max_blocks_per_seq, block_size, max_position;
   float norm_eps;
   OnecatMlaWindow window;
 } OnecatMlaPrepDesc;

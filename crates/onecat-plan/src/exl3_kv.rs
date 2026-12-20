@@ -10,6 +10,29 @@ pub const WINDOW_CHECKPOINTS: usize = 16;
 pub const WINDOW_ROW_BYTES: usize = 512 * 2;
 const SCORE_LIMIT: usize = 64 << 20;
 
+// PP2 stores an independent FP16 window per local layer. Never shrink history
+// to make room for additional snapshots.
+const AGENT_MAX_SLOTS: usize = 256;
+
+fn extra_slots(slack: u64, layers: usize) -> usize {
+    let bytes = (layers as u64).saturating_mul((WINDOW_TOKENS * WINDOW_ROW_BYTES) as u64);
+    // Leave half the residual margin for allocator rounding and unmodelled scratch.
+    let fit = (slack / 2).checked_div(bytes).unwrap_or(0);
+    fit.min((AGENT_MAX_SLOTS - WINDOW_CHECKPOINTS) as u64) as usize
+}
+
+pub(super) fn reserve_agent_windows(vram: &mut crate::VramBudget, layers: usize) -> usize {
+    let slack = vram
+        .usable_vram_bytes
+        .saturating_sub(vram.estimated_weights_bytes)
+        .saturating_sub(vram.activation_workspace_bytes)
+        .saturating_sub(vram.gdn_state_bytes)
+        .saturating_sub(vram.kv_cache_bytes);
+    let extra = extra_slots(slack, layers);
+    vram.activation_workspace_bytes += (extra * layers * WINDOW_TOKENS * WINDOW_ROW_BYTES) as u64;
+    extra
+}
+
 /// Inputs are bounded at EXL3 admission (batch <= 256, step <= 65535,
 /// context <= 1M). Graph buckets never exceed the planned active batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +53,23 @@ impl MlaLayout {
             checkpoints: if prefix { WINDOW_CHECKPOINTS } else { 0 },
             packed: codec == KvCodecKind::Nvfp4Planar,
         }
+    }
+
+    /// Recheck the plan on each loaded TP rank, after all fixed allocations
+    /// except windows. `available` already excludes draft/runtime headroom.
+    pub fn with_agent_windows(
+        mut self,
+        layers: usize,
+        planned_extra: usize,
+        available: u64,
+        history: u64,
+    ) -> Self {
+        if self.checkpoints == WINDOW_CHECKPOINTS && !self.packed {
+            let base = (self.window_layer_bytes() as u64).saturating_mul(layers as u64);
+            let slack = available.saturating_sub(base).saturating_sub(history);
+            self.checkpoints += planned_extra.min(extra_slots(slack, layers));
+        }
+        self
     }
 
     /// A separate tail area per checkpoint. Neither part grows with context.

@@ -32,7 +32,7 @@ use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput, VisionStepInput,
 };
 
-use self::weights::{LlamaQwenLayerWeights, resolve_weights};
+use self::weights::{LlamaQwenLayerWeights, resolve_llama_qwen_kv_blocks, resolve_weights};
 
 pub struct LlamaQwenRank {
     lora: crate::blocks::lora::LoraPool,
@@ -122,20 +122,30 @@ impl LlamaQwenRank {
         let max_pos = plan.max_context.max(1024);
         let cos_sin_cache =
             sess.alloc_buffer(max_pos * (rotary_dim as usize) * std::mem::size_of::<f32>())?;
-        ops_attention::rope_init_fp64_cache(
+        ops_attention::rope_init_fp64_cache_ex(
             DeviceMutPtr::from_buf(&cos_sin_cache),
             max_pos as i32,
             rotary_dim,
             model_cfg.rope_theta,
             model_cfg.yarn_factor,
+            model_cfg.yarn_original_max_position_embeddings as i32,
             stream,
         )?;
 
-        // 3. Allocate shared PagedKvArena (1 reserved dummy block for graph padding)
+        // 3. Allocate shared PagedKvArena (1 reserved dummy block; clamped by actual loaded arena)
+        let total_kv_blocks = resolve_llama_qwen_kv_blocks(
+            plan,
+            arena.manifest.arena_bytes as usize,
+            plan.vram.activation_workspace_bytes as usize,
+            num_layers,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+        )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
             num_layers,
-            onecat_plan::VramBudget::require_blocks(plan.vram.num_kv_blocks, 16)?,
+            total_kv_blocks,
             block_size as usize,
             local_kv_heads as usize,
             head_dim as usize,
@@ -473,6 +483,11 @@ impl ModelRunner for LlamaQwenRank {
     #[inline]
     fn logits_ptr(&self) -> *const c_void {
         self.lm_head.logits_ptr()
+    }
+
+    #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision_bridge.is_some()
     }
 
     #[inline]

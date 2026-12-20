@@ -9,6 +9,8 @@
 mod adaptive_b1;
 mod adaptive_verify;
 mod admission;
+#[cfg(feature = "pp-c1-timing")]
+mod c1_timing;
 mod coordinator;
 mod decode_b1;
 mod dspark;
@@ -19,6 +21,7 @@ mod ib_ring;
 mod paired_rows;
 #[cfg(feature = "pp-c4-target")]
 mod paired_tail;
+pub mod pd_ctrl;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
@@ -26,6 +29,8 @@ mod pipeline_tests;
 mod proposal_shadow;
 #[cfg(feature = "pp-proposal-shadow")]
 mod proposal_stats;
+#[cfg(feature = "pp-q-profile")]
+mod q_profile;
 mod radix_sync;
 #[cfg(feature = "pp-sparse-q")]
 mod sparse_q;
@@ -52,7 +57,8 @@ use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig};
 use tracing::{error, info};
 
-pub(crate) use self::coordinator::PpCoordinator;
+pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
+pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 
@@ -68,6 +74,13 @@ use self::wire::{
 
 /// Entrypoint for non-zero PP stage worker nodes (`--pp > 1 --pp-stage <1..PP-1> --pp-master <ip:port>`).
 pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
+    run_pp_worker_with_scheduler_config(config, Default::default())
+}
+
+pub fn run_pp_worker_with_scheduler_config(
+    config: EngineConfig,
+    policy: onecat_plan::SchedulerPolicyConfig,
+) -> Result<()> {
     let t_total = Instant::now();
     let t_boot = Instant::now();
 
@@ -86,7 +99,8 @@ pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     let abi = verify_abi_version()?;
     let hw_infos = probe_all_devices()?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = crate::resolve_execution_plan(&config, &hw_infos, &model_cfg)?;
+    let plan =
+        crate::resolve_execution_plan_with_scheduler(&config, &hw_infos, &model_cfg, policy)?;
     plan.print_manifest();
     info!(
         abi_version = abi,

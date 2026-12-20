@@ -20,6 +20,18 @@
 namespace {
 constexpr int kCtas = 80, kRank = 256, kSteps = 5;
 constexpr int kShard = 32320;
+#if defined(ONECAT_MARKOV_PERSISTENT)
+constexpr bool kPersistent = true;
+#else
+constexpr bool kPersistent = false;
+#endif
+constexpr int kStride = kPersistent ? kCtas : 120;
+int scan_ctas = kCtas;
+
+int boundary(int cta, int n) {
+  const int v = cta * n / scan_ctas;
+  return kPersistent || cta == scan_ctas ? v : (v & ~1);
+}
 
 [[noreturn]] void fail(const char* fmt, ...) {
   std::fprintf(stderr, "[FAIL] Markov: ");
@@ -67,7 +79,7 @@ struct Peak {
 };
 struct Expected {
   std::array<int32_t, kSteps> ids{};
-  Peak last[kCtas];
+  Peak last[kStride];
 };
 
 // Independent scalar CPU oracle. Keep only the lower member of each XOR pair.
@@ -78,9 +90,9 @@ Expected reference(const Input& x, int prev) {
     if (prev < 0 || prev >= x.full) prev = 0;
     const half* e = x.emb.data() + prev * kRank;
     Peak best;
-    for (int c = 0; c < kCtas; ++c) {
+    for (int c = 0; c < scan_ctas; ++c) {
       Peak local;
-      for (int v = c * x.n / kCtas; v < (c + 1) * x.n / kCtas; ++v) {
+      for (int v = boundary(c, x.n); v < boundary(c + 1, x.n); ++v) {
         float d[32]{};
         for (int j = 0; j < kRank; ++j) {
           d[j / 8] = std::fma(unpack(x.head[v * kRank + j]), __half2float(e[j]),
@@ -106,10 +118,10 @@ Expected reference(const Input& x, int prev) {
 // Private layout of the minimum workspace, inspected after stream completion.
 struct State {
   int32_t arrivals, done, prev[16], padding[14];
-  float scores[16][kCtas];
-  int32_t ids[16][kCtas];
+  float scores[16][kStride];
+  int32_t ids[16][kStride];
 };
-static_assert(sizeof(State) == 10368);
+static_assert(sizeof(State) == (kPersistent ? 10368 : 15488));
 
 int measure(OnecatSession session, OnecatStream stream, OnecatGraphCache graph) {
   OnecatEvent a{}, b{};
@@ -136,7 +148,7 @@ int measure(OnecatSession session, OnecatStream stream, OnecatGraphCache graph) 
 }
 
 void run(OnecatSession session, const Input& x, int32_t a, int32_t b,
-         bool bench = false) {
+         bool bench = false, bool exact_hmma = false) {
   const Expected ref_a = reference(x, a), ref_b = reference(x, b);
   const auto stream = onecat_session_compute_stream(session);
   std::vector<void*> buffers;
@@ -177,7 +189,7 @@ void run(OnecatSession session, const Input& x, int32_t a, int32_t b,
     OK(onecat_memcpy_d2h_async(result, d.draft_out, sizeof(result), stream));
     OK(onecat_memcpy_d2h_async(&state, d.workspace, sizeof(state), stream));
     OK(onecat_stream_sync(stream));
-    if (state.arrivals != 0 || state.done != launches * x.steps) {
+    if (state.arrivals != 0 || state.done != (kPersistent ? launches * x.steps : 0)) {
       fail("n=%d launch=%d ctrl=(%d,%d)", x.n, launches, state.arrivals, state.done);
     }
     for (int i = d.num_seqs * x.steps; i < 2 * kSteps; ++i) {
@@ -193,7 +205,7 @@ void run(OnecatSession session, const Input& x, int32_t a, int32_t b,
         }
       }
       if (state.prev[r] != ref.ids[x.steps - 1]) fail("wrong final context");
-      for (int c = 0; c < kCtas; ++c) {
+      for (int c = 0; c < scan_ctas; ++c) {
         const Peak want = ref.last[c];
         if (state.ids[r][c] != want.id || bits(state.scores[r][c]) != bits(want.score)) {
           fail("n=%d launch=%d row=%d CTA=%d got (%08x,%d) expected (%08x,%d)",
@@ -204,6 +216,8 @@ void run(OnecatSession session, const Input& x, int32_t a, int32_t b,
     }
   };
   for (int rows : {2, 1}) {
+    // Split B2 uses HMMA, not the scalar FMA/XOR order of this oracle.
+    if (rows == 2 && !kPersistent && !exact_hmma) continue;
     d.num_seqs = rows;
     reset_output();
     OK(onecat_spec_markov_multi_step_bf16(&d, stream));
@@ -231,7 +245,16 @@ void run(OnecatSession session, const Input& x, int32_t a, int32_t b,
 }
 
 void boundaries(OnecatSession session) {
-  // 39 rows/CTA: warp 0 handles two tiles, then there are three scalar rows.
+  // A single nonzero product is exact for both B2 scans. Two anchors
+  // alternate opposite ends of an odd-length shard on every transition.
+  Input z(2561);
+  z.emb[z.start * kRank] = __float2half(1.f);
+  z.emb[(z.full - 1) * kRank] = __float2half(-1.f);
+  z.weight(0, 0, -1.f);
+  z.weight(z.n - 1, 0, 1.f);
+  run(session, z, z.start, z.full - 1, false, true);
+
+  // Persistent: 39 rows/CTA: warp 0 handles two tiles, then there are three scalar rows.
   Input x(39 * kCtas);
   const int path[] = {3, 38, 40, 80, x.n - 7};
   const int dim[] = {255, 0, 65, 2, 197};
@@ -287,10 +310,12 @@ int main(int argc, char** argv) {
   if (argc != 1 && !bench) fail("usage: test_markov_tile4 [--bench]");
   OnecatDeviceInfo info{};
   OK(onecat_device_query(0, &info));
-  if (info.sm_major != 7 || info.sm_minor != 0 || info.sm_count < kCtas) {
-    std::puts("[SKIP] persistent test requires a full SM70 with >=80 SMs");
+  if (info.sm_major != 7 || info.sm_minor != 0 || info.sm_count <= 0 ||
+      (kPersistent && info.sm_count < kCtas)) {
+    std::puts("[SKIP] Markov requires SM70 (>=80 SMs for persistent)");
     return 77;
   }
+  if (!kPersistent) scan_ctas = std::min<int>(info.sm_count, kStride);
   OnecatSession session{};
   OK(onecat_session_create(0, &session));
   OnecatSpecMarkovDesc preload{};
