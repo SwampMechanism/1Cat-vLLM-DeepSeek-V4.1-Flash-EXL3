@@ -1,8 +1,26 @@
-# DeepSeek V4.1 Flash EXL3 benchmarks · build 10 + Vision B
+# DeepSeek V4.1 Flash EXL3 benchmarks on 8× V100
 
 [Launch settings](1214-inputs.md#reference-launch) · [Counters and recalculation](1214-data/) · [Implementation comparisons](1214-history.md) · [Image tests](1214-vision.md#synthetic-media-on-b)
 
-**Looking for multiple clients?** The [1–4 client measurements](1214-concurrency.md) used later builds. Their shared-window rates are not single-request decode rates.
+## Deployed S10 + S11 + C16 · December 20, 2026
+
+**Median single-client decode rose from 122.84 to 138.04 output tokens/s.** All 12 requests were faster than on G3. Both builds took 3,360 verification rounds to deliver 9,204 post-first tokens. Median server time per round fell from 23.58 to 20.98 ms. Client time to first token stayed near 149 ms.
+
+| Synthetic workload | Pairs | G3 decode tok/s | Deployed decode tok/s | Median paired change | Full HTTP tok/s, G3 → deployed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Coding | 6 | 105.20 | 118.05 | +12.48% | 103.18 → 115.53 |
+| Reasoning | 6 | 127.44 | 143.53 | +12.03% | 124.54 → 139.88 |
+| Both tasks | 12 | 122.84 | **138.04** | **+12.24%** | 120.12 → 134.58 |
+
+This is a post-deployment repeat of the [matched G3 comparison](1214-short-paths.md#matched-measurements), using the same G3 control. The pre-deployment result was +12.17%. These are separate runs, not 24 independent pairs. The table reports medians of client rates and of per-request ratios. Each request had 4,096 input tokens (3,968 cached) and 768 output tokens. Decode excludes the first ID; full HTTP includes prompt processing and response completion.
+
+- **Setup:** [G3](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/commit/40c225575c8e9c2c66fcb30015c42116f9458510) → [S10 + S11 + C16](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/commit/11f8a99ba13d0d1260e432f4143599cd71b3dcd0), ABI 20316, PP2 × TP4, FP16 KV, dynamic DSpark5 and Vision. The same packs were used throughout. Only the backbone routed experts use EXL3.
+- **Checks:** all 14 responses, including two primers, matched both prior runs on output ID hashes and logical DSpark work. Seven separate image checks passed. [Deployment counters](1214-data/short-paths-deployed.csv) · [Control and original trial](1214-data/short-paths.csv) · [Recalculate both](1214-short-paths.md#recalculate-from-the-csv).
+- **Other workloads:** the [original trial](1214-short-paths.md) also covered fixed K6, warm 64k and 196k prompts, [one to four clients and mixed arrivals](1214-short-paths.md#concurrent-clients-and-prompt-arrival). At 196k, decode improved but the first token arrived later on both repeats. The four-client wave gained 1.77% in aggregate decode. These workloads were not repeated after deployment.
+
+## Historical measurements · build 10 + Vision B
+
+The sections below describe the earlier build. For the subsequent paired-target experiment, see [December 18 concurrency results](1214-concurrency.md).
 
 All controlled benchmarks below used **1 running build**: the Vision B derivative of 10, using the [Flash 1214 EXL3 2.90 bpw checkpoint](https://huggingface.co/mltv/DeepSeek-V4.1-Flash-1214-Uncensored-EXL3-2.90bpw). All benchmark requests were text-only. The server stayed up between workloads; there was no cache flush or repacking. These are measurements of the deployment, not of a new compilation or a comparison against stock OneCat.
 
@@ -74,4 +92,4 @@ DSpark accepted **99.79%** of proposals before output trimming. Copy emitted 582
 
 The [62-request panel](1214-data/workloads-10b.csv) contains 8 primes, 53 timed samples for the tables above and 1 separate retrieval check. Request 10 asked for a marker followed by repeated rows. We verified the marker and kept its counters in the CSV, but it is neither a copy repeat nor a separate throughput benchmark. The [request generator](1214-data/request.awk) reproduces the parsed JSON objects, not necessarily the original JSON field order. We checked request counts, completion length, streamed ID counts, fresh + cached input, post-first token counts, verification widths and draft accounting. The synthetic client used loopback. The separate Harness client used a local network connection. We excluded an interrupted earlier Harness attempt after overlapping traffic; none of its counters enter these results.
 
-No timing here establishes output quality, simultaneous-request throughput, a fixed-width DSpark comparison, or reliability under contention. See [the Markov synchronization limitation](deepseek-v41-1214-sm70.md#markov-synchronization-limitation) and [test scope by build](1214-history.md#test-coverage-by-build).
+The historical build 10 + Vision B timings do not establish output quality, simultaneous-request throughput, a fixed-width DSpark comparison, or reliability under contention. See [the Markov synchronization limitation](deepseek-v41-1214-sm70.md#markov-synchronization-limitation) and [test scope by build](1214-history.md#test-coverage-by-build).

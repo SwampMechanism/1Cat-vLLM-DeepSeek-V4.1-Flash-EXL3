@@ -1,10 +1,10 @@
 # Short target steps on G3: S10, S11 and C16
 
-**Single-client decode was 12.17% faster** by the median of 12 paired rate changes with dynamic DSpark5. All 12 improved. The same 9,204 decode tokens took the same 2,500 K5 and 860 K6 rounds on each build. The gain came from shorter rounds, not more accepted tokens. These results measure all three changes together against G3, not individual contributions.
+**Single-client decode was 12.17% faster before deployment and 12.24% faster in the [deployed repeat](1214-results.md).** Each result is the median of 12 paired rate changes with dynamic DSpark5. All 12 improved in both runs. The same 9,204 decode tokens took the same 2,500 K5 and 860 K6 rounds on each build. The gain came from shorter rounds, not more accepted tokens. These results measure all three changes together against G3, not individual contributions.
 
 ## Matched measurements
 
-Medians on 8× V100-SXM2 32 GiB, PP2 × TP4, Vision enabled, FP16 KV. Decode uses streamed IDs **after** the first ID. TTFT is measured by the loopback client from HTTP submission to first ID. Each scored prompt had 128 uncached tokens. The two tasks used different synthetic 4,096-token prompts, three seeds each and 768 output IDs. Dynamic ran both orders. Fixed K6 used separate server starts with `--no-spec-dynamic` and one order.
+The tables below report the original pre-deployment comparison on 8× V100-SXM2 32 GiB, PP2 × TP4, Vision enabled, FP16 KV. All rates are medians. Decode uses streamed IDs **after** the first ID. TTFT is measured by the loopback client from HTTP submission to first ID. Each scored prompt had 128 uncached tokens. The two tasks used different synthetic 4,096-token prompts, three seeds each and 768 output IDs. Dynamic ran both orders. Fixed K6 used separate server starts with `--no-spec-dynamic` and one order.
 
 | Profile and task | Pairs | Decode tokens/s, G3 → new | Paired change | Server ms/round, G3 → new | TTFT ms, G3 → new |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -28,6 +28,8 @@ Each client requested 512 IDs from its own warm 4,096-token prompt. Reported rat
 | 3 | 1 | 188.49 → 210.27 | +11.55% | 185.55 → 206.33 |
 | 4 | 1 | 221.97 → 225.90 | +1.77% | 218.87 → 222.56 |
 
+If the clock is restricted to the time when **all four clients** were generating, the same four-client wave measured 235.52 → 239.94 tokens/s. The table instead spans the earliest first ID through the latest last ID. The [December 18 comparison](1214-concurrency.md) used different builds and workloads.
+
 Separately, after 48 IDs of a 1,024-ID response, a second client sent 4,096, 8,192, 16,384 or 32,768 prompt tokens (32 cached) and requested 32 IDs. Across the four pairs, the worst gap anywhere in the first response was 620 → 612 ms. The median paired change in time to both completions was −7.96%; second-client TTFT changed by −0.65%. The large prefill pauses remain.
 
 ### Evidence and limits
@@ -39,24 +41,30 @@ Separately, after 48 IDs of a 1,024-ID response, a second client sent 4,096, 8,1
 
 ### Recalculate from the CSV
 
-Use `(output_total − clients) × 1000 / span_ms` for decode and `output_total × 1000 / wall_ms` for end-to-end. The span runs from the earliest first ID to the latest last ID. `overlap_tps` uses only the interval when all clients are streaming. For one client, `decode_us / (1000 × (k5 + k6))` gives server ms/round. Percentages use the median of **within-pair ratios**, not the ratio of the displayed medians. Recalculate the dynamic single-client result with:
+Use `(output_total − clients) × 1000 / span_ms` for decode and `output_total × 1000 / wall_ms` for end-to-end. The span runs from the earliest first ID to the latest last ID. `overlap_tps` uses only the interval when all clients are streaming. For one client, `decode_us / (1000 × (k5 + k6))` gives server ms/round. Percentages use the median of **within-pair ratios**, not the ratio of the displayed medians.
+
+The [deployment CSV](1214-data/short-paths-deployed.csv) adds only the 14 new single-client responses. Match `deployed` to the original `quiet` rows by `wave`. Waves 0 and 1 are primers. The remaining 12 use coding seeds 239300–239302 and reasoning seeds 239310–239312 in two orders. The same G3 rows are the denominator for both comparisons. Recalculate the two results separately:
 
 ```bash
 cd docs/1214-data
 sha256sum --check --quiet SHA256SUMS
 LC_ALL=C gawk -F, '
-NR == 1 { next }
+FNR == 1 { next }
 $11 + $12 + $13 - $14 != $10 - $5 { bad=1; exit }
-$1 == "quiet" && $4 != "prime" {
+($1 == "quiet" || $1 == "deployed") && $4 != "prime" {
   rate=1000*($10-$5)/$16
   if ($3 == "G3") { base[$2]=rate; next }
-  if (!($2 in base)) { bad=1; exit }
-  ratio[++n]=rate/base[$2]; delete base[$2]
+  if (!($2 in base) || seen[$1,$2]++) { bad=1; exit }
+  ratio[$1][$2]=rate/base[$2]
 }
 END {
-  if (bad || n != 12 || length(base)) exit 1
-  asort(ratio); printf "Paired decode: %+.2f%%\n", 100*((ratio[6]+ratio[7])/2-1)
-}' short-paths.csv
+  if (bad || length(base)!=12) exit 1
+  split("quiet deployed", series, " ")
+  for (i=1; i<=2; i++) {
+    if (asort(ratio[series[i]], sorted)!=12) exit 1
+    printf "%s: %+.2f%%\n", series[i], 100*((sorted[6]+sorted[7])/2-1)
+  }
+}' short-paths.csv short-paths-deployed.csv
 ```
 
 ## Activation

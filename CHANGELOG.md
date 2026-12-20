@@ -6,7 +6,7 @@
 
 - Use bounded routed EXL3 and QPN8 kernels, rank-ordered `wo_b` DirectPush and TP4 owner scoring for eligible ordinary B1 steps. Preserve 1CatRT's current FP32 collective order and the 12-way `K=576` split.
 - Reuse the selected MLA history only within a target forward and project both `wo_a` groups in a single 16-column grid for eligible K5/K6. No repacking, new quantization or change to DSpark depth.
-- [Matched measurements](docs/1214-short-paths.md): single-client decode improved by a median 12.17% with dynamic DSpark5. The four-client wave gained 1.77% in aggregate. First-token latency rose on two warm 196k requests. Use the [matching CLI and native library](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile).
+- [Deployed benchmark](docs/1214-results.md): single-client decode rose from 122.84 to 138.04 tokens/s with dynamic DSpark5 (+12.24% median paired change). The [pre-deployment comparison](docs/1214-short-paths.md) measured +12.17% against the same G3 control. The four-client wave gained 1.77% in aggregate. First-token latency rose on two warm 196k requests. Use the [matching CLI and native library](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile).
 
 ### 2026-12-20 · Streaming latency (G3)
 

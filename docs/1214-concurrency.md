@@ -4,7 +4,7 @@
 
 **Four clients generated 246.25 output tokens/s together, up from 206.60 (+19.19%).** Counting the full HTTP requests, throughput rose from 190.72 to 222.36 tokens/s (+16.59%). Two and three clients stayed within 0.1% of the isolated-row control during shared generation. The four-client optimization shares the target model pass, not the sampling decision.
 
-These are measurements from December 18, 2026 (UTC) on one dedicated host. They cover two **warm 4,096-token** workloads, not concurrent 262K prompts, cold admission, mixed media traffic or a saturated request queue.
+These are measurements from December 18, 2026 (UTC) on one dedicated host. For the newer G3 control and S10 + S11 + C16 results, see the [December 20 client comparison](1214-short-paths.md#concurrent-clients-and-prompt-arrival). The December 18 tests cover two **warm 4,096-token** workloads, not concurrent 262K prompts, cold admission, mixed media traffic or a saturated request queue.
 
 ## Matched comparison
 

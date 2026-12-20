@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash on 8× V100: routed EXL3, PP2 × TP4
 
-[Kernel walkthrough](1214-kernels.md) · [Build](#rebuild-the-measured-profile) · [Pack and launch](1214-inputs.md) · [Stream latency and matched decode](1214-streaming.md) · [Concurrent requests](1214-concurrency.md) · [Single-client measurements](1214-results.md)
+[Kernel walkthrough](1214-kernels.md) · [Build](#rebuild-the-measured-profile) · [Pack and launch](1214-inputs.md) · [Deployed benchmarks](1214-results.md) · [S10 + S11 + C16 comparison](1214-short-paths.md) · [Streaming latency](1214-streaming.md) · [Earlier concurrency tests](1214-concurrency.md)
 
 This is an experimental V2 profile for a **specific 1214 derivative**, not a conversion of a dense checkpoint or a general EXL3 loader. Only the **backbone routed experts** use mixed-rate EXL3 MUL1. Keep the other backbone weights, shared path and the separate DSpark5 sidecar in their checkpoint formats. The measured run used FP16 KV, native sparse attention with `index_topk=512`, and dynamic sampled verification. The sampling parameter `top_k=64` is unrelated to the attention budget.
 
