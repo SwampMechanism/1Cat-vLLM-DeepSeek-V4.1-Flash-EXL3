@@ -5,7 +5,7 @@
 
 namespace mla_owner {
 namespace v = mla_verify;
-enum Path { Dense = 1, Owner = 2 };  // Separate graph keys, same addresses.
+enum Path { Dense = 1, Owner = 2, Bounded = 5 };  // 3/4 reserved for stripe probes.
 constexpr int kTable = v::kMaxPages + 1;  // Maximum stride including dummy.
 constexpr int kProbePages = 2048;  // Disjoint from the random history, ending at 65535.
 
@@ -161,9 +161,54 @@ void time_stripes(Rank* gpu, int rows, int ratio, int horizon) {
 }
 #endif
 
+// Three complete, bit-checked B1 paths. Time scoring, exchange and selection
+// together; include the unchanged block publication when ratio == 1. The
+// six permutations rotate hot/cold position and eliminate a fixed A/B order.
+void time_decode(Rank* gpu, int ratio, int horizon, int live) {
+  constexpr int samples = 12, launches = 8;
+  constexpr Path order[6][3] = {{Dense, Bounded, Owner}, {Owner, Bounded, Dense},
+                                {Bounded, Owner, Dense}, {Dense, Owner, Bounded},
+                                {Owner, Dense, Bounded}, {Bounded, Dense, Owner}};
+  float times[6][samples][kTP]{};
+  v::all_ranks([&](int r) {
+    auto& g = gpu[r];
+    OnecatEvent start{}, stop{};
+    CHECK_OK(onecat_event_create(sessions[r], true, &start));
+    CHECK_OK(onecat_event_create(sessions[r], true, &stop));
+    for (int i = -1; i < samples; ++i) {
+      for (auto path : order[(i + 6) % 6]) {
+        CHECK_OK(onecat_comm_barrier(comms[r], g.stream));
+        CHECK_OK(onecat_event_record(start, g.stream));
+        for (int j = 0; j < launches; ++j) CHECK_OK(onecat_graph_launch(g.graph, path, g.stream));
+        CHECK_OK(onecat_event_record(stop, g.stream));
+        CHECK_OK(onecat_event_sync(stop));
+        float us{};
+        CHECK_OK(onecat_event_elapsed_us(start, stop, &us));
+        if (!std::isfinite(us) || us <= 0.f) fail("invalid B1 time rank=%d", r);
+        if (i >= 0) times[path][i][r] = us / launches;
+      }
+    }
+    onecat_event_destroy(stop);
+    onecat_event_destroy(start);
+  });
+  for (int i = 0; i < samples; ++i) {
+    auto slow = [&](Path p) {
+      const auto* ranks = times[p][i];
+      return *std::max_element(ranks, ranks + kTP);
+    };
+    std::printf("B1_INDEX ratio=%d H=%d live=%d sample=%d launches=%d "
+                "full_us=%.3f bounded_us=%.3f owner_us=%.3f\n", ratio, horizon, live,
+                i, launches, slow(Dense), slow(Bounded), slow(Owner));
+  }
+}
+
 void run_case(const History& keys, int rows, int ratio, int horizon) {
   const int width = horizon / ratio, page = kPage / ratio;
   const size_t count = size_t(rows) * width, bytes = 65536 + 5 * count;
+  // K1 always compares against the original full-horizon bucket, never
+  // against an LL reduction at the candidate's smaller score width.
+  const int reference = rows == 1 ? v::kLimit / ratio : width;
+  constexpr size_t radix_bytes = 512u << 10;
   const bool contiguous = horizon == 131072;  // Production [FP32 scores][scratch].
   std::fprintf(stderr, "MLA owner TP4 K=%d ratio=%d width=%d\n", rows, ratio,
                width);
@@ -173,7 +218,8 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
     g.stream = onecat_session_compute_stream(sessions[r]);
     CHECK_OK(onecat_graph_cache_create(sessions[r], &g.graph));
     g.in = static_cast<v::Queries*>(alloc(r, sizeof(v::Queries)));
-    g.scores.init(r, count + (contiguous ? bytes / sizeof(float) : 0));
+    const size_t tail = std::max(contiguous ? bytes : size_t(0), rows == 1 ? radix_bytes : size_t(0));
+    g.scores.init(r, std::max(size_t(rows) * reference, count + tail / sizeof(float)));
     g.top.init(r, rows * v::kTop);
     g.blocks.init(r, rows * v::kIds);
     if (!contiguous) g.separate.init(r, bytes);
@@ -210,10 +256,12 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
   };
   auto enqueue = [&](int r, Path path) {
     auto& g = gpu[r];
-    if (path == Dense) {
-      CHECK_OK(onecat_attn_mla_index_score_partial(sessions[r], &g.score,
-                                                  g.stream));
-      CHECK_OK(onecat_comm_all_reduce(comms[r], g.scores.d, g.scores.d, count,
+    if (path != Owner) {
+      auto dense = g.score;
+      if (path == Dense) dense.max_comp_len = reference;
+      CHECK_OK(onecat_attn_mla_index_score_partial(sessions[r], &dense, g.stream));
+      CHECK_OK(onecat_comm_all_reduce(comms[r], g.scores.d, g.scores.d,
+                                      size_t(rows) * dense.max_comp_len,
                                       ONECAT_DTYPE_FP32, g.stream));
     } else {
       // UNSUPPORTED is a failure here. No retry and no second reduction.
@@ -221,8 +269,11 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
           comms[r], &g.score, g.scratch, bytes, g.stream));
     }
     OnecatMlaTopkCausalDesc sel{g.scores.d, g.in->pos, g.top.d, rows, ratio,
-                                width, kTable * page, v::kTop};
-    if (ratio == 1) {  // L20 publishes blocks AND selects dense top-512.
+                                path == Dense ? reference : width, kTable * page, v::kTop};
+    if (rows == 1 && path != Dense) {  // Reuse the retired exchange tail, as in production.
+      CHECK_OK(onecat_attn_mla_index_topk_parallel_fp32(
+          &sel, ratio == 1 ? g.blocks.d : nullptr, g.scores.d + count, radix_bytes, g.stream));
+    } else if (ratio == 1) {  // L20 publishes blocks AND selects dense top-512.
       CHECK_OK(onecat_attn_mla_index_topk_candidates(
           &sel, g.blocks.d, true, false, g.stream));
     } else {
@@ -276,7 +327,8 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
       CHECK_OK(onecat_session_bind_thread(sessions[0]));
       admission(0, true);
     }
-    for (Path path : {Dense, Owner}) {
+    for (Path path : {Dense, Bounded, Owner}) {
+      if (path == Bounded && rows != 1) continue;
       v::all_ranks([&](int r) {
         auto& g = gpu[r];
         g.scores.poison(g.stream, 0xff);
@@ -305,7 +357,8 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
     if (!gen) {
       v::all_ranks([&](int r) {
         auto& g = gpu[r];
-        for (Path path : {Dense, Owner}) {
+        for (Path path : {Dense, Bounded, Owner}) {
+          if (path == Bounded && rows != 1) continue;
           CHECK_OK(onecat_graph_begin_capture(g.graph, g.stream));
           enqueue(r, path);
           CHECK_OK(onecat_graph_end_capture(g.graph, path, g.stream));
@@ -315,10 +368,17 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
     ++gen;
   };
   for (int live : {horizon - 3, rows, v::kTop * ratio + 2,
-                   v::kCols * ratio + 3, horizon}) exercise(live);
+                   std::min(horizon, v::kCols * ratio + 3), horizon}) exercise(live);
 #if defined(ONECAT_TARGET_FAST) && ONECAT_TARGET_FAST
-  time_stripes(gpu, rows, ratio, horizon);
+  if (rows != 1) time_stripes(gpu, rows, ratio, horizon);
 #endif
+  if (rows == 1) {
+    time_decode(gpu, ratio, horizon, horizon);
+    if (horizon == 32768) {
+      exercise(4096);
+      time_decode(gpu, ratio, horizon, 4096);
+    }
+  }
   if (contiguous) {
     // Odd stride permutes all pages. Both shifts keep the holes and newest
     // page in the low half, moving every winning page (including 65535).
@@ -359,7 +419,8 @@ void run() {
                                        bank.data(), bank.size() * sizeof(half), stream));
       CHECK_OK(onecat_stream_sync(stream));  // Publish before peer reads.
     });
-    for (int rows : {5, 6}) {
+    for (int horizon : {32768, 65536, 67584, 98304}) run_case(keys, 1, ratio, horizon);
+    for (int rows : {1, 5, 6}) {
       for (int horizon : {131072, 163840, 196608, 229376, 262144}) {
         run_case(keys, rows, ratio, horizon);
       }

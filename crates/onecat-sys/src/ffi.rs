@@ -7393,6 +7393,27 @@ unsafe extern "C" {
         desc: *const OnecatMlaAttnDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    #[cfg(feature = "mla-reuse11")]
+    pub fn onecat_attn_mla_reuse_preload(
+        out: *const c_void,
+        out_bytes: usize,
+        device: i32,
+        grouped: bool,
+        available: *mut bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    #[cfg(feature = "mla-reuse11")]
+    pub fn onecat_attn_mla_reuse_invrope_fp16(
+        desc: *const OnecatMlaAttnDesc,
+        out_bytes: usize,
+        fill: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    #[cfg(feature = "chain13")]
+    pub fn onecat_attn_mla_grouped_qpn8(
+        desc: *const OnecatGemmFp8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_score_partial_fp16(
         sess: OnecatSession,
         desc: *const OnecatMlaIndexPartialDesc,

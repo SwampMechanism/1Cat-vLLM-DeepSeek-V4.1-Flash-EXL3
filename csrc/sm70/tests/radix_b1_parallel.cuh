@@ -227,7 +227,8 @@ int run_parallel() {
   std::puts("FP32 topk=512 paired graph medians (us/op), same K, "
             "scores=uniform[-4,4), H/live=tokens, ref=ONECAT_RADIX_FAST, "
             "speedup=ref/parallel");
-  for (int rows : {5, 6}) {
+  for (int ratio : {2, 1}) fixture.run({1, 32768, ratio});
+  for (int rows : {1, 5, 6}) {
     for (int h : {65536, 67584, 98304, 131072, 163840, 196608, 229376,
                   kParallelHorizon}) {
       for (int ratio : {2, 1}) fixture.run({rows, h, ratio});

@@ -12,7 +12,14 @@ mla-compact-prefill = []
 # Parallel radix over full FP32 source rows, independent of owner scoring.
 mla-parallel-verify = []
 engram-fast-prep = []
+# Admit PP0's unpadded, single-sequence ordinary decode to the same readers.
+engram-b1-prep = ["engram-fast-prep"]
 dspark-proposal-shadow = []
+# PP2/TP4 target MLA: QPN8 wo_b DirectPush + rank-ordered FP16 receive.
+target12-fused = []
+# Local B1 history staging. Independent of the output projection policy.
+target12-reuse = ["onecat-ops/mla-reuse11"]
+chain13 = ["target12-reuse", "onecat-ops/chain13"]
 
 [dependencies]
 anyhow.workspace = true

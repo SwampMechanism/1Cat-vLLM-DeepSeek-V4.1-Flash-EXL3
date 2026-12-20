@@ -82,7 +82,12 @@ __device__ __forceinline__ float index_dot4(float4 q, float4 k, float acc) {
 // Four dense 32-key tiles contribute eight keys each to one owner tile.
 // Keep j and j+16 on the same two dot/weight expressions as dense verify,
 // even if nvcc contracts a different product in the two head-pair sums.
+template <bool Decode>
 __device__ __forceinline__ int verify_stripe_column(int j) {
+  // One-row dense SIMT pairs columns j and j+32 in a 64-key tile.
+  // Each owner keeps 8 keys from each half of two such tiles. Preserve
+  // the half (which weighted expression) while packing into 32 lanes.
+  if constexpr (Decode) return ((j & 8) << 1) | ((j & 16) >> 1) | (j & 7);
   const int tile = (j >> 2) & 3;
   return tile * 8 + ((j & 16) >> 2) + (j & 3);
 }
@@ -104,15 +109,17 @@ __device__ __forceinline__ uint4 owner_key8(const OnecatMlaIndexPartialDesc& d,
 
 // Keep the dense instantiation as the differential reference. Only the
 // strictly gated local-stripe call may specialize device address arithmetic.
-template <bool LocalStripe = false>
-__global__ __launch_bounds__(kVerifyThreads, 2) void v41_mla_index_score_verify_kernel(
+template <bool LocalStripe = false, bool Decode = false>
+__global__ __launch_bounds__(Decode ? 256 : kVerifyThreads, 2) void v41_mla_index_score_verify_kernel(
     const __grid_constant__ OnecatMlaIndexPartialDesc d) {
-  // 44,624 B total. The odd float4 pitch spreads consecutive K rows over
-  // all banks for LDS.128. Each half-warp broadcasts two Q heads.
-  __shared__ float4 qs[kVerifyRows][8][32];
+  static_assert(!Decode || LocalStripe);
+  // Decode shares one local K load across the four gathered query ranks,
+  // NOT four tokens. The descriptor, positions and table still have one row.
+  constexpr int kRows = Decode ? 4 : kVerifyRows;
+  __shared__ float4 qs[kRows][8][32];
   __shared__ float4 ks[32][33];
-  __shared__ float partial[kVerifyRows][4][32];
-  __shared__ int2 span[kVerifyRows];
+  __shared__ float partial[kRows][4][32];
+  __shared__ int2 span[kRows];
   __shared__ uint8_t valid[32];
 
   const int tid = threadIdx.x, row = tid / 64, t = tid % 64;
@@ -121,16 +128,18 @@ __global__ __launch_bounds__(kVerifyThreads, 2) void v41_mla_index_score_verify_
   // Q rank, all reading this KV owner's stripe. The generic instantiation
   // can score the same four planes for a raw FP32 differential in the test.
   const bool owned = LocalStripe || gridDim.y == 4;
-  const int plane = int(blockIdx.y) * d.num_rows;
-  const int packet_offset = plane * kVerifyPacketRowBytes;
+  const int rows = Decode ? 4 : d.num_rows;
+  const int token = Decode ? 0 : row;
+  const int plane = Decode ? 0 : int(blockIdx.y) * d.num_rows;
+  const int packet_offset = (Decode ? row : plane) * kVerifyPacketRowBytes;
   const int width = owned ? d.max_comp_len / 4 : d.max_comp_len;
   const int first = blockIdx.x * 32;
   const int cap = index_cap(d.max_blocks_per_seq, d.page_size_comp, d.max_comp_len);
   int visible = 0;
   float w0 = 0.f, w1 = 0.f;
-  if (row < d.num_rows) {
-    int seq = __ldg(d.token_to_seq + row);
-    visible = index_visible(seq, __ldg(d.positions + row), d.ratio, cap);
+  if (row < rows) {
+    int seq = __ldg(d.token_to_seq + token);
+    visible = index_visible(seq, __ldg(d.positions + token), d.ratio, cap);
     if (owned) {
       // Count columns 4*i + rank AFTER causal compression. Only table row
       // zero exists for B1. Mask dummy rows without breaking K reuse.
@@ -140,13 +149,13 @@ __global__ __launch_bounds__(kVerifyThreads, 2) void v41_mla_index_score_verify_
     if (!t) span[row] = make_int2(seq, visible);
     if (first < visible) {
       const auto* q = static_cast<const uint2*>(d.q_idx_fp16) +
-                      packet_offset / sizeof(uint2) + row * 256;
+                      packet_offset / sizeof(uint2) + token * 256;
 #pragma unroll
       for (int i = t; i < 256; i += 64) {
         const uint2 v = __ldg(q + i);
         qs[row][i / 32][i % 32] = index_expand4(v.x, v.y);
       }
-      const float* w = d.q_weights_fp32 + packet_offset / sizeof(float) + row * 8 + pair * 2;
+      const float* w = d.q_weights_fp32 + packet_offset / sizeof(float) + token * 8 + pair * 2;
       w0 = __ldg(w);
       w1 = __ldg(w + 1);
     }
@@ -162,10 +171,10 @@ __global__ __launch_bounds__(kVerifyThreads, 2) void v41_mla_index_score_verify_
 
   // Neither batch identity nor increasing positions are guaranteed by the
   // descriptor. Split runs on device; never use one request's pages for another.
-  for (int begin = 0; begin < d.num_rows;) {
+  for (int begin = 0; begin < rows;) {
     const int seq = span[begin].x;
     int end = begin + 1, limit = span[begin].y;
-    while (end < d.num_rows && span[end].x == seq) {
+    while (end < rows && span[end].x == seq) {
       limit = max(limit, span[end].y);
       ++end;
     }
@@ -174,13 +183,13 @@ __global__ __launch_bounds__(kVerifyThreads, 2) void v41_mla_index_score_verify_
     if (first >= limit) continue;
     const auto* blocks = d.block_table + int64_t(seq) * d.max_blocks_per_seq;
     for (int base = first; base < limit; base += int(gridDim.x) * 32) {
-      for (int i = tid; i < 32 * 16; i += kVerifyThreads) {
+      for (int i = tid; i < 32 * 16; i += kRows * 64) {
         const int key = i / 16, part = i % 16;
         uint4 v;
         if constexpr (LocalStripe) {
-          v = owner_key8(d, blocks, base + verify_stripe_column(key), limit, part, &valid[key]);
+          v = owner_key8(d, blocks, base + verify_stripe_column<Decode>(key), limit, part, &valid[key]);
         } else {
-          const int col = owned ? 4 * (base + verify_stripe_column(key)) + d.history.rank
+          const int col = owned ? 4 * (base + verify_stripe_column<false>(key)) + d.history.rank
                                 : base + key;
           v = index_key8<false>(
               d.history, static_cast<const half*>(d.k_idx_cache_fp16), blocks,
@@ -208,7 +217,7 @@ __global__ __launch_bounds__(kVerifyThreads, 2) void v41_mla_index_score_verify_
         partial[row][pair][j + 16] = fmaxf(a01, 0.f) * w0 + fmaxf(a11, 0.f) * w1;
       }
       __syncthreads();
-      const int dst = base + (owned ? verify_stripe_column(t) : t);
+      const int dst = base + (owned ? verify_stripe_column<Decode>(t) : t);
       if (member && t < 32 && dst < visible) {
         auto* out = static_cast<float*>(d.out_scores) + (plane + row) * width;
         out[dst] = valid[t] ? (((partial[row][0][t] + partial[row][1][t]) +

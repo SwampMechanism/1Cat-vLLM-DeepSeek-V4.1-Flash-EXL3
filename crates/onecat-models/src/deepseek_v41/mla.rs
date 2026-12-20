@@ -16,6 +16,8 @@ use onecat_ops::{
 
 use crate::blocks::require_comm;
 
+use super::index_select::IndexPolicy;
+use super::mla_proj::AttentionPass;
 use super::types::{
     CANDIDATE_WINDOW, CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DeepseekV41Layer,
     MlaIndexerWeights, linear_forward_fast,
@@ -315,7 +317,7 @@ impl DeepseekV41Rank {
         comm: Option<&Comm>,
         layer: &DeepseekV41Layer,
         idx: &MlaIndexerWeights,
-        logits_only: bool,
+        index: IndexPolicy,
         num_seqs: i32,
         num_tokens: i32,
         max_kv_len: i32,
@@ -329,7 +331,7 @@ impl DeepseekV41Rank {
         let columns = ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1);
         let width = super::pair_math::width(num_tokens);
         let max_comp_len =
-            if logits_only && (num_seqs == 1 || width != num_tokens) && self.idx_topk == 512 {
+            if index.sampled && (num_seqs == 1 || width != num_tokens) && self.idx_topk == 512 {
                 sampled_score_stride(columns, width)
             } else {
                 columns
@@ -434,7 +436,7 @@ impl DeepseekV41Rank {
             chunk > 0,
             "MLA index scores exceed planned workspace: columns={max_comp_len}"
         );
-        let b1 = logits_only && self.verify_save_c2 && num_seqs == 1;
+        let b1 = index.b1;
         let id = layer.global_id;
         let path = long_index(b1, id, ratio, num_tokens, max_comp_len);
         let mut row_start = 0usize;
@@ -482,7 +484,7 @@ impl DeepseekV41Rank {
                 topk: self.idx_topk,
             };
             // L20 rebuilds its list on each replay. Never split a compact AR.
-            if self.compact_verify && path == LongIndex::Consumer {
+            if index.compact && path == LongIndex::Consumer {
                 anyhow::ensure!(rows == total, "compact verify needs a whole score tile");
                 let blocks = self
                     .d_idx_candidates
@@ -544,7 +546,7 @@ impl DeepseekV41Rank {
                         stream,
                     )?;
                 }
-            } else if self.owner_verify && path == LongIndex::Source {
+            } else if index.owner && path == LongIndex::Source {
                 anyhow::ensure!(rows == total, "owner verify needs a whole score tile");
                 ops_mla::mla_index_score_owner_fp32(
                     require_comm(comm, "MLA owner verify")?,
@@ -592,7 +594,7 @@ impl DeepseekV41Rank {
     pub(super) fn run_layer_attention(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
+        pass: &mut AttentionPass<'_>,
         layer: &DeepseekV41Layer,
         num_seqs: i32,
         num_tokens: i32,
@@ -601,10 +603,10 @@ impl DeepseekV41Rank {
         softmax_scale: f32,
         hidden_elems: usize,
         kv_only: bool,
-        logits_only: bool,
         stream: OnecatStream,
         mut timer: Option<&mut LayerTimer>,
     ) -> Result<()> {
+        let comm = pass.comm;
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
         let rope_cache_ptr = if layer.ratio > 0 {
@@ -690,7 +692,7 @@ impl DeepseekV41Rank {
                 comm,
                 layer,
                 idx,
-                logits_only,
+                pass.index,
                 num_seqs,
                 num_tokens,
                 max_kv_len,
@@ -719,7 +721,11 @@ impl DeepseekV41Rank {
         };
 
         // Volta HMMA884 MLA Attention + Fused Inverse Tail-64 RoPE!
-        ops_mla::attn_mla_invrope_fp16(
+        #[cfg(not(feature = "target12-reuse"))]
+        use ops_mla::attn_mla_invrope_fp16 as attend;
+        #[cfg(feature = "target12-reuse")]
+        let attend = super::reuse::attention(pass, layer, &self.d_attn_out);
+        attend(
             sess,
             &OnecatMlaAttnDesc {
                 q_fp16: self.d_q_full.as_ptr(),
@@ -755,29 +761,31 @@ impl DeepseekV41Rank {
         )?;
 
         // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
-        self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
-        linear_forward_fast(
-            &layer.wo_b,
+        self.project_target_wo_a(
             sess,
-            DevicePtr::from_buf(&self.d_o_mid),
-            DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+            #[cfg(feature = "chain13")]
+            pass,
+            &layer.wo_a,
             num_tokens,
-            ws_ptr,
-            ws_bytes,
             stream,
         )?;
+        #[cfg(feature = "target12-fused")]
+        if let Some(push) = &pass.push {
+            push.project(sess, &layer.wo_b, timer)?;
+            pass.paths.direct_push += 1;
+            return Ok(());
+        }
+        let w = &layer.wo_b;
+        let x = DevicePtr::from_buf(&self.d_o_mid);
+        let y = DeviceMutPtr::from_buf(&self.d_block_out_fp16);
+        linear_forward_fast(w, sess, x, y, num_tokens, ws_ptr, ws_bytes, stream)?;
         if self.tp_size > 1 {
             if let Some(t) = &mut timer {
                 t.begin(Component::AttentionReduce, stream);
             }
-            ops_comm::all_reduce(
-                require_comm(comm, "MLA output all_reduce")?,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-                hidden_elems,
-                OnecatDtype::ONECAT_DTYPE_FP16,
-                stream,
-            )?;
+            let comm = require_comm(comm, "MLA output all_reduce")?;
+            let fp16 = OnecatDtype::ONECAT_DTYPE_FP16;
+            ops_comm::all_reduce(comm, y.as_const(), y, hidden_elems, fp16, stream)?;
             if let Some(t) = timer {
                 t.end(stream);
             }

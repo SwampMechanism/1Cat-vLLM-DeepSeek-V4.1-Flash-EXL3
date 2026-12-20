@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -125,6 +126,18 @@ struct PairMailbox {
   cudaEvent_t done_ev = nullptr;
 };
 
+// Host-only TP4 preflight. Publish the width and stable per-rank outputs once
+// for the lifetime of this group and all graphs captured against it.
+struct OrderedPushAdmission {
+  // 0: cold, -1: group veto, -2: abort, >0: admitted width.
+  std::atomic<int> result{0};
+  std::mutex mu;
+  std::condition_variable cv;
+  unsigned votes = 0;
+  int width = 0;
+  void* outputs[4] = {};
+};
+
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
@@ -193,6 +206,7 @@ struct P2PGroup {
 
   // Point-to-point Send/Recv mailboxes.
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
+  OrderedPushAdmission ordered_push;
 
   ~P2PGroup() {
     auto free_shared = [&](void* p) {

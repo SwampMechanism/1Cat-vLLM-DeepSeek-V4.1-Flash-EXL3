@@ -241,6 +241,68 @@ fn short_admission_rejects_prefill_output_padding_and_shape_neighbors() {
 }
 
 #[test]
+fn ordinary_requires_exact_pp_decode_layout() {
+    let x = make_single_token_step(3, 260_999, 1);
+    assert_eq!(
+        FetchMode::short_step(&x, 1),
+        cfg!(feature = "engram-b1-prep")
+    );
+    assert!(!FetchMode::short_step(&x, 2));
+    for i in 0..6 {
+        let mut bad = x.clone();
+        match i {
+            0 => bad.is_pure_decode = false,
+            1 => bad.logit_token_indices.clear(),
+            2 => bad.logit_token_indices[0] = 1,
+            3 => bad.num_seqs = 2,
+            4 => bad.query_start_loc[1] = 2,
+            _ => bad.max_q_len = 2,
+        }
+        assert!(!FetchMode::short_step(&bad, 1));
+    }
+}
+
+#[cfg(feature = "engram-b1-prep")]
+#[test]
+fn ordinary_matches_serial_rows_across_verify_commit_and_slot_reuse() -> Result<()> {
+    for channel in 0..2 {
+        let (host, _tmp) = fixture("b1", channel)?;
+        let (serial, _ref_tmp) = fixture("b1_ref", channel)?;
+        for (i, k) in [1, 1, 6, 1, 5, 1, 1, 1].into_iter().enumerate() {
+            let mut x = if k == 1 {
+                make_single_token_step(i as i32, 65_530 + i as i32, 2)
+            } else {
+                step(&[2, 0, 7, -1, 5, 9][..k], 65_530 + i as i32, 2)
+            };
+            if i == 0 || i == 6 {
+                x.reset_state_slots.push(2);
+                x.engram_prefix_seeds.push([8, -1, 6]);
+            }
+            assert!(FetchMode::short_step(&x, k));
+            let reference = serial.start_fetch_for_step(0, 1, &x, k, FetchMode::Inline)?;
+            let ticket = host.start_fetch_for_step(2, 4, &x, k, FetchMode::Short)?;
+            for r in [3, 0, 1] {
+                let t = host.start_fetch_for_step(r, 4, &x, k, FetchMode::Short)?;
+                assert!(Arc::ptr_eq(&ticket, &t));
+            }
+            let got = wait(&ticket)?;
+            assert_eq!(got.as_slice().len(), k * DSV41_ENGRAM_HEADS * WIDTH);
+            assert_eq!(got.as_slice(), wait(&reference)?.as_slice());
+            if k > 1 {
+                for h in [&host, &serial] {
+                    h.commit_verify_accept(&[2], &[1]);
+                }
+            }
+            let g = host.cache.lock().unwrap();
+            assert_eq!(g.histories, serial.cache.lock().unwrap().histories);
+            assert!(g.pending.is_empty());
+            assert_eq!(g.short.ids.len(), k * DSV41_ENGRAM_HEADS);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bulk_prefill_between_short_steps_keeps_history_and_rotates_dma_leases() -> Result<()> {
     let (host, _tmp) = fixture("prefill", 1)?;
     let (reference, _ref_tmp) = fixture("prefill_ref", 1)?;

@@ -3,9 +3,119 @@
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
 
+#include <chrono>
+
 namespace onecat::comm {
 
 namespace {
+
+// The GEMM already sent its FP16 partial and wrote the local copy. Receive
+// DirectPush packets (0x7f7f sentinel), not LL packets or LL counter slots.
+__global__ __launch_bounds__(128, 4) void p2p_ordered_push_recv_fp16_kernel(
+    const P2PDevTable* __restrict__ tbl, uint4* __restrict__ partial,
+    int packs, int self) {
+  const uint32_t gen = ld_global_cv_u32(tbl->push_gen) + 1u;
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < packs) {
+    uint4* rx = static_cast<uint4*>(tbl->push_buf[gen & 1u][self]);
+    const uint4 x = push_escape_sentinel_u4(partial[i]);
+    uint4 a, b, c;
+    p2p_recv_peers_and_reset_u4<4>(rx, (self + 1) & 3, (self + 2) & 3,
+                                   (self + 3) & 3, 0, i, a, b, c);
+    // Undo rotation before adding: match LL's ((0+1)+2)+3 in FP32 with
+    // one FP16 RN, not the symmetric RMSNorm tree or an extra rounding.
+    switch (self) {
+      case 0: partial[i] = ll_ar_sum4<true>(x, a, b, c); break;
+      case 1: partial[i] = ll_ar_sum4<true>(c, x, a, b); break;
+      case 2: partial[i] = ll_ar_sum4<true>(b, c, x, a); break;
+      default: partial[i] = ll_ar_sum4<true>(a, b, c, x); break;
+    }
+  }
+  // All warps must sample the old generation before the last CTA advances it.
+  __syncthreads();
+  p2p_commit_push_gen_post_barrier(tbl, gen);
+}
+
+// Zero rows preflight the stage before any send. A null output votes no;
+// capture and replay use the frozen decision and device-side slot parity.
+OnecatStatus ordered_push_recv(OnecatComm comm, const OnecatCommRmsNormDesc& d,
+                               OnecatStream stream) {
+  if (comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group ||
+      !comm->has_nvlink_p2p || comm->world_size != 4) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto& g = *comm->p2p_group;
+  auto& gate = g.ordered_push;
+  const int rank = comm->rank;
+  const int h = d.hidden_size;
+  const int m = d.num_tokens;
+  constexpr int kMaxRows = 8;
+  const size_t max_elems = static_cast<size_t>(h) * kMaxRows;
+  const bool local_stream =
+      stream && detail::unwrap_stream_device(stream) == comm->device_id;
+  const bool valid = local_stream && d.hidden_inout &&
+                     (reinterpret_cast<uintptr_t>(d.hidden_inout) & 15u) == 0 &&
+                     h > 0 && (h & 15) == 0 && max_elems <= kPushMaxElems &&
+                     (max_elems >> 3) <= kLlArMaxPayloadU4;
+  int admitted = gate.result.load(std::memory_order_acquire);
+  if (m == 0 && admitted == 0) {
+    detail::ScopedDevice sd(comm->device_id);
+    ONECAT_CUDA_CHECK(sd.err);
+    cudaStreamCaptureStatus capture{};
+    if (local_stream) {
+      ONECAT_CUDA_CHECK(
+          cudaStreamIsCapturing(detail::unwrap_stream(stream), &capture));
+    }
+    if (capture != cudaStreamCaptureStatusNone) {
+      detail::set_last_error("ordered DirectPush requires eager TP preflight");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    // Confirm preload before permitting the producer to write to any peer.
+    cudaFuncAttributes attr{};
+    ONECAT_CUDA_CHECK(
+        cudaFuncGetAttributes(&attr, p2p_ordered_push_recv_fp16_kernel));
+    std::unique_lock<std::mutex> lock(gate.mu);
+    if (gate.result.load() == 0) {
+      if (gate.votes & (1u << rank)) {
+        gate.result.store(-2);
+      } else {
+        if (!gate.votes) gate.width = h;
+        if (!valid || gate.width != h) gate.width = -1;
+        gate.outputs[rank] = d.hidden_inout;
+        gate.votes |= 1u << rank;
+        // Even a veto must rendezvous before anyone can issue LL AllReduce.
+        // A missing rank is fatal, not permission to fall back locally.
+        if (gate.votes == 0xfu) {
+          gate.result.store(gate.width);
+        } else if (!gate.cv.wait_for(lock, std::chrono::seconds(10),
+                                     [&] { return gate.result.load() != 0; })) {
+          gate.result.store(-2);
+        }
+      }
+      gate.cv.notify_all();
+    }
+    admitted = gate.result.load();
+  }
+  if (admitted == -2) {
+    detail::set_last_error("ordered DirectPush: incomplete or duplicate TP vote");
+    return ONECAT_ERR_COMM;
+  }
+  if (m == 0 && admitted == -1) return ONECAT_ERR_UNSUPPORTED;
+  if (!valid || admitted != h || gate.outputs[rank] != d.hidden_inout ||
+      m < 0 || m > kMaxRows) {
+    detail::set_last_error("ordered DirectPush: unbound output or invalid shape/stream");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (m == 0) return ONECAT_OK;
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  const int packs = m * (h >> 3);
+  p2p_ordered_push_recv_fp16_kernel<<<(packs + 127) / 128, 128, 0,
+                                      detail::unwrap_stream(stream)>>>(
+      g.dev_tables[rank], static_cast<uint4*>(d.hidden_inout), packs, rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
 
 // ---- Kernel 6a: Zero-Barrier 1-Stage Sentinel-Push AR + Residual + RMSNorm
 // ---- Ported from SM70 production sentinel-push recipe (custom_all_reduce.cuh
@@ -863,6 +973,7 @@ void preload_comm_direct_push_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_rms_norm_fp16_kernel<4, false, true, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_rms_norm_fp16_kernel<4, true, false, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_rms_norm_fp16_kernel<4, true, true, true>);
+    (void)cudaFuncGetAttributes(&attr, p2p_ordered_push_recv_fp16_kernel);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_wide_res_rmsnorm_fp16_kernel<4, true, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_wide_res_rmsnorm_fp16_kernel<4, true, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_wide_res_rmsnorm_fp16_kernel<4, false, false>);
@@ -909,6 +1020,16 @@ OnecatStatus onecat_comm_get_direct_push_mailbox(
   auto& g = *comm->p2p_group;
   const int self = comm->rank;
   const int W = g.world_size;
+  // Mailbox availability is group-wide. A stage that opted out at warmup
+  // can skip the probe (and construction of an error) during graph capture.
+  if (g.ordered_push.result.load(std::memory_order_acquire) == -1) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  for (int r = 0; r < W; ++r) {
+    if (!g.push_gen[r] || !g.push_buf[0][r] || !g.push_buf[1][r]) {
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+  }
   constexpr size_t kChanStrideU4 = onecat::comm::kPushMaxElems >> 3;
 
   const int peers[3] = {(W == 2) ? (self ^ 1) : ((self + 1) & 3),
@@ -929,6 +1050,10 @@ OnecatStatus onecat_comm_get_direct_push_mailbox(
 
 OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream) {
+  if (comm && desc && desc->recv_only && !desc->norm_weight &&
+      !desc->residual_inout && !desc->k16_output && !desc->gemma_style) {
+    return onecat::comm::ordered_push_recv(comm, *desc, stream);
+  }
   if (!comm || !desc || !desc->hidden_inout || !desc->norm_weight ||
       desc->num_tokens < 0 || desc->hidden_size <= 0) {
     onecat::detail::set_last_error(

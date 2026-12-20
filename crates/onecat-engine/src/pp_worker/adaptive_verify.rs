@@ -110,9 +110,7 @@ const B1_TIERS: &[i32] = &[
     512, 1024, 8_192, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
 ];
 #[cfg(not(feature = "pp-near-verify"))]
-const B1_TIERS: &[i32] = &[
-    512, 1024, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
-];
+const B1_TIERS: &[i32] = onecat_models::DeepseekV41Rank::B1_HORIZONS;
 const SHORT_TIERS: &[i32] = B1_TIERS
     .split_at(6 + cfg!(feature = "pp-near-verify") as usize)
     .0;

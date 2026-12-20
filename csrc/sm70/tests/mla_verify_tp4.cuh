@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Included by test_mla_tp4.cu. Both passes use the very same descriptors,
-// including the original dense stride, positions and full-size score allocation.
+// Included by test_mla_tp4.cu. K1 uses the original full-horizon control;
+// K5/K6 retain their original matched-width differential.
 #pragma once
 
 namespace mla_verify {
@@ -69,11 +69,14 @@ struct Rank {
 
   void enqueue(int r, Pass pass) {
     if (pass == Dense) {
-      CHECK_OK(onecat_attn_mla_index_score_partial(sessions[r], &score, stream));
+      auto d = score;
+      auto s = select;
+      if (d.num_rows == 1) s.max_comp_len = d.max_comp_len = kLimit;
+      CHECK_OK(onecat_attn_mla_index_score_partial(sessions[r], &d, stream));
       CHECK_OK(onecat_comm_all_reduce(comms[r], scores.d, scores.d,
-                                      size_t(score.num_rows) * score.max_comp_len,
+                                      size_t(d.num_rows) * d.max_comp_len,
                                       ONECAT_DTYPE_FP32, stream));
-      CHECK_OK(onecat_attn_mla_index_topk_candidates(&select, ids, false, false, stream));
+      CHECK_OK(onecat_attn_mla_index_topk_candidates(&s, ids, false, false, stream));
     } else {
       CHECK_OK(onecat_attn_mla_index_verify_candidates_fp32(
           comms[r], &score, &select, ids, stream));
@@ -130,6 +133,8 @@ struct Reference {
     const auto* top = g.top.read(r, g.stream);
     const bool baseline = pass == Dense && r == 0, probes = gen != kRandomGen;
     const int width = g.score.max_comp_len, pages = g.score.max_blocks_per_seq;
+    const bool decode = g.score.num_rows == 1;
+    if (decode && pass == Compact && !std::isnan(scores[kCols])) fail("compact overrun");
     std::vector<int> candidate(width, -1);
     for (int t = 0; t < g.score.num_rows; ++t) {
       const int length = x.pos[t] + 1;
@@ -146,13 +151,14 @@ struct Reference {
         if (baseline) {
           packed[q] = got;
           // Exact independent probes: negative ties and physical page/lane
-          // tags. Four different rank weights must sum to +/-10.
+          // tags. K1 cancellation is -1 with opposite pairing, -2 with LL.
           if (probes && t < 2 && col < length) {
             const int page = x.table[x.seq[t] * pages + col / kPage];
             const float tag = 10.f * (page * kPage + col % kPage + 1) / 512.f;
-            if (got != (t ? tag : -10.f)) {
+            const float want = decode ? -2.f : (t ? tag : -10.f);
+            if (got != want) {
               fail("verify gen=%d row=%d key=%d probe got %a want %a",
-                   gen, t, col, got, t ? tag : -10.f);
+                   gen, t, col, got, want);
             }
           }
         }
@@ -240,7 +246,7 @@ void run_case(const History& keys, int rows, int width, int cap) {
     CHECK_OK(onecat_graph_cache_create(sessions[r], &g.graph));
     g.in = static_cast<Queries*>(alloc(r, sizeof(Queries)));
     g.ids = static_cast<int32_t*>(alloc(r, ref.ids.size() * sizeof(int32_t)));
-    g.scores.init(r, count);
+    g.scores.init(r, rows == 1 ? size_t(kLimit) : count);
     g.top.init(r, rows * kTop);
     g.score = {g.in->q, keys.local[r], g.in->w[0], g.in->table, g.in->seq, g.in->pos,
                g.scores.d, rows, kIdxHeads, kPage, pages, 1, width, keys.at(r)};
@@ -273,7 +279,7 @@ void run_case(const History& keys, int rows, int width, int cap) {
     // Only the first two lists exist in the mixed case. Keep the rest truly
     // uninitialized through the first (all-short) replay, including for
     // initcheck: neither the test nor a kernel should read those ID rows.
-    const int id_count = (gen < 2 ? 2 : rows) * kIds;
+    const int id_count = (gen < 2 ? std::min(2, rows) : rows) * kIds;
     auto check_lists = [&](int r) {
       auto& g = gpu[r];
       std::vector<int32_t> got(id_count);
@@ -293,7 +299,8 @@ void run_case(const History& keys, int rows, int width, int cap) {
         }
       }
       if (probes) {
-        x.w[0][0] = -float(r + 1);
+        constexpr float cancellation[] = {0x1p24f, 1.f, -0x1p24f, -2.f};
+        x.w[0][0] = rows == 1 ? cancellation[r] : -float(r + 1);
         x.q[0][0][0] = __float2half(1.f);
         x.w[1][0] = float(r + 1);
         x.q[1][0][0] = __float2half(1.f / 512);
@@ -317,8 +324,13 @@ void run_case(const History& keys, int rows, int width, int cap) {
     if (width == 131072 && gen == 2) {
       all_ranks([&](int r) {
         gpu[r].decline(r, 4, width);
-        gpu[r].decline(r, rows, 65536);
-        gpu[r].decline(r, rows, 67584);
+        if (rows == 1) {
+          gpu[r].decline(r, 1, 32768 - kPage);
+          gpu[r].decline(r, 1, 67584 + kPage);
+        } else {
+          gpu[r].decline(r, rows, 65536);
+          gpu[r].decline(r, rows, 67584);
+        }
         gpu[r].decline(r, rows, kEdge - kPage);
         gpu[r].decline(r, rows, kEdge + kPage);
         gpu[r].decline(r, rows, width - kPage);
@@ -384,7 +396,8 @@ void run() {
   }
   // As in the runner, the captured table stride includes the dummy page
   // even when replay uses a smaller graph and a shorter live prefix.
-  for (int rows : {5, 6}) {
+  for (int width : {32768, 65536, 67584, kEdge}) run_case(keys, 1, width, kLimit + kPage);
+  for (int rows : {1, 5, 6}) {
     for (int width : {131072, 163840, 196608, 229376, 262144}) {
       run_case(keys, rows, width, kLimit + kPage);
     }

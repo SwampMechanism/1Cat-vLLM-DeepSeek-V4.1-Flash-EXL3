@@ -130,10 +130,39 @@ function(onecat_add_test_if_exists target_name base_relpath)
   endif()
 endfunction()
 
+# Separately qualify the short native FP8 and routed EXL3 schedules. Keep
+# every other CUDA translation unit and the default dispatch unchanged.
+option(ONECAT_TARGET12_FP8 "Qualify the bounded QPN8 decode schedules" OFF)
+if(ONECAT_TARGET12_FP8)
+  set_property(SOURCE kernels/gemm/dense_fp8_qpn8_sota.cu
+               APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_TARGET12_FP8=1)
+  onecat_add_test_if_exists(test_mla_reuse "tests/test_mla_reuse")
+  if(TARGET test_mla_reuse)
+    set_tests_properties(test_mla_reuse PROPERTIES RUN_SERIAL TRUE TIMEOUT 120 SKIP_RETURN_CODE 77)
+  endif()
+endif()
+option(ONECAT_TARGET12_EXL3 "Qualify routed short EXL3 schedules" OFF)
+if(ONECAT_TARGET12_EXL3)
+  set_property(SOURCE kernels/moe/moe_exl3.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_TARGET12_EXL3=1)
+endif()
+
 # Restrict the experimental paged scoring kernel to its own translation unit.
 option(ONECAT_TARGET_FAST "Qualify B1 short verify index scoring on SM70" OFF)
 if(ONECAT_TARGET_FAST)
   set_property(SOURCE kernels/attention/mla_indexer_causal.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_TARGET_FAST=1)
+endif()
+
+option(ONECAT_TARGET12_VERIFY2 "Qualify the M5/M6 EXL3 strip decoder" OFF)
+if(ONECAT_TARGET12_EXL3 AND ONECAT_TARGET12_VERIFY2)
+  set_property(SOURCE kernels/moe/moe_exl3.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_TARGET12_VERIFY2=1)
+endif()
+
+option(ONECAT_TARGET12_VERIFY3 "Prefetch both operands on short M5/M6 EXL3" OFF)
+if(ONECAT_TARGET12_VERIFY3)
+  if(NOT ONECAT_TARGET12_EXL3 OR NOT ONECAT_TARGET12_VERIFY2)
+    message(FATAL_ERROR "VERIFY3 requires TARGET12_EXL3 and TARGET12_VERIFY2")
+  endif()
+  set_property(SOURCE kernels/moe/moe_exl3.cu APPEND PROPERTY COMPILE_DEFINITIONS ONECAT_TARGET12_VERIFY3=1)
 endif()
 
 # Stable FP32 B1 radix scatter. No change to the reduction or exported API.
@@ -241,6 +270,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_exl3.cu")
   target_include_directories(bench_exl3 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   target_link_libraries(bench_exl3 PRIVATE 1cat_sm70 CUDA::cudart)
   set_target_properties(bench_exl3 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_target12_fp8.cu")
+  add_executable(bench_target12_fp8 EXCLUDE_FROM_ALL tests/bench_target12_fp8.cu)
+  target_include_directories(bench_target12_fp8 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(bench_target12_fp8 PRIVATE 1cat_sm70 CUDA::cudart CUDA::cublas pthread)
+  target_compile_options(bench_target12_fp8 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_target12_fp8 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----

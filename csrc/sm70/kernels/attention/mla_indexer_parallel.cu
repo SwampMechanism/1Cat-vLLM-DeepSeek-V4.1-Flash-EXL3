@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Multi-CTA FP32 radix selection for the full-history verify indexers.
+// Multi-CTA FP32 radix selection for full-history decode and verify sources.
 // No score mutation or host visibility of the live length. Each phase is a
 // separate node in the same stream: a row never spins on a non-resident CTA.
 #include "mla_common.cuh"
@@ -199,9 +199,10 @@ extern "C" OnecatStatus onecat_attn_mla_index_topk_parallel_fp32(
     return ONECAT_ERR_INVALID_ARG;
   }
   const int64_t h = int64_t(d->max_comp_len) * d->ratio;
-  if ((d->num_rows != 5 && d->num_rows != 6) || d->topk != kTop ||
+  const bool decode = d->num_rows == 1;
+  if ((!decode && d->num_rows != 5 && d->num_rows != 6) || d->topk != kTop ||
       d->ratio != (blocks ? 1 : 2) || d->max_pages_cap < d->max_comp_len ||
-      (h != 67584 && (h < 65536 || h > 262144 || h % 32768)) ||
+      (h != 67584 && (h < (decode ? 32768 : 65536) || h > 262144 || h % 32768)) ||
       scratch_bytes < kScratch || ((uintptr_t(scratch) | uintptr_t(d->scores)) & 15u)) {
     onecat::detail::set_last_error("MLA parallel topk: unsupported shape or scratch");
     return ONECAT_ERR_UNSUPPORTED;

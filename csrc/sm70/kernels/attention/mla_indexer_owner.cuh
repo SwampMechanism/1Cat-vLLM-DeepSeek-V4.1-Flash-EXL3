@@ -11,8 +11,9 @@ constexpr int kOwnerThreads = 256;
 static_assert(kVerifyTiles % 4 == 0 && kVerifyQRowBytes == kOwnerThreads * sizeof(uint2));
 static_assert(kVerifyPacketRowBytes % 16 == 0 &&
               5 * kVerifyRows * kVerifyPacketRowBytes <= kOwnerPacketArea);
-// Even the smallest ratio-two dense reference is above the pairwise
-// one-shot range. Both gathers must stay on the device path.
+// Ordinary rows fit the rank-ordered LL reduction even at full stride.
+// Verify rows use LL or RS+AG. Never select the pairwise one-shot reducer.
+static_assert(262144 / 4 <= onecat::comm::kLlArMaxPayloadU4);
 static_assert(5 * 65536 > onecat::comm::kOneShotMaxElems);
 static_assert(kOwnerPacketArea <= onecat::comm::kStageSlotBytes);
 static_assert(6 * 262144 * sizeof(float) <= onecat::comm::kStageSlotBytes);
@@ -101,17 +102,22 @@ OnecatStatus launch_owner(OnecatComm comm, const OnecatMlaIndexPartialDesc& d,
   auto st = onecat_comm_all_gather(comm, scratch, packets, packet_bytes, ONECAT_DTYPE_UINT8, stream);
   if (st != ONECAT_OK) return st;
 
-  // Borrow the gather destination for [Q rank, row, owned column]. Each
-  // plane reuses its K tile over all five/six queries just like dense verify.
+  // Borrow the gather destination for [Q rank, row, owned column].
   auto local = d;
   local.q_idx_fp16 = packets;
   local.q_weights_fp32 = reinterpret_cast<const float*>(packets + d.num_rows * kVerifyQRowBytes);
   local.out_scores = planes;
-  const dim3 grid(kVerifyTiles / 4, 4);
-  v41_mla_index_score_verify_kernel<true><<<grid, kVerifyThreads, 0, cu>>>(local);
+  if (d.num_rows == 1) {
+    // Four 64-thread groups, one per gathered Q packet. All read only
+    // the owner's stripe and use token zero's causal span and page table.
+    v41_mla_index_score_verify_kernel<true, true><<<kVerifyTiles, 256, 0, cu>>>(local);
+  } else {
+    const dim3 grid(kVerifyTiles / 4, 4);
+    v41_mla_index_score_verify_kernel<true><<<grid, kVerifyThreads, 0, cu>>>(local);
+  }
   ONECAT_CUDA_CHECK(cudaGetLastError());
 
-  // Width is a multiple of 16384 even after ratio-two compression.
+  // Even H=67584, ratio=2 gives 8448 owned columns (33 complete CTAs).
   mla_owner_reduce_kernel<<<n / kOwnerThreads, kOwnerThreads, 0, cu>>>(planes, stripe, n);
   ONECAT_CUDA_CHECK(cudaGetLastError());
   st = onecat_comm_all_gather(comm, stripe, planes, n, ONECAT_DTYPE_FP32, stream);
@@ -134,14 +140,18 @@ OnecatStatus owner_dispatch(
   const auto& d = *score;
   const int64_t horizon = int64_t(d.max_comp_len) * d.ratio;
   const int64_t cap = int64_t(d.max_blocks_per_seq) * d.page_size_comp;
-  // Require the dense reference to take the 5/6-row, eight-head, TP4 FP16
-  // verify path. Its SIMT fallback is not the arithmetic contract here.
-  if (!reuse_index_keys(d) || (d.ratio != 1 && d.ratio != 2) || d.page_size_comp != 16 / d.ratio ||
-      horizon < 131072 || horizon > 262144 || horizon % 32768 || cap < d.max_comp_len ||
+  // Keep the one-row dense SIMT reference separate from K5/K6 key reuse.
+  const bool decode = d.num_rows == 1 && d.idx_heads == 8 &&
+                      d.history.shards == 4 && !d.history.packed;
+  const bool tier = (horizon >= (decode ? 32768 : 131072) && horizon <= 262144 &&
+                     horizon % 32768 == 0) || (decode && horizon == 67584);
+  if ((!decode && !reuse_index_keys(d)) || (d.ratio != 1 && d.ratio != 2) ||
+      d.page_size_comp != 16 / d.ratio || !tier || cap < d.max_comp_len ||
+      d.max_comp_len % (4 * kOwnerThreads) != 0 ||
       comm->backend != onecat::comm::CommBackend::LOCAL_P2P || comm->world_size != 4 ||
       !comm->has_nvlink_p2p || !comm->p2p_group || comm->p2p_group->world_size != 4 ||
       !comm->p2p_group->all_p2p) {
-    onecat::detail::set_last_error("MLA owner: unsupported verify layout or TP4 group");
+    onecat::detail::set_last_error("MLA owner: unsupported layout or TP4 group");
     return ONECAT_ERR_UNSUPPORTED;
   }
   // The whitelist bounds this product before any size or pointer arithmetic.

@@ -22,9 +22,12 @@ use crate::{
 };
 
 use super::DeepseekV41Rank;
+use super::index_select::IndexPolicy;
+use super::mla_proj::AttentionPass;
 use super::types::{
     DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
 };
+use super::verify::B1DecodePlan;
 
 /// Per-call options; never leave a sampling or stream dependency on the runner.
 /// Boundary fences apply to eager PP only. One-row decode specialization is
@@ -33,6 +36,7 @@ use super::types::{
 pub struct PpForwardOptions<'a> {
     pub logits_only: bool,
     pub short_decode: bool,
+    pub bounded_decode: Option<B1DecodePlan>,
     pub layers: Option<&'a mut LayerTimer>,
     pub reuse_egress: Option<&'a onecat_ops::Event>,
     /// Advisory only. Never exit one rank between TP collectives on a missed overlap.
@@ -163,6 +167,8 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_image_runs.clear();
+        #[cfg(feature = "target12-reuse")]
+        self.reuse.clear();
         self.validate_mla_step(input)?;
         // Only PP0 receives pixels. All stages see the same flattened token markers,
         // including image spans cut by a prefill chunk boundary.
@@ -190,7 +196,11 @@ impl ModelRunner for DeepseekV41Rank {
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
         let async_engram = input.num_tokens > 32;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
-        self.step_io.upload_step(input, |s| s, stream)
+        self.step_io.upload_step(input, |s| s, stream)?;
+        #[cfg(feature = "target12-reuse")]
+        self.reuse
+            .prepare(input.forward_dims(), input.is_pure_decode, false, stream);
+        Ok(())
     }
 
     fn prepare_graph_capture(
@@ -200,6 +210,8 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         self.step_image_runs.clear();
+        #[cfg(feature = "target12-reuse")]
+        self.reuse.clear();
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -216,6 +228,9 @@ impl ModelRunner for DeepseekV41Rank {
                 stream,
             )?;
         }
+        self.b1_graphs.prepare(dims);
+        #[cfg(feature = "target12-reuse")]
+        self.reuse.prepare(dims, true, true, stream);
         Ok(dims)
     }
 
@@ -227,6 +242,8 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_image_runs.clear();
+        #[cfg(feature = "target12-reuse")]
+        self.reuse.replay(input, bucket_size, 1, stream)?;
         self.validate_mla_step(input)?;
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
@@ -384,6 +401,7 @@ impl DeepseekV41Rank {
             layers: mut timer,
             logits_only,
             short_decode,
+            bounded_decode,
             reuse_egress,
             release_ingress,
         } = options;
@@ -415,6 +433,26 @@ impl DeepseekV41Rank {
                     && self.can_capture_short_decode()),
             "invalid ordinary B1 graph capture"
         );
+        anyhow::ensure!(
+            bounded_decode.is_none()
+                || (!logits_only
+                    && !short_decode
+                    && !self.verify_save_c2
+                    && logit_token_indices.is_none()
+                    && (num_seqs, num_tokens, dims.max_q_len) == (1, 1, 1)
+                    && max_blocks_per_seq as usize == self.step_io.max_blocks_per_seq_cap
+                    && Self::B1_HORIZONS.contains(&max_kv_len)),
+            "invalid bounded ordinary B1 graph capture"
+        );
+        // The new ordinary graphs change the indexer only. In particular,
+        // keep normal MoE tuning and produce local argmax as well as logits.
+        let verify_tile = logits_only && self.verify_save_c2 && num_seqs == 1;
+        let index = IndexPolicy {
+            sampled: logits_only,
+            b1: bounded_decode.is_some() || (verify_tile && matches!(num_tokens, 5 | 6)),
+            compact: bounded_decode.is_some() || self.compact_verify,
+            owner: bounded_decode.map_or(self.owner_verify, |plan| plan.owner),
+        };
         if self.max_rope_pos == onecat_ops::mla::ONECAT_MLA_ROPE_STEP {
             // Inside capture: replay reads this step's positions, never the
             // warmup's absolute positions or the previous tenant's table.
@@ -428,6 +466,21 @@ impl DeepseekV41Rank {
         }
         // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
         let single_stage = self.is_first_stage() && self.is_last_stage();
+        let mut attention = AttentionPass {
+            comm,
+            index,
+            #[cfg(feature = "target12-reuse")]
+            reuse: self.reuse.begin(
+                dims,
+                self.verify_save_c2,
+                self.pp_external_io && logit_token_indices.is_none() && cancel.is_none(),
+                stream,
+            ),
+            // The mailbox and output are fixed; only the device generation changes per layer.
+            #[cfg(feature = "target12-fused")]
+            push: self.target12_push(comm, num_tokens, stream)?,
+            paths: Default::default(),
+        };
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
@@ -576,7 +629,7 @@ impl DeepseekV41Rank {
             }
             self.run_layer_attention(
                 sess,
-                comm,
+                &mut attention,
                 layer,
                 num_seqs,
                 num_tokens,
@@ -585,7 +638,6 @@ impl DeepseekV41Rank {
                 softmax_scale,
                 hidden_elems,
                 kv_only,
-                logits_only,
                 stream,
                 timer.as_deref_mut(),
             )?;
@@ -675,6 +727,7 @@ impl DeepseekV41Rank {
 
         // No peer may recycle a page while another rank is still reading it.
         self.mla_fence(comm, stream)?;
+        self.b1_graphs.observe(dims, attention.paths);
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
             // This pack is the sole writer of the full PP send buffer. Do not

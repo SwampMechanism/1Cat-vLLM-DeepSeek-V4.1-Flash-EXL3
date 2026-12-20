@@ -6,6 +6,14 @@ use super::types::{CANDIDATE_BLOCKS, CANDIDATE_SOURCE, CANDIDATE_WINDOW};
 use anyhow::Result;
 use onecat_ops::{DeviceMutPtr, OnecatMlaTopkCausalDesc, OnecatStream, mla};
 
+#[derive(Clone, Copy)]
+pub(super) struct IndexPolicy {
+    pub sampled: bool,
+    pub b1: bool,
+    pub compact: bool,
+    pub owner: bool,
+}
+
 fn full_source(id: usize, ratio: i32) -> bool {
     matches!((id, ratio), (2 | 8 | 14, 2) | (CANDIDATE_SOURCE, 1))
 }
@@ -15,15 +23,15 @@ impl DeepseekV41Rank {
         &self,
         d: &OnecatMlaTopkCausalDesc,
         id: usize,
-        sampled_tile: bool,
+        bounded_tile: bool,
         fp16: bool,
         row_start: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         // The owner exchange and legacy reduction leave the same dense
-        // prefix. Only the full, sampled K5/K6 tile may reuse its tail.
-        if cfg!(feature = "mla-parallel-verify")
-            && sampled_tile
+        // prefix. Decode opts in separately from sampled K5/K6.
+        if (d.num_rows == 1 || cfg!(feature = "mla-parallel-verify"))
+            && bounded_tile
             && !fp16
             && row_start == 0
             && full_source(id, d.ratio)

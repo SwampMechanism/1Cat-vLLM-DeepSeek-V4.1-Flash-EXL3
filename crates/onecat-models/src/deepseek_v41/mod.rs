@@ -14,6 +14,7 @@
 //   - Rank-0 IB NCCL PP4 boundary transfer + local NVLink P2P broadcast (supports both 8,12,12,8
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
+mod b1_graphs;
 mod dspark;
 mod dspark_load;
 mod engram;
@@ -29,6 +30,10 @@ mod mla_proj;
 mod moe;
 mod pair_math;
 mod pp_io;
+#[cfg(feature = "target12-reuse")]
+mod reuse;
+#[cfg(feature = "target12-fused")]
+mod target12;
 mod types;
 mod verify;
 mod weights;
@@ -132,6 +137,8 @@ pub struct DeepseekV41Rank {
     window_rope_cache: DeviceBuffer, // [step or max_pos, 64] FP32 (base=10k)
     compressed_rope_cache: DeviceBuffer, // [2*step or max_pos, 64] FP32 (base=160k YaRN)
     mla_layout: Option<onecat_plan::exl3::MlaLayout>,
+    #[cfg(feature = "target12-reuse")]
+    reuse: reuse::Stage,
     mla_views: Vec<[onecat_ops::OnecatMlaHistory; 2]>, // [source][latent, index]
     window_boundaries: Vec<Option<usize>>,
     win_kv_caches: Vec<DeviceBuffer>, // ring + bounded prefix tails, or legacy paged
@@ -146,6 +153,7 @@ pub struct DeepseekV41Rank {
     verify_save_c2: bool,
     compact_verify: bool, // TP-wide decision before any graph warmup.
     owner_verify: bool,   // Independent TP-wide vote for full-history sources.
+    b1_graphs: b1_graphs::Recordings,
     dspark: Option<DsparkDrafter>,
 
     // FP32 4-stream mHC state & coefficients

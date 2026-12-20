@@ -2,7 +2,12 @@
 // 1Cat-vLLM 2.0.0 — Safe RAII wrappers around lib1cat_sm70.so C ABI.
 
 pub mod ffi;
+#[cfg(feature = "mla-reuse11")]
+mod mla_layout;
 pub mod os;
+
+#[cfg(feature = "mla-reuse11")]
+pub use mla_layout::verify_mla_reuse_abi;
 
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
@@ -386,6 +391,13 @@ impl DeviceBuffer {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.nbytes == 0
+    }
+
+    /// Check the owning session's compute handle without querying CUDA during capture.
+    #[cfg(feature = "mla-reuse11")]
+    #[inline]
+    pub fn owns_compute_stream(&self, stream: OnecatStream) -> bool {
+        !stream.is_null() && unsafe { ffi::onecat_session_compute_stream(self.sess_raw) == stream }
     }
 
     #[inline]

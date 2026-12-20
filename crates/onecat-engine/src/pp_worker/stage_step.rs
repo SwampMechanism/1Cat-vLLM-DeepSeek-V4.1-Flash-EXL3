@@ -339,8 +339,7 @@ pub(super) fn execute_pp_rank_step(
                 } else {
                     None
                 },
-                logits_only: false,
-                short_decode: false,
+                ..Default::default()
             };
             let _ = runner.forward_prepared_pp(
                 sess,

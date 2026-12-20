@@ -34,7 +34,7 @@ The ungrouped default build uses the split scan and reduction from upstream [#18
 
 ## Rebuild the measured profile
 
-Use **ABI 20316** for the current G3 profile, including [Vision](1214-vision.md). ABI 20313 and the older tables describe earlier builds. See the [matched M5 → G3 measurements](1214-streaming.md) for results on the port. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
+Use **ABI 20316** for G3 with [S10, S11 and C16](1214-short-paths.md), including [Vision](1214-vision.md). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
 
 From the repository root, set `OUT` to a new absolute path **outside the checkout**. Populate the Cargo cache once if needed. The subsequent build runs offline. Use the feature and CMake flags below, not a default release.
 
@@ -59,11 +59,15 @@ feat+=,onecat-engine/pp-compact-verify,onecat-engine/pp-owner-verify
 feat+=,onecat-engine/pp-stable-overlap,onecat-engine/pp-isolated-rows,onecat-engine/pp-c4-target
 feat+=,onecat-engine/pp-near-verify,onecat-engine/pp-mixed-pair,onecat-engine/pp-agent-cache
 feat+=,onecat-engine/pp-mixed-bridge,onecat-engine/pp-fast-sample,onecat-engine/pp-local-b1
+feat+=,onecat-models/target12-fused,onecat-engine/pp-target12-owner,onecat-models/engram-b1-prep
+feat+=,onecat-models/target12-reuse,onecat-models/chain13
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DONECAT_TARGET_FAST=ON -DONECAT_GRAPH_TIMERS=ON -DONECAT_PROPOSAL_SHADOW=ON \
   -DONECAT_PROPOSAL_TILE4=ON -DONECAT_RADIX_FAST=ON -DONECAT_PROPOSAL_GROUPS=ON \
-  -DONECAT_TEST_MLA_COMPACT_TP4=ON
+  -DONECAT_TEST_MLA_COMPACT_TP4=ON \
+  -DONECAT_TARGET12_FP8=ON -DONECAT_TARGET12_EXL3=ON \
+  -DONECAT_TARGET12_VERIFY2=ON -DONECAT_TARGET12_VERIFY3=ON
 cmake --build "$OUT/build" -j 3 --target 1cat_sm70
 common=(--manifest-path crates/Cargo.toml --workspace --locked --offline)
 cargo build "${common[@]}" --release --features "$feat"
@@ -73,7 +77,7 @@ cli=$OUT/target/release/onecat
 ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram1214"
 ```
 
-`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. The final line enables an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. Native graph timer support stays on; the Cargo features `pp-graph-profile`, `pp-q-profile` and `pp-c1-timing` are off. These are Cargo features, **not** additional `serve` flags. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
+`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. `pp-mixed-bridge`, `pp-fast-sample` and `pp-local-b1` enable an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. The last two `feat` lines and four `ONECAT_TARGET12_*` options add the [short target paths](1214-short-paths.md#activation). Native graph timer support stays on; the Cargo features `pp-graph-profile`, `pp-q-profile` and `pp-c1-timing` are off. These are Cargo features, **not** additional `serve` flags. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
 
 **For deployment, continue to [prepare the inputs](1214-inputs.md#external-inputs).** A regular workspace build does not create the offline example automatically.
 
@@ -83,7 +87,7 @@ These commands are not startup steps or a report of fresh test results. Continue
 
 ```bash
 cmake --build "$OUT/build" -j 3
-cmake --build "$OUT/build" -j 3 --target test_mla_tp4 test_markov_groups
+cmake --build "$OUT/build" -j 3 --target test_mla_tp4 test_markov_groups bench_target12_fp8 test_mla_reuse
 (
   export CUDA_VISIBLE_DEVICES='' NVIDIA_VISIBLE_DEVICES=void
   "$OUT/build/test_abi_layout"
@@ -107,12 +111,17 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_CACHE_DISABLE=1 NCCL_SOCKET_IFNAME=lo N
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$cli" doctor --json
 ( cd "$OUT/build"
   export CUDA_VISIBLE_DEVICES=0
+  ./bench_target12_fp8 --check
+  ./test_mla_reuse
   ./test_radix_b1 --parallel
   ./test_mxfp4_order
   ./test_sparse_q; ./test_exl3; ./test_graph_timers; ./test_radix_b1; ./test_markov_tile4; ./test_mla_layout
   for mask in 0,1,2,3 4,5,6,7; do
     export CUDA_VISIBLE_DEVICES=$mask
     ./test_markov_groups
+    cargo test --manifest-path "$OLDPWD/crates/Cargo.toml" --locked --offline -p onecat-models \
+      --features target12-fused,chain13,engram-b1-prep,mla-compact-prefill,mla-parallel-verify \
+      --lib target12_tp4_parity -- --ignored --nocapture --test-threads=1
     for mode in --tp4-index --tp4 --tp4-verify --tp4-owner; do ./test_mla_tp4 "$mode"; done
   done
   ./test_mla_tp4 --tp4-compact

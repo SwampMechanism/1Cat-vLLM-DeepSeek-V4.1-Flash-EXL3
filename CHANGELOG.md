@@ -2,11 +2,17 @@
 
 ## DeepSeek V4.1 Flash EXL3 on Volta
 
+### 2026-12-20 · Short target steps on G3 (S10, S11, C16)
+
+- Use bounded routed EXL3 and QPN8 kernels, rank-ordered `wo_b` DirectPush and TP4 owner scoring for eligible ordinary B1 steps. Preserve 1CatRT's current FP32 collective order and the 12-way `K=576` split.
+- Reuse the selected MLA history only within a target forward and project both `wo_a` groups in a single 16-column grid for eligible K5/K6. No repacking, new quantization or change to DSpark depth.
+- [Matched measurements](docs/1214-short-paths.md): single-client decode improved by a median 12.17% with dynamic DSpark5. The four-client wave gained 1.77% in aggregate. First-token latency rose on two warm 196k requests. Use the [matching CLI and native library](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile).
+
 ### 2026-12-20 · Streaming latency (G3)
 
 - Interleave one eligible DSpark verification with two PP2 prompt chunks. Retire replies in FIFO order, keep the second reservation live through cancellation and charge overlapping work once.
 - Stage single-request sampling before PP1 waits for activations. Let PP0 use a shorter local graph without changing the logical K5/K6 decision. Enable TCP_NODELAY on accepted connections.
-- [Matched streaming measurements](docs/1214-streaming.md): the worst gap in ten mixed pairs fell from 942 to 632 ms. More gaps exceeded 250 ms. Single-request decode throughput was essentially unchanged. Use the [G3 build features](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile) on both stages.
+- [Matched streaming measurements](docs/1214-streaming.md): the worst gap in ten mixed pairs fell from 942 to 632 ms. More gaps exceeded 250 ms. Single-request decode throughput was essentially unchanged. The control for subsequent short-step experiments is the unmodified G3 build at `40c2255`.
 
 ### 2026-12-20 · 1CatRT port (M5)
 

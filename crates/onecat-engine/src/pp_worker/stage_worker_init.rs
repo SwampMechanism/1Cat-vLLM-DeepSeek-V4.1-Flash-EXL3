@@ -23,6 +23,7 @@ use super::adaptive_verify::{
     B1_SHORT_K, SAMPLED_HORIZONS, add_b1_shape, sampled_verify_graph_key, stage_verify_shapes,
     verify_graph_key,
 };
+use super::decode_b1::{HORIZONS, TARGET, key as decode_key};
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
 
@@ -191,18 +192,26 @@ pub(super) fn stage_rank_init(
 
     let stream = sess.compute_stream();
     let enable_dspark_cfg = config.mtp_steps > 0;
+    // Vote on ordinary captures independently of DSpark, verify features and
+    // the short-graph MoE tuning. Never change the runner's K5/K6 decisions.
+    let decode_layout = plan
+        .exl3_partition
+        .as_ref()
+        .is_some_and(|p| !p.ep && p.split == 20)
+        && plan.kv_codec == onecat_plan::KvCodecKind::Fp16;
+    let request_decode = TARGET && enable_graphs && decode_layout;
+    let decode_plan = if request_decode && plan.graph_buckets.contains(&1) {
+        let owner = cfg!(feature = "pp-target12-owner");
+        runner.preflight_b1_decode(tp_comm, stream, owner, |ok| tp.all(ok))
+    } else {
+        None
+    };
     let bounded = cfg!(feature = "pp-verify-horizons")
         && enable_graphs
         && enable_dspark_cfg
         && tp.all(runner.can_bound_sampled_verify())
         && (!cfg!(feature = "pp-yield-b1")
-            || (plan.spec_dynamic
-                && plan
-                    .exl3_partition
-                    .as_ref()
-                    .is_some_and(|p| !p.ep && p.split == 20)
-                && plan.kv_codec == onecat_plan::KvCodecKind::Fp16
-                && tp.all(runner.can_capture_short_decode())));
+            || (plan.spec_dynamic && decode_layout && tp.all(runner.can_capture_short_decode())));
     if cfg!(feature = "pp-compact-verify") && config.pp_stage == 1 {
         // Stage TP uses create_local_p2p, never an inter-stage NCCL comm.
         // Freeze one vote for warmup, capture and optional profiling graphs.
@@ -336,10 +345,13 @@ pub(super) fn stage_rank_init(
             dims.max_kv_len = h;
         }
         let forward = |runner: &mut DeepseekV41Rank, layers: Option<&mut LayerTimer>| {
+            let ordinary = horizon.is_some_and(|h| key == decode_key(h));
+            let bounded_decode = decode_plan.filter(|_| ordinary);
             let options = PpForwardOptions {
                 layers,
-                logits_only: horizon.is_some(),
-                short_decode: horizon.is_some_and(|h| key == super::decode_b1::key(h)),
+                logits_only: horizon.is_some() && bounded_decode.is_none(),
+                short_decode: ordinary && bounded_decode.is_none(),
+                bounded_decode,
                 ..Default::default()
             };
             runner
@@ -374,7 +386,7 @@ pub(super) fn stage_rank_init(
                 // all-rank successful prefix can be considered at replay.
                 tp.check(stream_sync(stream).context("draining failed optional capture"))?;
                 warn!(pp_stage = config.pp_stage, rank, horizon = h, error = %e,
-                    "PP sampled capture failed; retaining previously captured graphs");
+                    "PP optional capture failed; retaining previously captured graphs");
                 return Ok(false);
             }
             warn!(
@@ -386,6 +398,7 @@ pub(super) fn stage_rank_init(
             );
             return Ok(false);
         }
+        runner.note_b1_graph_captured(key);
         Ok(true)
     };
 
@@ -533,23 +546,19 @@ pub(super) fn stage_rank_init(
     // Capture AFTER all pre-existing graphs, including the verify timer shadows.
     // Each TP group can independently fall back to its original bucket-1 graph:
     // the PP payload, peer transfer and sampler contract are unchanged.
-    if cfg!(feature = "pp-decode-b1")
+    let legacy_short = !TARGET
+        && cfg!(feature = "pp-decode-b1")
         && bounded
-        && !capture_failed
-        && captured_buckets.contains(&1)
-        && plan
-            .exl3_partition
-            .as_ref()
-            .is_some_and(|p| !p.ep && p.split == 20)
-        && plan.kv_codec == onecat_plan::KvCodecKind::Fp16
-        && tp.all(runner.can_capture_short_decode())
-    {
-        use super::decode_b1::{HORIZONS, key};
+        && decode_layout
+        && tp.all(runner.can_capture_short_decode());
+    if !capture_failed && captured_buckets.contains(&1) && (decode_plan.is_some() || legacy_short) {
+        // A partially installed key is not sufficient: publish the set only
+        // if every rank captured every tier. Otherwise use the base graph.
         let mut ready = true;
-        for h in HORIZONS {
+        for &h in HORIZONS {
             let prepared = runner.prepare_graph_capture(sess, 1, stream);
-            if !capture(&mut runner, key(h), prepared, Some(h), None)?
-                || !tp.all(graph_cache.has(key(h)))
+            if !capture(&mut runner, decode_key(h), prepared, Some(h), None)?
+                || !tp.all(graph_cache.has(decode_key(h)))
             {
                 ready = false;
                 break;
@@ -557,8 +566,15 @@ pub(super) fn stage_rank_init(
         }
         sampler_bufs.short_decode_ready = ready;
         if rank == 0 {
-            info!(pp_stage=config.pp_stage, ready, horizons=?HORIZONS, "PP short ordinary decode graphs");
+            info!(pp_stage=config.pp_stage, ready, horizons=?HORIZONS, ?decode_plan,
+                "PP ordinary B1 decode graphs");
         }
+    }
+    if rank == 0 && TARGET && !sampler_bufs.short_decode_ready {
+        warn!(
+            pp_stage = config.pp_stage,
+            "PP bounded B1 decode unavailable; using base path"
+        );
     }
     // Only the C2 stages below the split can reduce the physical stride
     // without crossing the 8192-column scoring threshold. PP1 keeps its
@@ -613,6 +629,9 @@ pub(super) fn stage_rank_init(
             .iter()
             .all(|&(b, k)| graph_cache.has(verify_graph_key(b, k)));
     ensure!(tp.all(cache_ready), "missing captured graph on a PP rank");
+    if !capture_failed {
+        runner.report_b1_graphs();
+    }
     let graph_s = t_graph.elapsed().as_secs_f64();
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {

@@ -5,6 +5,12 @@
 #include "onecat/ops_moe.h"
 #include "runtime/internal.hpp"
 #include "exl3_strip.cuh"
+#ifndef ONECAT_TARGET12_EXL3
+#define ONECAT_TARGET12_EXL3 0
+#endif
+#if ONECAT_TARGET12_EXL3
+#include "exl3_target12.cuh"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -450,10 +456,18 @@ static OnecatStatus launch(const OnecatMoeExl3ForwardDesc& d, OnecatStream strea
   auto* shared = static_cast<const half*>(d.shared_out_fp16);
   auto* codes = static_cast<const unsigned*>(d.codes);
   bool ep = d.local_experts < d.num_experts;
-  const bool flash = !ep && top == 6 && d.num_experts == 384 && h == 5120 &&
-                     (i == 512 || i == 640) && d.tuning != 13;
+  const bool tp4 = !ep && top == 6 && d.num_experts == 384 && h == 5120 &&
+                   (i == 512 || i == 640);
+  // Only actual short calls, not prefill tails. A 4-byte-aligned client
+  // remains legal under policy zero; vector packets require 16 here.
+  const bool short_tp4 = ONECAT_TARGET12_EXL3 && tp4 && !(reinterpret_cast<uintptr_t>(codes) & 15) &&
+                         (d.num_tokens == 1 || d.num_tokens == 5 || d.num_tokens == 6);
+  // Same-binary control: reproduce the unmodified short-decode (11) and
+  // verify (0) launches, including their respective planners and divisors.
+  const int tuning = short_tp4 && d.tuning == 13 ? (d.num_tokens == 1 ? 11 : 0) : d.tuning;
+  const bool flash = tp4 && tuning != 13;
   for (int t = 0; t < d.num_tokens;) {
-    const auto [m, p, layout] = next_chunk(d.num_tokens - t, h, i, top, ep, d.tuning,
+    const auto [m, p, layout] = next_chunk(d.num_tokens - t, h, i, top, ep, tuning,
                                            d.workspace_bytes);
     if (!m) {
       detail::set_last_error("EXL3: insufficient workspace for one token");
@@ -470,10 +484,12 @@ static OnecatStatus launch(const OnecatMoeExl3ForwardDesc& d, OnecatStream strea
     Plan plan{tiles, rows, reinterpret_cast<int*>(rows + 2 * r.slots)};
     const RoutedScales post{r.scales, plan.scale_rows(r.slots), h, i, top, r.slots};
     int bound = std::min(r.slots, d.local_experts + (r.slots - d.local_experts) / p.mt);
-    const bool small = (d.tuning == 11 || d.tuning == 12) && p.mt == 8 &&
-                       !p.wide_down && r.slots <= kInlineSlots;
+    const bool can_inline = p.mt == 8 && !p.wide_down && r.slots <= kInlineSlots;
+    const bool target12 = short_tp4 && can_inline && m == d.num_tokens &&
+                          (d.tuning == 0 || (m == 1 && d.tuning == 11));
+    const bool small = can_inline && (target12 || tuning == 11 || tuning == 12);
     // Do not specialize single-row tails of a chunked prefill or EP ranks.
-    const bool single = small && flash && d.tuning == 11 && d.num_tokens == 1;
+    const bool single = small && flash && (target12 || tuning == 11) && d.num_tokens == 1;
     if (single) {
       exl3_prepare<true, true, true><<<6 * 10, 128, 0, cu>>>(r, plan, p.mt, x, a);
     } else if (small) {
@@ -491,12 +507,16 @@ static OnecatStatus launch(const OnecatMoeExl3ForwardDesc& d, OnecatStream strea
           r, plan, p.mt, x + size_t(t) * h, a);
     }
     Matrix gate{codes, tiles, rows, plan.count, a, gate_out, h, i, r.slots};
-    const bool warp_read = d.tuning == 14;
+    const bool warp_read = tuning == 14;
+#if ONECAT_TARGET12_EXL3
+    if (target12) project_target12<true>(gate, p.split, cu);
+    else
+#endif
     if (single) project<true, true, 1, true, true>(gate, 6, p.split, cu);
     else if (small) project<true, true, 1, true>(gate, bound, p.split, cu);
     else if (p.mt == 16) project<true, false, 2>(gate, bound, 1, cu, warp_read);
     else project<true, true, 1>(gate, bound, p.split, cu, warp_read);
-    bool parallel = top == 6 && ((m <= 8 && d.tuning != 10) || p.down_split > 1);
+    bool parallel = top == 6 && ((m <= 8 && tuning != 10) || p.down_split > 1);
     int nt = parallel && r.slots * i <= 32768 ? 32 : 128;
     const int act = (r.slots * i + 4 * nt - 1) / (4 * nt);
     if (flash && i == 512) exl3_activate<512><<<act, nt, 0, cu>>>(post, gate_out, a, p.split, d.swiglu_limit);
@@ -504,6 +524,10 @@ static OnecatStatus launch(const OnecatMoeExl3ForwardDesc& d, OnecatStream strea
     else exl3_activate<0><<<act, nt, 0, cu>>>(post, gate_out, a, p.split, d.swiglu_limit);
     auto* b = reinterpret_cast<float*>(ws + r.slots * layout.down);
     Matrix down{codes, tiles, rows, plan.count, a, b, i, h, r.slots};
+#if ONECAT_TARGET12_EXL3
+    if (target12) project_target12<false>(down, p.down_split, cu);
+    else
+#endif
     if (single) project<false, true, 1, true, true>(down, 6, p.down_split, cu);
     else if (small) project<false, true, 1, true>(down, bound, p.down_split, cu);
     else if (p.mt == 16 || p.wide_down) project<false, false, 2>(down, bound, 1, cu, warp_read);

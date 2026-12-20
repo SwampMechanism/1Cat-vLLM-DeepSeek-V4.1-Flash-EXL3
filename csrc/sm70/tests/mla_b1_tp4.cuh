@@ -33,9 +33,9 @@ void compare(const History& keys, int rows, int ratio, int horizon) {
   const int cap = kLimit / ratio;
   const int full = rows == 1 || horizon > 1024 ? cap : 32768 / ratio;
   const int columns = horizon / ratio;
-  const int pad = rows == 1 ? 65792 : (rows == 5 ? 16384 : 12288);
-  const int small = columns <= kTop ? columns : std::max(columns, pad);
-  if (small >= full || (small > kTop && 4 * rows * small <= 256 * 1024)) {
+  const int pad = rows == 5 ? 16384 : 12288;
+  const int small = rows == 1 || columns <= kTop ? columns : std::max(columns, pad);
+  if (small >= full || (rows > 1 && small > kTop && 4 * rows * small <= 256 * 1024)) {
     fail("bad B1 test stride %d", small);
   }
   Rank gpu[kTP]{};
@@ -157,7 +157,9 @@ void run() {
       CHECK_OK(onecat_stream_sync(stream));
     }
     for (int h : {512, 1024}) for (int m : {1, 5, 6}) compare(keys, m, ratio, h);
-    for (int h : {65536, 98304}) compare(keys, 1, ratio, h);
+    for (int h : {32768, 65536, 67584, 98304, 131072, 163840, 196608, 229376}) {
+      compare(keys, 1, ratio, h);
+    }
     // Compare both new verify widths with full-stride FP32 scores and
     // ordered IDs, including the last partial block before each boundary.
     for (int h : {131072, 163840, 196608, 229376}) {

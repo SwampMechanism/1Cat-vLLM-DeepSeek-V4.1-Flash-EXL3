@@ -61,6 +61,8 @@ struct Shard {
     ratios: Vec<i32>,
     pages: usize,
     bases: Vec<[u64; 2]>,
+    #[cfg(feature = "target12-reuse")]
+    reuse: bool,
 }
 
 impl DeepseekV41Rank {
@@ -97,6 +99,8 @@ impl DeepseekV41Rank {
             ratios: self.comp_cache_ratios.clone(),
             pages: self.usable_kv_blocks,
             bases,
+            #[cfg(feature = "target12-reuse")]
+            reuse: self.reuse_vote()?,
         };
         ensure!(
             peers.0[self.rank].set(shard).is_ok(),
@@ -144,6 +148,11 @@ impl DeepseekV41Rank {
         }
         self.usable_kv_blocks = pages;
         self.mla_views = views;
+        #[cfg(feature = "target12-reuse")]
+        {
+            let votes = peers.0.each_ref().map(|p| p.get().is_some_and(|s| s.reuse));
+            self.bind_reuse(votes)?;
+        }
         Ok(())
     }
 

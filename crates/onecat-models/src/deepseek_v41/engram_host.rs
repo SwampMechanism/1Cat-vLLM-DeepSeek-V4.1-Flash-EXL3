@@ -73,13 +73,17 @@ pub(super) enum FetchMode {
 
 impl FetchMode {
     pub(super) fn short_step(input: &StepInput, padded_tokens: usize) -> bool {
+        // A standard PP decode has one output index. Do not infer it from
+        // the row count: prefill tails and padded graphs use the old path.
         input.num_seqs == 1
-            && matches!(input.num_tokens, 5 | 6)
             && input.max_q_len == input.num_tokens
             && padded_tokens == input.num_tokens as usize
             && input.query_start_loc == [0, input.num_tokens]
-            && input.logit_token_indices.is_empty()
-            && !input.is_pure_decode
+            && match (input.is_pure_decode, input.num_tokens) {
+                (true, 1) => cfg!(feature = "engram-b1-prep") && input.logit_token_indices == [0],
+                (false, 5 | 6) => input.logit_token_indices.is_empty(),
+                _ => false,
+            }
     }
 }
 

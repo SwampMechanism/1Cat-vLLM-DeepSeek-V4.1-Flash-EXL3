@@ -6,13 +6,26 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 
 use crate::LinearWeight;
 
 use super::DeepseekV41Rank;
+use super::b1_graphs::Paths;
+use super::index_select::IndexPolicy;
 use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
+
+/// Per-forward decisions. Never carry a fill or mailbox binding into another pass.
+pub(super) struct AttentionPass<'a> {
+    pub comm: Option<&'a Comm>,
+    pub index: IndexPolicy,
+    #[cfg(feature = "target12-reuse")]
+    pub reuse: Option<super::reuse::Pass>,
+    #[cfg(feature = "target12-fused")]
+    pub push: Option<super::target12::WoBPush<'a>>,
+    pub paths: Paths,
+}
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
@@ -101,6 +114,29 @@ impl DeepseekV41Rank {
             )?;
         }
         Ok(())
+    }
+
+    /// C16 reads the two contiguous groups directly. M1, paired C4, prefill
+    /// and draft keep G3's projection and shared-stream join.
+    pub(super) fn project_target_wo_a(
+        &self,
+        sess: &Session,
+        #[cfg(feature = "chain13")] pass: &mut AttentionPass<'_>,
+        wo_a: &LinearWeight,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        #[cfg(feature = "chain13")]
+        if pass.reuse.is_some() && matches!(m, 5 | 6) {
+            let LinearWeight::Fp8 { codes, scales, .. } = *wo_a else {
+                anyhow::bail!("wo_a changed after preflight");
+            };
+            let input = &self.d_attn_out;
+            onecat_ops::mla::grouped13(stream, input, codes, scales, &self.d_o_mid, m)?;
+            pass.paths.grouped13 += 1;
+            return Ok(());
+        }
+        self.run_grouped_wo_a(sess, wo_a, m, stream)
     }
 
     /// Runs grouped low-rank output projection `wo_a`.

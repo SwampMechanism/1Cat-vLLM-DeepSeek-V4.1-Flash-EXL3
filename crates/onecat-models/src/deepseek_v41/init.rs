@@ -732,6 +732,8 @@ impl DeepseekV41Rank {
             window_rope_cache,
             compressed_rope_cache,
             mla_layout,
+            #[cfg(feature = "target12-reuse")]
+            reuse: super::reuse::Stage::new(plan, sess),
             mla_views: Vec::new(),
             window_boundaries: vec![None; mla_layout.map_or(0, |l| l.checkpoints)],
             win_kv_caches,
@@ -746,6 +748,7 @@ impl DeepseekV41Rank {
             verify_save_c2: false,
             compact_verify: false,
             owner_verify: false,
+            b1_graphs: Default::default(),
             dspark: None,
             d_hidden_fp32,
             d_pre_a,

@@ -12,6 +12,9 @@ pp-prefill-handoff = []
 pp-adaptive-b1 = ["pp-verify-horizons"]
 # Standard, sampled one-token decode only. Does not select a verifier policy.
 pp-decode-b1 = ["pp-verify-horizons"]
+# Ordinary bucket 1, independent of draft loading and all verify experiments.
+pp-target12-decode = []
+pp-target12-owner = ["pp-target12-decode"]
 # Exact sampled B1: compact verify horizons and feedback from accepted lengths.
 pp-yield-b1 = ["pp-adaptive-b1", "pp-decode-b1"]
 pp-sparse-q = ["pp-yield-b1"]

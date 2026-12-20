@@ -28,10 +28,14 @@ OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
                 16u * onecat::comm::kLlArMaxPayloadU4);
   constexpr int kFirstConsumer = 98304;
   static_assert(5 * kFirstConsumer > onecat::comm::kOneShotMaxElems);
-  if ((rows != 5 && rows != 6) || d->idx_heads != 8 || d->ratio != 1 ||
+  static_assert(262144 / 4 <= onecat::comm::kLlArMaxPayloadU4);
+  const bool decode = rows == 1;
+  const bool tier = (width >= (decode ? 32768 : kFirstConsumer) && width <= 262144 &&
+                     width % 32768 == 0) || (decode && width == 67584);
+  if ((!decode && rows != 5 && rows != 6) || d->idx_heads != 8 || d->ratio != 1 ||
       d->page_size_comp != 16 || sel->topk != 512 ||
       int64_t(d->max_blocks_per_seq) * d->page_size_comp != sel->max_pages_cap ||
-      width < kFirstConsumer || width > 262144 || width % 32768 || width > sel->max_pages_cap ||
+      !tier || width > sel->max_pages_cap ||
       d->history.shards != 4 || d->history.packed ||
       comm->backend != onecat::comm::CommBackend::LOCAL_P2P || !comm->has_nvlink_p2p ||
       comm->world_size != 4 || !comm->p2p_group || !comm->p2p_group->all_p2p ||
@@ -70,8 +74,7 @@ OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
   // A retry after the first launch could desynchronise TP collectives.
   if (result == ONECAT_ERR_UNSUPPORTED) return ONECAT_ERR_COMM;
   if (result != ONECAT_OK) return result;
-  // Matches launch_topk's FP32 K5/K6 policy. Read scores by ordinal,
-  // but scatter the original logical IDs, including the pinned newest block.
+  // Read by ordinal, emit logical IDs including the pinned newest block.
 #ifdef ONECAT_RADIX_FAST
   constexpr int threads = kRadixThreads;
 #else

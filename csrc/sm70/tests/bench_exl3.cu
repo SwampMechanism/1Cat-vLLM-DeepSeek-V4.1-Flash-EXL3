@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Operator benchmark, NOT a model throughput benchmark. Inputs are produced
-// by pack_exl3_bank (use the printed byte offsets, not VRAM offsets).
+// by pack_exl3_bank (use the printed byte offsets, not VRAM offsets), or
+// by the explicit --target12 synthetic short-projection fixture below.
 #include "onecat/ops_moe.h"
 #include "onecat/runtime.h"
 #include <cuda_fp16.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -99,6 +101,9 @@ void run_case(Device& dev, Desc d, const std::vector<int>& policies,
   auto poison = [&] {
     // An omitted write must not inherit a correct result from a previous policy.
     check(onecat_memset_async(d.output_fp32, 0xff, bytes, stream));
+    // Poison all short TP4 scratch (including the plan) outside the timings.
+    if (d.num_tokens <= 6 && (d.intermediate_size == 512 || d.intermediate_size == 640))
+      check(onecat_memset_async(d.workspace, 0xff, std::min(d.workspace_bytes, size_t{4} << 20), stream));
   };
   for (int policy : policies) {
     d.tuning = policy;
@@ -123,7 +128,9 @@ void run_case(Device& dev, Desc d, const std::vector<int>& policies,
     check(onecat_graph_launch(graph, policy + 2, stream));
     check(onecat_memcpy_d2h_async(output.data(), d.output_fp32, bytes, stream));
     check(onecat_stream_sync(stream));
-    need(output == eager, "eager/replay mismatch or unwritten output");
+    need(std::memcmp(output.data(), eager.data(), bytes) == 0 &&
+         std::all_of(output.begin(), output.end(), [](float x) { return std::isfinite(x); }),
+         "eager/replay mismatch or nonfinite/unwritten output");
     if (!live) need(std::all_of(output.begin(), output.end(), [](float x) { return x == 0; }),
                     "a rank with no local routes must contribute exactly zero");
     if (policy == 0 && !capture.empty()) {
@@ -132,10 +139,13 @@ void run_case(Device& dev, Desc d, const std::vector<int>& policies,
            "failed to export partial");
     }
     if (reference.empty()) reference = output;
-    // Identical split and FMA order: indexing-only candidates get no tolerance.
-    if ((policies.front() == 0 && (policy == 11 || policy == 13 || policy == 14)) ||
+    // The short-path 13/11 (M1) and 13/0 (verify) pairs must be bitwise
+    // equal in either order. The general relative-error gate is not enough.
+    auto same_order = [](int p) { return p == 0 || p == 11 || p == 13 || p == 14; };
+    if ((same_order(policies.front()) && same_order(policy)) ||
         (policies.front() == 3 && policy == 12))
-      need(reference == output, "index-only EXL3 schedule changed output");
+      need(std::memcmp(reference.data(), output.data(), bytes) == 0,
+           "same-order EXL3 schedule changed FP32 bits; no timings accepted");
     double delta = 0, norm = 0;
     for (size_t j = 0; j < output.size(); ++j) {
       double error = double(output[j]) - reference[j];
@@ -151,7 +161,8 @@ void run_case(Device& dev, Desc d, const std::vector<int>& policies,
   for (int i = 0; i < int(policies.size()); ++i) order.push_back(i);
   std::mt19937 shuffle(7123 + seed);
   for (int sample = -1; sample < samples; ++sample) {
-    std::shuffle(order.begin(), order.end(), shuffle);
+    if (order.size() == 2 && sample >= 0 && (sample & 1)) std::reverse(order.begin(), order.end());
+    else std::shuffle(order.begin(), order.end(), shuffle);
     for (int j : order) {
       int policy = policies[j];
       check(onecat_event_record(dev.start, stream));
@@ -171,9 +182,70 @@ void run_case(Device& dev, Desc d, const std::vector<int>& policies,
   std::fflush(stdout);
   onecat_graph_cache_destroy(graph);
 }
+
+// A single rank with 36 distinct backed experts, or reuse across adjacent
+// tokens. No weight files or model required. Keep routing identical at both
+// widths. K2.5/K5, rejected slots and graph input changes live in test_exl3.
+void synthetic(int width, int samples, int repeats, int seed, int sticky) {
+  constexpr int slots = 6 * TOP;
+  const int stride = 3 * (H + width);
+  std::mt19937 rng(seed), routes(seed);
+  auto sample = [&] { return (int(rng() >> 16) - 32768) / 32768.f; };
+  std::vector<uint32_t> codes, meta(4 * E);
+  std::vector<half> scales(E * stride), hidden(6 * H);
+  std::vector<int32_t> ids(slots);
+  std::vector<float> weights(slots);
+  codes.reserve(size_t(slots) * 3 * H * width * 8 / 64);
+  constexpr int rates[TOP] = {6, 4, 6, 8, 6, 6};
+  for (int s = 0; s < slots; ++s) {
+    const int e = E - 1 - 7 * s;
+    const int bits = rates[s % TOP];
+    meta[4 * e] = static_cast<uint32_t>(codes.size());
+    meta[4 * e + 1] = s;
+    meta[4 * e + 2] = bits;
+    for (int j = 0; j < 3 * H * width * bits / 64; ++j) codes.push_back(rng());
+    for (int j = 0; j < stride; ++j)
+      scales[s * stride + j] = __float2half_rn((j < 2 * H ? 0.65f : 0.1f) * sample());
+    ids[s] = s >= TOP && routes() % 100 < unsigned(sticky) ? ids[s - TOP] : e;
+    weights[s] = 0.25f + 0.1f * sample();
+  }
+  for (auto& x : hidden) x = __float2half_rn(sample());
+  Device dev;
+  Desc d{};
+  d.num_experts = d.local_experts = E;
+  d.top_k = TOP;
+  d.hidden_size = H;
+  d.intermediate_size = width;
+  d.swiglu_limit = 10;
+  d.codes_bytes = codes.size() * sizeof(uint32_t);
+  d.codes = dev.upload(codes);
+  d.scales = dev.upload(scales);
+  d.meta = dev.upload(meta);
+  d.hidden_states = dev.upload(hidden);
+  d.expert_ids = dev.upload(ids);
+  d.expert_weights = dev.upload(weights);
+  d.output_fp32 = dev.alloc<float>(6 * H);
+  d.workspace_bytes = 4u << 20;
+  d.workspace = dev.alloc<char>(d.workspace_bytes);
+  for (int m : {1, 5, 6}) {
+    d.num_tokens = m;
+    const std::set<int32_t> unique(ids.begin(), ids.begin() + m * TOP);
+    run_case(dev, d, {13, m == 1 ? 11 : 0}, samples, repeats, seed, sticky,
+             int(unique.size()), m * TOP, nullptr, "");
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
+  if (argc >= 2 && std::string(argv[1]) == "--target12") {
+    need(argc == 6, "usage: bench_exl3 --target12 samples repeats seed sticky_percent");
+    const int samples = std::stoi(argv[2]), repeats = std::stoi(argv[3]);
+    const int seed = std::stoi(argv[4]), sticky = std::stoi(argv[5]);
+    need(samples > 0 && repeats > 0 && sticky >= 0 && sticky <= 100, "invalid synthetic arguments");
+    std::puts("inter,local,m,seed,sticky,live,unique,policy,sample,replays,us,rel_l2");
+    for (int width : {512, 640}) synthetic(width, samples, repeats, seed, sticky);
+    return 0;
+  }
   need(argc == 15 || argc == 16, "usage: bench_exl3 rank.1cw codes_offset codes_bytes scales_offset meta_offset "
        "local_experts intermediate counts.txt M_list policy_list samples repeats seed sticky_percent [export_prefix]");
   std::ifstream f(argv[1], std::ios::binary);

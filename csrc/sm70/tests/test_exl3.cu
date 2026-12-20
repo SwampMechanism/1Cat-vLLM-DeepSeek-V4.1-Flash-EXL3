@@ -462,9 +462,9 @@ void check_prefill_workspace(OnecatSession session) {
 
 // Real TP4 shard geometry (not the small scalar oracle above). Only the
 // selected experts need backing codes. Reuse the very same graph and scratch
-// through valid -> all rejected -> repeated -> distinct route transitions.
+// through valid -> all rejected -> repeated -> rotated -> sparse transitions.
 void check_tp4_inline(OnecatSession session, int inter) {
-  constexpr int h = 5120, experts = 384, rows = 6;
+  constexpr int h = 5120, experts = 384, rows = 7;
   const int stride = 3 * (h + inter);
   std::mt19937 rng(0x1214u + inter);
   std::vector<uint32_t> codes, meta(experts * 4);
@@ -514,7 +514,8 @@ void check_tp4_inline(OnecatSession session, int inter) {
   CHECK_OK(onecat_graph_cache_create(session, &graph));
   const int bad[] = {-1, experts, 2, 3, 4, 5};
   std::vector<int32_t> routes(weights.size());
-  for (int m : {1, 5, 6}) {
+  // Include the immediate non-specialized neighbors of both buckets.
+  for (int m : {1, 2, 4, 5, 6, 7}) {
     d.num_tokens = m;
     const size_t n = m * h;
     auto execute = [&](int policy, bool replay) {
@@ -522,7 +523,8 @@ void check_tp4_inline(OnecatSession session, int inter) {
       std::vector<float> out(n + h);
       const size_t bytes = out.size() * sizeof(float);
       CHECK_OK(onecat_memset_async(d.output_fp32, 0xff, bytes, stream));
-      if (replay) CHECK_OK(onecat_graph_launch(graph, m, stream));
+      CHECK_OK(onecat_memset_async(d.workspace, 0xff, kWorkspace, stream));
+      if (replay) CHECK_OK(onecat_graph_launch(graph, 2 * m + (policy == 11), stream));
       else CHECK_OK(onecat_moe_exl3_forward_fp32(&d, stream));
       CHECK_OK(onecat_memcpy_d2h_async(out.data(), d.output_fp32, bytes, stream));
       CHECK_OK(onecat_stream_sync(stream));
@@ -535,34 +537,44 @@ void check_tp4_inline(OnecatSession session, int inter) {
       out.resize(n);
       return out;
     };
-    for (int pass = 0; pass < 4; ++pass) {
+    const int passes = (m == 5 || m == 6) ? 6 : 5;
+    for (int pass = 0; pass < passes; ++pass) {
       for (int s = 0; s < m * kTopK; ++s) {
         const int j = s % kTopK;
-        routes[s] = pass == 1 ? bad[j] : pass == 2 ? (j == 1 ? -1 : expert[1])
-                            : expert[(j + s / kTopK + pass) % kTopK];
+        if (pass == 1) routes[s] = bad[j];
+        else if (pass == 2) routes[s] = j == 1 ? -1 : expert[1];
+        else if (pass == 4) routes[s] = s == m * kTopK - 1 ? expert[2] : bad[j];
+        else if (pass == 5) {
+          // After sparse replay, each of K2/K3/K4 fills eight rows plus a 2/4-row tail.
+          constexpr int repeated[] = {expert[0], expert[2], expert[3]};
+          routes[s] = repeated[j % 3];
+        } else routes[s] = expert[(j + s / kTopK + pass) % kTopK];
       }
       CHECK_OK(onecat_memcpy_h2d_async(ids, routes.data(), m * kTopK * sizeof(int32_t), stream));
-      const auto baseline = execute(0, false);
-      const auto eager = execute(11, false);
-      if (pass == 0) {
-        CHECK_OK(onecat_graph_begin_capture(graph, stream));
-        CHECK_OK(onecat_moe_exl3_forward_fp32(&d, stream));
-        CHECK_OK(onecat_graph_end_capture(graph, m, stream));
-      }
-      // Do not let a preceding eager call mask a missed write on replay.
-      CHECK_OK(onecat_memset_async(d.workspace, 0xff, kWorkspace, stream));
-      const auto actual = execute(11, true);
-      bool signal = false;
-      for (size_t i = 0; i < n; ++i) signal |= actual[i] != __half2float(shared[i]);
-      if (signal != (pass != 1) || std::memcmp(baseline.data(), eager.data(), n * sizeof(float)) ||
-          std::memcmp(baseline.data(), actual.data(), n * sizeof(float))) {
-        std::fprintf(stderr, "[FAIL] TP4 EXL3 I=%d M=%d pass=%d\n", inter, m, pass);
-        std::exit(EXIT_FAILURE);
+      // 13 is the pre-change production schedule in a target12 build and
+      // the generic-index control otherwise. Exercise both real call sites.
+      const auto baseline = execute(13, false);
+      for (int policy : {0, 11}) {
+        const auto eager = execute(policy, false);
+        if (pass == 0) {
+          CHECK_OK(onecat_graph_begin_capture(graph, stream));
+          CHECK_OK(onecat_moe_exl3_forward_fp32(&d, stream));
+          CHECK_OK(onecat_graph_end_capture(graph, 2 * m + (policy == 11), stream));
+        }
+        const auto actual = execute(policy, true);
+        bool signal = false;
+        for (size_t i = 0; i < n; ++i) signal |= actual[i] != __half2float(shared[i]);
+        if (signal != (pass != 1) || std::memcmp(baseline.data(), eager.data(), n * sizeof(float)) ||
+            std::memcmp(baseline.data(), actual.data(), n * sizeof(float))) {
+          std::fprintf(stderr, "[FAIL] TP4 EXL3 I=%d M=%d policy=%d pass=%d\n",
+                       inter, m, policy, pass);
+          std::exit(EXIT_FAILURE);
+        }
       }
     }
   }
   onecat_graph_cache_destroy(graph);
-  std::printf("[PASS] TP4 EXL3 I=%d M=1/5/6 inline vs default FP32 eager/replay\n", inter);
+  std::printf("[PASS] TP4 EXL3 I=%d M=1/2/4/5/6/7 policies 0/11 vs 13 FP32 eager/replay\n", inter);
 }
 
 void run(OnecatSession session, const Fixture& f) {

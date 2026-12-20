@@ -190,15 +190,15 @@ fn sparse_proposal_frame_is_fail_closed() {
 }
 
 #[test]
-fn short_decode_preserves_wire_and_excludes_verify_prefill_and_argmax() {
-    use crate::pp_worker::decode_b1::{key, resolve};
+fn short_decode_preserves_wire_and_only_legacy_graphs_exclude_argmax() {
+    use crate::pp_worker::decode_b1::{TARGET, key, resolve};
     let base = Some((1, 1));
     for (end, want) in [
         (1, Some(512)),
         (512, Some(512)),
         (513, Some(1024)),
         (1024, Some(1024)),
-        (1025, None),
+        (1025, TARGET.then_some(32_768)),
     ] {
         let mut f = frame(1, end);
         f.mode = STEP_MODE_STANDARD;
@@ -224,21 +224,65 @@ fn short_decode_preserves_wire_and_excludes_verify_prefill_and_argmax() {
         peer.step.input.is_pure_decode = false;
         assert_eq!(resolve(&peer, base, true), None);
         peer.step.input.is_pure_decode = true;
+        let ordinary = want.filter(|_| TARGET);
         peer.step.all_greedy = true;
-        assert_eq!(resolve(&peer, base, true), None);
+        assert_eq!(resolve(&peer, base, true), ordinary);
         peer.step.all_greedy = false;
         peer.step.temperatures = vec![0.0];
-        assert_eq!(resolve(&peer, base, true), None);
+        assert_eq!(resolve(&peer, base, true), ordinary);
         peer.step.temperatures = vec![1.0];
         peer.step.top_ks = vec![1];
-        assert_eq!(resolve(&peer, base, true), None);
+        assert_eq!(resolve(&peer, base, true), ordinary);
         peer.step.top_ks = vec![64];
         peer.step.want_logprobs = vec![true];
-        assert_eq!(resolve(&peer, base, true), None);
+        assert_eq!(resolve(&peer, base, true), ordinary);
     }
     for k in [1, 5, 6] {
         assert_eq!(resolve(&frame(k, 400), base, true), None);
     }
+}
+
+#[cfg(feature = "pp-target12-decode")]
+#[test]
+fn b1_decode_without_verify_graphs_keeps_one_row_and_base_fallback() {
+    use crate::pp_worker::decode_b1::{HORIZONS, key, resolve};
+    let mut previous = 0;
+    for &h in HORIZONS {
+        assert!(previous < h);
+        for end in [previous + 1, h - 1, h] {
+            let mut f = frame(1, end);
+            f.mode = STEP_MODE_STANDARD;
+            f.micro_batch_id = 0;
+            f.step.input.is_pure_decode = true;
+            let mut peer = PpWireFrame::decode(&f.encode()).unwrap();
+            let resolved = resolve_step_graph_and_xfer(&peer, |b| b == 1, |_, _| false);
+            assert_eq!(resolved, (Some((1, 1)), 1, true));
+            let base = resolved.0;
+            assert_eq!(resolve(&peer, base, false), None);
+            assert_eq!(resolve(&peer, base, true), Some(h));
+            assert_eq!(peer.step.seeds, f.step.seeds);
+            assert_eq!(peer.step.input.block_table, f.step.input.block_table);
+            assert_ne!(key(h), 1);
+            for k in [5, 6] {
+                assert_ne!(key(h), sampled_verify_graph_key(h, k));
+            }
+            peer.step.all_greedy = true;
+            peer.step.temperatures = vec![0.0];
+            assert!(peer.step.is_pure_greedy());
+            assert_eq!(resolve(&peer, base, true), Some(h));
+            peer.step.input.seq_lens[0] -= 1;
+            assert_eq!(resolve(&peer, base, true), None);
+            peer.step.input.seq_lens[0] += 1;
+            peer.step.input.num_tokens = 2;
+            assert_eq!(resolve(&peer, base, true), None);
+        }
+        previous = h;
+    }
+    assert_eq!(previous, 262_144);
+    let mut f = frame(1, previous + 1);
+    f.mode = STEP_MODE_STANDARD;
+    f.step.input.is_pure_decode = true;
+    assert_eq!(resolve(&f, Some((1, 1)), true), None);
 }
 
 #[test]
