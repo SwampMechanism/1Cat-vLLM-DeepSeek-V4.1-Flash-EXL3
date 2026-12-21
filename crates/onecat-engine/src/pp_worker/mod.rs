@@ -29,6 +29,7 @@ mod pipeline_tests;
 mod proposal_shadow;
 #[cfg(feature = "pp-proposal-shadow")]
 mod proposal_stats;
+mod q_layout;
 #[cfg(feature = "pp-q-profile")]
 mod q_profile;
 mod radix_sync;

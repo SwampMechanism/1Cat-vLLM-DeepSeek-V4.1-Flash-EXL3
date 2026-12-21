@@ -18,6 +18,8 @@ pp-target12-owner = ["pp-target12-decode"]
 # Exact sampled B1: compact verify horizons and feedback from accepted lengths.
 pp-yield-b1 = ["pp-adaptive-b1", "pp-decode-b1"]
 pp-sparse-q = ["pp-yield-b1"]
+pp-branch-q = ["pp-sparse-q", "onecat-models/branch-q"]
+pp-wide-q = ["pp-branch-q", "onecat-models/wide-q"]
 # Long B1 qualification: measure K6 graph savings before changing proposals.
 pp-long-verify = ["pp-sparse-q"]
 pp-long-paired = ["pp-long-verify"]

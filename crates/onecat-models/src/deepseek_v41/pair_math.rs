@@ -38,6 +38,73 @@ pub(super) fn width(m: i32) -> i32 {
     }
 }
 
+// The packed FP16 head chooses a different accumulation tree at M>8.
+// Only the matching two-sequence target is split. Both views share the
+// vocabulary and reuse scratch serially on the same (possibly captured) stream.
+#[cfg(feature = "pp-c4-target")]
+fn head_views(rows: i32, k: i32, n: i32) -> Option<(i32, usize, usize)> {
+    let m = width(rows);
+    if m == rows || (k, n) != (5120, 32320) {
+        return None;
+    }
+    Some((m, (m * k) as usize * 2, (m * n) as usize * 2))
+}
+
+#[cfg(feature = "pp-c4-target")]
+pub(super) fn project_head(
+    rank: &super::DeepseekV41Rank,
+    sess: &Session,
+    input: onecat_ops::DevicePtr,
+    rows: i32,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let head = &rank.lm_head;
+    let (k, n) = (head.hidden_size, head.vocab_local);
+    let Some((m, stride_a, stride_c)) = head_views(rows, k, n) else {
+        return Ok(false);
+    };
+    if !head.is_sharded() || rank.tp_size != 4 {
+        return Ok(false);
+    }
+    let crate::blocks::LmHeadWeight::RawFp16(weight) = head.weight else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        rank.d_block_out_fp16.len() >= 2 * stride_a && head.d_logits.len() >= 2 * stride_c,
+        "short sampled pair projection buffers"
+    );
+    for half in 0..2 {
+        let desc = onecat_ops::OnecatGemmFp16HmmaDesc {
+            a: input.byte_add(half * stride_a).as_ptr(),
+            b: weight.as_ptr(),
+            c: onecat_ops::DeviceMutPtr::from_buf_offset(&head.d_logits, half * stride_c)
+                .as_mut_ptr(),
+            workspace: rank.d_workspace.as_mut_ptr(),
+            workspace_bytes: rank.d_workspace.len(),
+            m,
+            n,
+            k,
+            alpha: 1.0,
+        };
+        linear::gemm_fp16_hmma_sm70(sess, &desc, stream)?;
+    }
+    Ok(true)
+}
+
+#[cfg(all(test, feature = "pp-c4-target"))]
+#[test]
+fn head_split_keeps_solo_rows_and_disjoint_byte_ranges() {
+    for (rows, expected) in [(10, (5, 51200, 323200)), (12, (6, 61440, 387840))] {
+        assert_eq!(head_views(rows, 5120, 32320), None);
+        let _scope = enter(true, 2, rows);
+        assert_eq!(head_views(rows, 5120, 32320), Some(expected));
+        assert_eq!(head_views(rows / 2, 5120, 32320), None);
+        assert_eq!(head_views(22 - rows, 5120, 32320), None);
+        assert_eq!(head_views(rows, 5120, 32256), None);
+        assert_eq!(head_views(rows, 4096, 32320), None);
+    }
+}
+
 pub(super) fn gemm_fp16(
     sess: &Session,
     d: &OnecatGemmFp16Desc,

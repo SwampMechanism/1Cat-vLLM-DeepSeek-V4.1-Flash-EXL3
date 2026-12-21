@@ -7,6 +7,7 @@ use crate::request::TokenLogprobInfo;
 use crate::scheduler::PenaltyHistoryCsr;
 use std::sync::Arc;
 
+use super::q_layout::{PACKET, WORDS};
 use super::wire_codec::{PpStepWire, StageStepReply, WireReader, WireWriter};
 
 impl PartialEq for StageStepReply {
@@ -69,22 +70,36 @@ pub(super) fn read_proposal(r: &mut WireReader<'_>, last: bool, id: u32) -> Resu
     if !last {
         bail!("unexpected PP proposal")
     }
-    let q = r.vec_u32()?;
-    if q.len() != rows * 5 * 16 * 2 {
-        bail!("invalid PP proposal size");
-    }
-    Ok(q)
+    read_q_words(r, rows * WORDS)
 }
 
 pub(super) fn read_groups(r: &mut WireReader<'_>, present: bool) -> Result<Vec<u32>> {
     if !present {
         return Ok(Vec::new());
     }
-    let groups = r.vec_u32()?;
-    if !cfg!(feature = "pp-sparse-q") || groups.len() != 2 + 5 * 16 * 2 {
+    if !cfg!(feature = "pp-sparse-q") {
         bail!("unexpected PP proposal response");
     }
+    let groups = read_q_words(r, PACKET)?;
+    #[cfg(feature = "pp-wide-q")]
+    if groups[0] != super::q_layout::BRANCH {
+        bail!("missing conditional Q32 response");
+    }
     Ok(groups)
+}
+
+fn read_q_words(r: &mut WireReader<'_>, expected: usize) -> Result<Vec<u32>> {
+    if r.u32()? as usize != expected {
+        bail!("invalid PP proposal size");
+    }
+    let bytes = r.take(expected * size_of::<u32>())?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
 }
 
 const EXT_LOGIT_BIAS: u8 = 1 << 0;

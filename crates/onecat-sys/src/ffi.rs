@@ -7972,6 +7972,11 @@ unsafe extern "C" {
         proposal_u32: *const u32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_rejection_sample_sparse_wide(
+        desc: *const OnecatSpecRejectionTopkDesc,
+        proposal_u32: *const u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_advance_decode_ring(
         desc: *const OnecatDecodeRingAdvanceDesc,
         stream: OnecatStream,

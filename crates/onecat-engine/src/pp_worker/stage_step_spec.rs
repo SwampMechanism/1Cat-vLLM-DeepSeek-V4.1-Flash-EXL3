@@ -226,6 +226,9 @@ pub(super) fn run_verify6_sparse_rejection(
                 ..OnecatSpecRejectionTopkDesc::default()
             };
             if let Some(q) = proposal {
+                #[cfg(feature = "pp-wide-q")]
+                ops_spec::spec_rejection_sample_sparse_wide(&desc, q, stream)?;
+                #[cfg(not(feature = "pp-wide-q"))]
                 ops_spec::spec_rejection_sample_sparse(&desc, q, stream)?;
             } else {
                 ops_spec::spec_rejection_sample_topk(&desc, stream)?;

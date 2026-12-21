@@ -202,14 +202,52 @@ void time_decode(Rank* gpu, int ratio, int horizon, int live) {
   }
 }
 
-void run_case(const History& keys, int rows, int ratio, int horizon) {
+// Actual M5/M6 verify, including both collectives, layout transforms and the
+// same selector on both paths. One sample is a quartet on one TP4 mesh. Do
+// not average the ranks: the next layer must wait for the slowest one.
+void time_medium(Rank* gpu, int rows, int ratio, int horizon, int live) {
+  constexpr int samples = 16, launches = 12;
+  float times[samples][4][kTP]{};
+  v::all_ranks([&](int r) {
+    auto& g = gpu[r];
+    OnecatEvent a{}, b{};
+    CHECK_OK(onecat_event_create(sessions[r], true, &a));
+    CHECK_OK(onecat_event_create(sessions[r], true, &b));
+    for (int i = -2; i < samples; ++i) {
+      for (int j = 0; j < 4; ++j) {
+        const bool first = j == 0 || j == 3;
+        const Path path = (first == ((i % 2) == 0)) ? Dense : Owner;
+        CHECK_OK(onecat_comm_barrier(comms[r], g.stream));
+        CHECK_OK(onecat_event_record(a, g.stream));
+        for (int z = 0; z < launches; ++z) CHECK_OK(onecat_graph_launch(g.graph, path, g.stream));
+        CHECK_OK(onecat_event_record(b, g.stream));
+        CHECK_OK(onecat_event_sync(b));
+        float us{};
+        CHECK_OK(onecat_event_elapsed_us(a, b, &us));
+        if (!std::isfinite(us) || us <= 0.f) fail("invalid medium time rank=%d", r);
+        if (i >= 0) times[i][j][r] = us / launches;
+      }
+    }
+    onecat_event_destroy(b);
+    onecat_event_destroy(a);
+  });
+  for (int i = 0; i < samples; ++i) {
+    std::printf("MEDIUM,%d,%d,%d,%d,%d,%d", rows, ratio, horizon, live, i, i % 2);
+    for (auto& ranks : times[i]) std::printf(",%.6f", *std::max_element(ranks, ranks + kTP));
+    std::putchar('\n');
+  }
+  std::fflush(stdout);
+}
+
+void run_case(const History& keys, int rows, int ratio, int horizon, bool medium = false) {
   const int width = horizon / ratio, page = kPage / ratio;
   const size_t count = size_t(rows) * width, bytes = 65536 + 5 * count;
   // K1 always compares against the original full-horizon bucket, never
   // against an LL reduction at the candidate's smaller score width.
   const int reference = rows == 1 ? v::kLimit / ratio : width;
   constexpr size_t radix_bytes = 512u << 10;
-  const bool contiguous = horizon == 131072;  // Production [FP32 scores][scratch].
+  const bool contiguous = medium || horizon == 131072;  // Production [FP32 scores][scratch].
+  const bool parallel = medium && horizon >= 65536;
   std::fprintf(stderr, "MLA owner TP4 K=%d ratio=%d width=%d\n", rows, ratio,
                width);
   Rank gpu[kTP]{};
@@ -218,7 +256,8 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
     g.stream = onecat_session_compute_stream(sessions[r]);
     CHECK_OK(onecat_graph_cache_create(sessions[r], &g.graph));
     g.in = static_cast<v::Queries*>(alloc(r, sizeof(v::Queries)));
-    const size_t tail = std::max(contiguous ? bytes : size_t(0), rows == 1 ? radix_bytes : size_t(0));
+    const size_t tail = std::max(contiguous ? bytes : size_t(0),
+                                 (rows == 1 || parallel) ? radix_bytes : size_t(0));
     g.scores.init(r, std::max(size_t(rows) * reference, count + tail / sizeof(float)));
     g.top.init(r, rows * v::kTop);
     g.blocks.init(r, rows * v::kIds);
@@ -270,7 +309,7 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
     }
     OnecatMlaTopkCausalDesc sel{g.scores.d, g.in->pos, g.top.d, rows, ratio,
                                 path == Dense ? reference : width, kTable * page, v::kTop};
-    if (rows == 1 && path != Dense) {  // Reuse the retired exchange tail, as in production.
+    if (parallel || (rows == 1 && path != Dense)) {  // Reuse the retired exchange tail.
       CHECK_OK(onecat_attn_mla_index_topk_parallel_fp32(
           &sel, ratio == 1 ? g.blocks.d : nullptr, g.scores.d + count, radix_bytes, g.stream));
     } else if (ratio == 1) {  // L20 publishes blocks AND selects dense top-512.
@@ -283,14 +322,15 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
 
   Reference ref;
   int gen = 0;
-  auto exercise = [&](int live, int shift = 0) {
+  auto exercise = [&](int live, int shift = 0, bool zero = false) {
+    if (live < rows || live > horizon) fail("live=%d outside horizon %d", live, horizon);
     int32_t table[kTable];
     std::fill_n(table, kTable, -1);
     for (int p = 0; p * kPage < live; ++p) {
       table[p] = shift ? kBlocks - kProbePages + (37 * p + shift) % kProbePages
                        : (37 * p + 199 * gen + 1) % v::kMaxPages;
     }
-    if (shift) {  // Two visible holes; row_ptr rejects both physical IDs.
+    if (shift || zero) {  // Two visible holes; row_ptr rejects both physical IDs.
       table[0] = -1;
       table[1] = kBlocks;
     }
@@ -312,6 +352,10 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
           constexpr float sensitive[] = {0x1p25f, 1.f, -0x1p25f, 15.f};
           const float weight = shift == 811 ? sensitive[r] : float(1 << r);
           x.w[t][h] = weight / (1 << (8 + t));
+        } else if (zero) {
+          // Every valid weighted head gives -0; holes and padding give +0.
+          // Compare the sign bit to the real dense LL or RS+AG and tie order.
+          std::fill_n(x.w[t], kIdxHeads, -1.f);
         } else {
           for (auto& w : x.w[t]) w = v::sample(rng);
           for (auto& h : x.q[t]) {
@@ -369,8 +413,22 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
   };
   for (int live : {horizon - 3, rows, v::kTop * ratio + 2,
                    std::min(horizon, v::kCols * ratio + 3), horizon}) exercise(live);
+  if (medium) {
+    exercise(horizon - 7, 0, true);
+    if (horizon >= kProbePages * kPage) {
+      exercise(kProbePages * kPage - 3, 73);
+      exercise(kProbePages * kPage, 811);
+    }
+    const int low = horizon == 8192 ? 1025 : horizon == 32768 ? 8193 :
+                    horizon == 65536 ? 32769 : horizon == 67584 ? 65537 :
+                    horizon == 98304 ? 67585 : 98305;
+    for (int live : {low, (low + horizon) / 2 + 3, horizon}) {
+      exercise(live);
+      time_medium(gpu, rows, ratio, horizon, live);
+    }
+  }
 #if defined(ONECAT_TARGET_FAST) && ONECAT_TARGET_FAST
-  if (rows != 1) time_stripes(gpu, rows, ratio, horizon);
+  if (!medium && rows != 1) time_stripes(gpu, rows, ratio, horizon);
 #endif
   if (rows == 1) {
     time_decode(gpu, ratio, horizon, horizon);
@@ -379,7 +437,7 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
       time_decode(gpu, ratio, horizon, 4096);
     }
   }
-  if (contiguous) {
+  if (contiguous && !medium) {
     // Odd stride permutes all pages. Both shifts keep the holes and newest
     // page in the low half, moving every winning page (including 65535).
     exercise(kProbePages * kPage - 3, 73);
@@ -396,7 +454,7 @@ void run_case(const History& keys, int rows, int ratio, int horizon) {
   }
 }
 
-void run() {
+void run(bool medium) {
   for (int ratio : {1, 2}) {
     History keys(0, ratio, kIdxDim);
     v::all_ranks([&](int r) {
@@ -419,6 +477,13 @@ void run() {
                                        bank.data(), bank.size() * sizeof(half), stream));
       CHECK_OK(onecat_stream_sync(stream));  // Publish before peer reads.
     });
+    if (medium) {
+      for (int horizon : {8192, 32768, 65536, 67584, 98304, 131072}) {
+        if (horizon == 8192 && ratio != 1) continue;
+        for (int rows : {5, 6}) run_case(keys, rows, ratio, horizon, true);
+      }
+      continue;
+    }
     for (int horizon : {32768, 65536, 67584, 98304}) run_case(keys, 1, ratio, horizon);
     for (int rows : {1, 5, 6}) {
       for (int horizon : {131072, 163840, 196608, 229376, 262144}) {

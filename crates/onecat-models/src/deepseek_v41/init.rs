@@ -747,7 +747,7 @@ impl DeepseekV41Rank {
             d_kv_copy_dst,
             verify_save_c2: false,
             compact_verify: false,
-            owner_verify: false,
+            owner_verify: Default::default(),
             b1_graphs: Default::default(),
             dspark: None,
             d_hidden_fp32,

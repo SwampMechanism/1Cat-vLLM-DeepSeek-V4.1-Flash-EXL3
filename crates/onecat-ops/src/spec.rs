@@ -404,6 +404,23 @@ pub fn spec_rejection_sample_sparse(
     Ok(())
 }
 
+/// Like [`spec_rejection_sample_sparse`], with exactly 5 × 32 (ID, mass) pairs
+/// (320 `u32` words). Keep the buffer alive until `stream` has finished.
+#[inline]
+pub fn spec_rejection_sample_sparse_wide(
+    desc: &OnecatSpecRejectionTopkDesc,
+    proposal: &onecat_sys::DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        proposal.len() == 5 * 32 * 2 * size_of::<u32>(),
+        "bad wide proposal allocation"
+    );
+    let ptr = DevicePtr::from_buf(proposal).as_typed_ptr::<u32>();
+    check(unsafe { ffi::onecat_spec_rejection_sample_sparse_wide(desc, ptr, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn decode_ring_advance(desc: &OnecatDecodeRingAdvanceDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_spec_advance_decode_ring(desc, stream) })?;

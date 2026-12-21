@@ -24,8 +24,13 @@ use crate::pp_timing::{Component, LayerTimer};
 use super::DeepseekV41Rank;
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
-    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, RoutedExperts, is_qpn8_direct, linear_forward_fast,
+    DSV41_SWIGLU_LIMIT, DeepseekV41Layer, MhcWeights, MoeWeights, RoutedExperts, is_qpn8_direct,
+    linear_forward_fast,
 };
+
+#[cfg(all(test, feature = "ll-post-ffn"))]
+#[path = "ll_post_ffn_tests.rs"]
+mod ll_post_ffn_tests;
 
 /// The auxiliary stream must admit the same single-slice FP8 GEMM as the
 /// main workspace. The two projections reuse this storage in stream order.
@@ -96,40 +101,78 @@ impl DeepseekV41Rank {
         prev_block_out_fp32: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        ops_mhc::hc_transition_fp32(
-            &OnecatHcTransitionDesc {
-                prev_block_out: prev_block_out.as_ptr(),
-                hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
-                    .as_typed_mut_ptr::<f32>(),
-                prev_post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
-                prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
-                collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
-                collapse_out_fp16: self.d_block_in.as_mut_ptr(),
-                collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
-                    .as_typed_mut_ptr::<f32>(),
-                collapse_inv_rms_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
-                    .as_typed_mut_ptr::<f32>(),
-                next_fn_weight_fp16: next_hc.fn_weight.as_ptr(),
-                next_scale_fp32: next_hc.scale.as_typed_ptr::<f32>(),
-                next_base_fp32: next_hc.base.as_typed_ptr::<f32>(),
-                out_pre_fp32: out_pre.as_typed_mut_ptr::<f32>(),
-                out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32).as_typed_mut_ptr::<f32>(),
-                out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
-                ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
-                    &self.d_hc_mixes_ws,
-                    self.step_io.max_step_tokens * 4,
-                )
-                .as_typed_mut_ptr::<f32>(),
-                num_tokens,
-                hidden_size: self.hidden_size,
-                prev_block_out_fp32,
-                norm_eps: DSV41_RMS_EPS,
-                hc_eps: DSV41_HC_EPS,
-                sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
-            },
-            stream,
+        let desc = self.mhc_transition_desc(
+            prev_block_out,
+            collapse_pre,
+            collapse_norm_w,
+            next_hc,
+            out_pre,
+            num_tokens,
+            prev_block_out_fp32,
+        );
+        ops_mhc::hc_transition_fp32(&desc, stream)
+    }
+
+    // Both post-FFN paths use the same pre A -> B rotation, in-place
+    // post/comb, FP32 scratch and next attention weights.
+    pub(super) fn post_ffn_desc(
+        &self,
+        next: &DeepseekV41Layer,
+        num_tokens: i32,
+    ) -> OnecatHcTransitionDesc {
+        self.mhc_transition_desc(
+            DevicePtr::from_buf(&self.d_block_out_fp32),
+            DevicePtr::from_buf(&self.d_pre_a),
+            next.attn_norm,
+            &next.hc_attn,
+            DeviceMutPtr::from_buf(&self.d_pre_b),
+            num_tokens,
+            true,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mhc_transition_desc(
+        &self,
+        prev_block_out: DevicePtr,
+        collapse_pre: DevicePtr,
+        collapse_norm_w: DevicePtr,
+        next_hc: &MhcWeights,
+        out_pre: DeviceMutPtr,
+        num_tokens: i32,
+        prev_block_out_fp32: bool,
+    ) -> OnecatHcTransitionDesc {
+        OnecatHcTransitionDesc {
+            prev_block_out: prev_block_out.as_ptr(),
+            hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
+                .as_typed_mut_ptr::<f32>(),
+            prev_post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+            prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+            collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
+            collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
+            collapse_out_fp16: self.d_block_in.as_mut_ptr(),
+            collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
+                .as_typed_mut_ptr::<f32>(),
+            collapse_inv_rms_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
+                .as_typed_mut_ptr::<f32>(),
+            next_fn_weight_fp16: next_hc.fn_weight.as_ptr(),
+            next_scale_fp32: next_hc.scale.as_typed_ptr::<f32>(),
+            next_base_fp32: next_hc.base.as_typed_ptr::<f32>(),
+            out_pre_fp32: out_pre.as_typed_mut_ptr::<f32>(),
+            out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32).as_typed_mut_ptr::<f32>(),
+            out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
+            ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
+                &self.d_hc_mixes_ws,
+                self.step_io.max_step_tokens * 4,
+            )
+            .as_typed_mut_ptr::<f32>(),
+            num_tokens,
+            hidden_size: self.hidden_size,
+            prev_block_out_fp32,
+            norm_eps: DSV41_RMS_EPS,
+            hc_eps: DSV41_HC_EPS,
+            sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
+        }
     }
 
     /// Both target and DSpark share the router, optional FP8 overlap and FP32 AllReduce.
@@ -157,6 +200,8 @@ impl DeepseekV41Rank {
             num_tokens,
             hidden_elems,
             false,
+            #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+            None,
             stream,
             timer,
         )
@@ -173,6 +218,9 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         hidden_elems: usize,
         short_decode: bool,
+        #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))] ll_next: Option<
+            &DeepseekV41Layer,
+        >,
         stream: OnecatStream,
         mut timer: Option<&mut LayerTimer>,
     ) -> Result<()> {
@@ -474,6 +522,17 @@ impl DeepseekV41Rank {
                     )?;
                 }
             }
+        }
+
+        // EXL3 has already joined the shared expert. This consumes the partial
+        // directly and advances LL parity once; never retry a failed collective.
+        #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+        if let Some(next) = ll_next {
+            return ops_mhc::comm_ll_ar_mhc_transition_fp32(
+                require_comm(comm, "DeepSeek-V4.1 LL post-FFN")?,
+                &self.post_ffn_desc(next, num_tokens),
+                stream,
+            );
         }
 
         if self.tp_size > 1 {

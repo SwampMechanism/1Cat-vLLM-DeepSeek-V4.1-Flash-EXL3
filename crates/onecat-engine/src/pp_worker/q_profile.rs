@@ -130,7 +130,7 @@ impl Stats {
         self.cap += room;
         self.cap_first[d] += room;
         // The frozen suffix is one-hot. Its correction samples the target
-        // outside that point. A proposal restricted to these same 16 winners
+        // outside that point. A proposal restricted to these same winners
         // cannot accept an out-of-set correction. Credit a perfect remainder
         // for every in-set one: an empirical upper bound, not expected lift.
         if o.hit16 {
@@ -266,21 +266,34 @@ mod tests {
     use super::*;
     use crate::pp_worker::adaptive_verify::{PrefetchedVerifyResult, SpecSlotState};
     use crate::pp_worker::pipeline_tests::pipeline_b1_tests::sparse_frame;
+    use crate::pp_worker::q_layout::{GROUPS, STRIDE};
     use crate::pp_worker::sparse_q;
 
-    // Two equiprobable leaders, with distinct IDs on every row. The suffix
-    // retains the other 15 IDs but gives them zero tickets.
+    // Exercise the score-based diagnostic with both support widths. The suffix
+    // retains all other IDs but gives them zero tickets.
     fn sample(k: usize, seed: u64, prelaunch: bool) -> (Draw, [i32; D]) {
         let mut packet = vec![0x5747_3136, 42];
         let frame = sparse_frame(k as i32, 512);
-        for (i, pair) in frame.proposal_q.chunks_exact(2).enumerate() {
-            let score = if i % 16 < 2 { 0.0 } else { f32::MIN };
-            packet.extend([score.to_bits(), pair[0] + (i / 16) as u32]);
-        }
         let greedy = [42, 43, 44, 45, 46];
-        let (ids, q) = sparse_q::sample(&packet, 42, greedy, 129_280, seed).unwrap();
+        for (j, row) in frame.proposal_q.chunks_exact(STRIDE).enumerate() {
+            let active = [greedy[j] as u32, 404 + j as u32];
+            for (slot, pair) in row.chunks_exact(2).enumerate() {
+                let id = if cfg!(feature = "pp-wide-q") {
+                    // Move the two rank-zero candidates to their stripes, not to new IDs.
+                    active
+                        .into_iter()
+                        .find(|&id| (id % GROUPS) as usize == slot)
+                        .unwrap_or(pair[0] + j as u32 * GROUPS)
+                } else {
+                    pair[0] + j as u32
+                };
+                let score = if active.contains(&id) { 0.0 } else { f32::MIN };
+                packet.extend([score.to_bits(), id]);
+            }
+        }
+        let (ids, q) = sparse_q::sample_scores(&packet, 42, greedy, 129_280, seed).unwrap();
         let draw = Draw::capture(k, &greedy, &ids, &q, prelaunch);
-        let again = sparse_q::sample(&packet, 42, greedy, 129_280, seed).unwrap();
+        let again = sparse_q::sample_scores(&packet, 42, greedy, 129_280, seed).unwrap();
         assert_eq!(again, (ids, q));
         (draw, ids)
     }
@@ -291,6 +304,11 @@ mod tests {
             for (seed, d) in [(4, 1), (0, 2), (10, 3), (1, 4), (6, 0)] {
                 let (draw, ids) = sample(k, seed, false);
                 assert_eq!(draw.first.map_or(0, |i| i + 1), d);
+                let mut expected = [42, 43, 44, 45, 46];
+                if d != 0 {
+                    expected[d - 1] = 404 + (d - 1) as i32;
+                }
+                assert_eq!(ids, expected);
                 for n in 1..=k {
                     let mut p = Profile::default();
                     let mut reply = ids[..n - 1].to_vec();

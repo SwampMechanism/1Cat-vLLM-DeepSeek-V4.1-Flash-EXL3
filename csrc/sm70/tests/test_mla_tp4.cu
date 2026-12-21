@@ -317,10 +317,11 @@ int main(int argc, char** argv) {
   const bool index = argc == 2 && std::strcmp(argv[1], "--tp4-index") == 0;
   const bool verify = argc == 2 && std::strcmp(argv[1], "--tp4-verify") == 0;
   const bool owner = argc == 2 && std::strcmp(argv[1], "--tp4-owner") == 0;
-  if (!compact && !index && !verify && !owner &&
+  const bool medium = argc == 2 && std::strcmp(argv[1], "--tp4-medium") == 0;
+  if (!compact && !index && !verify && !owner && !medium &&
       (argc != 2 || std::strcmp(argv[1], "--tp4") != 0)) {
     fail("usage: test_mla_tp4 --tp4 | --tp4-compact | --tp4-index | "
-         "--tp4-verify | --tp4-owner");
+         "--tp4-verify | --tp4-owner | --tp4-medium");
   }
   if (onecat_abi_version() != ONECAT_ABI_VERSION) fail("ABI version mismatch");
   int32_t count = 0;
@@ -348,8 +349,8 @@ int main(int argc, char** argv) {
   for (int r = 0; r < kTP; ++r) {
     if (!onecat_comm_has_nvlink_p2p(comms[r])) fail("rank %d: no NVLink P2P", r);
   }
-  if (owner) {
-    mla_owner::run();
+  if (owner || medium) {
+    mla_owner::run(medium);
   } else if (verify) {
     mla_verify::run();
   } else if (index) {
@@ -376,7 +377,8 @@ int main(int argc, char** argv) {
   }
   for (auto comm : comms) onecat_comm_destroy(comm);
   for (auto session : sessions) onecat_session_destroy(session);
-  if (owner) std::puts("[PASS] MLA TP4 owner vs dense FP32 scores, ordered top-512 and L20 blocks");
+  if (medium) std::puts("[PASS] MLA TP4 medium owner vs dense scores, ordered IDs and replay");
+  else if (owner) std::puts("[PASS] MLA TP4 owner vs dense FP32 scores, ordered top-512 and L20 blocks");
   else if (verify) std::puts("[PASS] MLA TP4 FP32 compact vs dense verify graph scores and ordered IDs");
   else if (index) std::puts("[PASS] MLA TP4 verify graph scores vs one-row FP32");
   else std::puts(compact ? "[PASS] MLA TP4 dense vs compact scores and ordered top-k"

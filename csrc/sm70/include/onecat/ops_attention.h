@@ -478,7 +478,8 @@ OnecatStatus onecat_attn_mla_index_score_partial(
     OnecatSession sess, const OnecatMlaIndexPartialDesc* desc, OnecatStream stream);
 int32_t onecat_attn_mla_index_owner_available(void);  // 1 if built with ONECAT_TARGET_FAST, else 0.
 // Local SM70 TP4 B1 (seq 0), 8x128 heads/rank, Q aligned 8B, FP16, ratio 1/2, 16/ratio keys/page.
-// H=ratio*max_comp_len. H/32768: 4..8 (5/6 rows) or 1..8 (1 row, also H=67584).
+// H=ratio*max_comp_len: 32768*[1..8] or 67584 for 1/5/6 rows;
+// also H=8192 for 5/6 rows at ratio 1 only. Capability, not auto-selection.
 // Disjoint 16B-aligned scratch >=65536+5*rows*max_comp_len bytes; FP32 out_scores[rows,max_comp_len].
 // Check enqueues nothing. Agree on shape, metadata and eligibility across TP before launch.
 OnecatStatus onecat_attn_mla_index_owner_check(

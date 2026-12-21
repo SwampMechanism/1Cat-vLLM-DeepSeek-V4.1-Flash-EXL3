@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Single V100, public ABI only. Four local stripes and a persistent row/mask
+// Single V100, public operators. Four local stripes and a persistent row/mask
 // oracle for MLA. Two independent projections plus concat for grouped QPN8.
 // No model, P2P, private kernels, or timing. Run without arguments for all cases.
 #include "onecat/ops_attention.h"
@@ -7,6 +7,9 @@
 #include "onecat/ops_moe.h"
 #include "onecat/ops_norm_quant.h"
 #include "onecat/runtime.h"
+#ifdef ONECAT_MLA_HIT2
+#include "runtime/internal.hpp"  // Native stream for graph inspection only.
+#endif
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -216,6 +219,7 @@ void c16(OnecatSession session, int m) {
 void attention_guards(const OnecatMlaAttnDesc& d, OnecatStream s) {
   auto reject = [&](OnecatMlaAttnDesc a, size_t bytes = OutBytes) {
     CHECK(onecat_attn_mla_reuse_invrope_fp16(&a, bytes, true, s) == ONECAT_ERR_INVALID_ARG);
+    CHECK(onecat_attn_mla_reuse_invrope_fp16(&a, bytes, false, s) == ONECAT_ERR_INVALID_ARG);
   };
   reject(d, OutBytes - 1); reject(d, OutBytes + 1);
   auto bad = d;
@@ -233,6 +237,31 @@ void attention_guards(const OnecatMlaAttnDesc& d, OnecatStream s) {
   OnecatMlaAttnDesc empty{};
   OC(onecat_attn_mla_reuse_invrope_fp16(&empty, OutBytes, true, s));
 }
+
+#ifdef ONECAT_MLA_HIT2
+#include "mla_pair_graph.cuh"
+
+void check_hit_schedule(OnecatStream s, OnecatMlaAttnDesc d) {
+  const unsigned m = d.num_tokens;
+  auto check = [&](bool fill, unsigned bytes) {
+    check_mla_pair(s->stream, [&] {
+      if (fill) {
+        bool available = true;
+        CHECK(onecat_attn_mla_reuse_preload(d.out_fp16, OutBytes, 0, false, &available, s)
+              == ONECAT_ERR_INVALID_ARG && !available);
+      }
+      OC(onecat_attn_mla_reuse_invrope_fp16(&d, OutBytes, fill, s));
+    }, {m, Chunks, 256, bytes}, {m, H, 128, 0});
+  };
+  check(true, 64512);
+  check(false, m == 1 ? 64512 : 48128);
+  --d.max_blocks_per_seq;
+  check(false, 64512);
+  ++d.max_blocks_per_seq;
+  d.softmax_scale *= 0.5f;
+  check(false, 64512);
+}
+#endif
 
 struct Frame {
   int length, shift = 0, slot = 0;
@@ -376,7 +405,12 @@ void s11(OnecatSession session, Buffer<uint16_t>& out, int m, int ratio) {
     // At position zero, ratio 2 has no compressed key. Both the only logit
     // and the sink are zero: first non-RoPE component must be 0.5 / 2.
     if (ratio == 2 && f.length == m) CHECK(gold[0] == 0x3400);
-    if (!pass) graph.record(launch);
+    if (!pass) {
+#ifdef ONECAT_MLA_HIT2
+      check_hit_schedule(s, d);
+#endif
+      graph.record(launch);
+    }
     ++pass;
   }
   std::printf("PASS S11 M=%d ratio=%d exact fill+hit, scratch, cache, guards, %d replays\n",

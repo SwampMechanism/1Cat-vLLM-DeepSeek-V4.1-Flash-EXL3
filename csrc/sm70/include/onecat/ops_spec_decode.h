@@ -365,6 +365,14 @@ OnecatStatus onecat_spec_rejection_sample_sparse(
     const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
     OnecatStream stream);
 
+// Same contract and 2^23 tickets per row, with device [5][32][2] (320 u32
+// words). Positive-mass IDs must be unique per row. All five rows are checked
+// even at verify_k == 5, where row 4 is not used to draw the bonus. Invalid
+// device data sets the count and all verify_k output tokens to -1.
+OnecatStatus onecat_spec_rejection_sample_sparse_wide(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream);
+
 // 1-CTA device-side decode token-ring advance for Zero-Bubble OverlapScheduler v2:
 // advances token_ids, positions (+1), seq_lens (+1), and optional paged KV slot_mapping
 // directly on compute_stream (safe for in-place aliasing of positions/seq_lens).

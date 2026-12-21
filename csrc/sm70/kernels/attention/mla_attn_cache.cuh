@@ -144,12 +144,13 @@ __device__ __forceinline__ uint4 load_key(const half* row, int col,
   return __ldg(vec);
 }
 
-// KC=32, 256 threads, four rows/pass. Keep the four-vector dense pipeline;
-// shorten live ranges during FP4 expansion alongside prefill's QA/O fragments.
-template <bool Decode, bool Packed>
+// KC=32, 256 threads, four rows/pass. Only compact local hits request all
+// eight passes at once. Keep the shorter live ranges for FP4 expansion.
+template <bool Decode, bool Packed, int DenseBatch = 4>
 __device__ __forceinline__ void stage_rows(half* ks, const half* const* srcs,
                                           int window_left) {
-  constexpr int batch = Packed ? (Decode ? 2 : 1) : 4;
+  static_assert(DenseBatch == 4 || (Decode && !Packed && DenseBatch == 8));
+  constexpr int batch = Packed ? (Decode ? 2 : 1) : DenseBatch;
   const int row = int(threadIdx.x) >> 6;
   const int col = (int(threadIdx.x) & 63) * 8;
 #pragma unroll 1

@@ -11,10 +11,11 @@ constexpr int kOwnerThreads = 256;
 static_assert(kVerifyTiles % 4 == 0 && kVerifyQRowBytes == kOwnerThreads * sizeof(uint2));
 static_assert(kVerifyPacketRowBytes % 16 == 0 &&
               5 * kVerifyRows * kVerifyPacketRowBytes <= kOwnerPacketArea);
-// Ordinary rows fit the rank-ordered LL reduction even at full stride.
-// Verify rows use LL or RS+AG. Never select the pairwise one-shot reducer.
+// Dense reference: on a full TP4 mesh with 16-byte-aligned buffers and
+// widths divisible by 1024, LL takes precedence over pairwise one-shot.
+// All counts outside LL must exceed the one-shot limit and use RS+AG.
 static_assert(262144 / 4 <= onecat::comm::kLlArMaxPayloadU4);
-static_assert(5 * 65536 > onecat::comm::kOneShotMaxElems);
+static_assert(onecat::comm::kOneShotMaxElems <= 4 * onecat::comm::kLlArMaxPayloadU4);
 static_assert(kOwnerPacketArea <= onecat::comm::kStageSlotBytes);
 static_assert(6 * 262144 * sizeof(float) <= onecat::comm::kStageSlotBytes);
 
@@ -117,7 +118,7 @@ OnecatStatus launch_owner(OnecatComm comm, const OnecatMlaIndexPartialDesc& d,
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
 
-  // Even H=67584, ratio=2 gives 8448 owned columns (33 complete CTAs).
+  // Even the shortest owner width (8192) gives eight full CTAs per row.
   mla_owner_reduce_kernel<<<n / kOwnerThreads, kOwnerThreads, 0, cu>>>(planes, stripe, n);
   ONECAT_CUDA_CHECK(cudaGetLastError());
   st = onecat_comm_all_gather(comm, stripe, planes, n, ONECAT_DTYPE_FP32, stream);
@@ -143,8 +144,10 @@ OnecatStatus owner_dispatch(
   // Keep the one-row dense SIMT reference separate from K5/K6 key reuse.
   const bool decode = d.num_rows == 1 && d.idx_heads == 8 &&
                       d.history.shards == 4 && !d.history.packed;
-  const bool tier = (horizon >= (decode ? 32768 : 131072) && horizon <= 262144 &&
-                     horizon % 32768 == 0) || (decode && horizon == 67584);
+  // Expose exact medium widths to the TP preflight, not an implicit
+  // dispatch. Selection stays with the graph owner before capture.
+  const bool tier = (horizon >= 32768 && horizon <= 262144 && horizon % 32768 == 0) ||
+                    horizon == 67584 || (!decode && d.ratio == 1 && horizon == 8192);
   if ((!decode && !reuse_index_keys(d)) || (d.ratio != 1 && d.ratio != 2) ||
       d.page_size_comp != 16 / d.ratio || !tier || cap < d.max_comp_len ||
       d.max_comp_len % (4 * kOwnerThreads) != 0 ||

@@ -486,6 +486,11 @@ static OnecatStatus launch(const OnecatMoeExl3ForwardDesc& d, OnecatStream strea
     int bound = std::min(r.slots, d.local_experts + (r.slots - d.local_experts) / p.mt);
     const bool can_inline = p.mt == 8 && !p.wide_down && r.slots <= kInlineSlots;
     const bool target12 = short_tp4 && can_inline && m == d.num_tokens &&
+#if ONECAT_TARGET12_VERIFY3
+                          // Each verify warp consumes pairs of K16 packets. Reject
+                          // odd or partial intervals before either projection launches.
+                          (m == 1 || (h % (128 * p.split) == 0 && i % (128 * p.down_split) == 0)) &&
+#endif
                           (d.tuning == 0 || (m == 1 && d.tuning == 11));
     const bool small = can_inline && (target12 || tuning == 11 || tuning == 12);
     // Do not specialize single-row tails of a chunked prefill or EP ranks.

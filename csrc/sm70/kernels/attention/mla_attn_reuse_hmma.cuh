@@ -9,8 +9,14 @@ namespace onecat::mla_reuse {
 namespace {
 namespace cache = onecat::mla_cache;
 
+// Two 128-column slices of Q, full K/V, two score tiles and P. PV's store
+// scratch aliases the dead Q tile after the score and softmax barriers.
+constexpr int kHitSmem = sizeof(half) * (16 * 264 + 32 * 520 + 16 * 40) +
+                         sizeof(float) * (2 * 16 * 40);
+static_assert(kHitSmem == 48128);
+
 // Decode Volta WMMA Split-K MLA Attention (H=16, D=512, KC=32, 8 warps = 256).
-template <bool Fill>
+template <bool Fill, bool Compact = false>
 __global__ __launch_bounds__(256) void mla3_split(
     const __grid_constant__ OnecatMlaAttnDesc args, __half* __restrict__ opart,
     float* __restrict__ mpart, float* __restrict__ lpart,
@@ -23,7 +29,9 @@ __global__ __launch_bounds__(256) void mla3_split(
   constexpr int D = 512;
   constexpr int KC = 32;
   constexpr int DEC_WARPS = 8;
-  constexpr int QLD = D + 8;
+  static_assert(!Fill || !Compact);
+  constexpr int DK = Compact ? 128 : D / 2;
+  constexpr int QLD = 2 * DK + 8;
   constexpr int KLD = D + 8;
   constexpr int SLD = KC + 8;
   constexpr int PLD = KC + 8;
@@ -38,7 +46,8 @@ __global__ __launch_bounds__(256) void mla3_split(
   half* ks = reinterpret_cast<half*>(dsm + K_OFF);
   float* sc = reinterpret_cast<float*>(dsm + S_OFF);
   half* ps = reinterpret_cast<half*>(dsm + P_OFF);
-  float* stage = reinterpret_cast<float*>(dsm + T_OFF);
+  static_assert(!Compact || (T_OFF == kHitSmem && K_OFF >= DEC_WARPS * 256 * sizeof(float)));
+  float* stage = reinterpret_cast<float*>(dsm + (Compact ? Q_OFF : T_OFF));
   __shared__ unsigned live_mask;
   __shared__ int window_left;
   __shared__ const half* srcs[KC];
@@ -88,13 +97,28 @@ __global__ __launch_bounds__(256) void mla3_split(
   }
 
   const half* qt = q_fp16 + static_cast<size_t>(tok) * H * D;
-  for (int i = tid; i < H * (D / 8); i += 256) {
-    const int h = i / (D / 8);
-    const int c = (i % (D / 8)) * 8;
-    *reinterpret_cast<uint4*>(qs + h * QLD + c) =
-        __ldg(reinterpret_cast<const uint4*>(qt + h * D + c));
+  uint4 later[2];
+  if constexpr (Compact) {
+    // Stage [0,128) and [256,384); hold the other two slices in registers.
+    const int c = lane * 8;
+    const int d = c < DK ? c : c + DK;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int h = warp + i * DEC_WARPS;
+      const half* src = qt + h * D + d;
+      later[i] = __ldg(reinterpret_cast<const uint4*>(src + DK));
+      *reinterpret_cast<uint4*>(qs + h * QLD + c) = __ldg(reinterpret_cast<const uint4*>(src));
+    }
+    cache::stage_rows<true, false, 8>(ks, srcs, window_left);
+  } else {
+    for (int i = tid; i < H * (D / 8); i += 256) {
+      const int h = i / (D / 8);
+      const int c = (i % (D / 8)) * 8;
+      *reinterpret_cast<uint4*>(qs + h * QLD + c) =
+          __ldg(reinterpret_cast<const uint4*>(qt + h * D + c));
+    }
+    cache::stage_tile<true>(ks, srcs, window_left, args.history.packed != 0);
   }
-  cache::stage_tile<true>(ks, srcs, window_left, args.history.packed != 0);
   __syncthreads();
 
   if constexpr (Fill) {
@@ -110,7 +134,40 @@ __global__ __launch_bounds__(256) void mla3_split(
     }
   }
 
-  if (warp < 4) {
+  if constexpr (Compact) {
+    const int tile = warp & 1;
+    const int half_d = warp >> 1;
+    // Carry one FP32 accumulator across the refill: 16 MMAs in ascending d.
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    if (warp < 4) wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+    for (int off = 0; off < D / 2; off += DK) {
+      if (off != 0) {
+        __syncthreads();  // all eight warps participate, including non-readers
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int h = warp + i * DEC_WARPS;
+          *reinterpret_cast<uint4*>(qs + h * QLD + lane * 8) = later[i];
+        }
+        __syncthreads();
+      }
+      if (warp < 4) {
+#pragma unroll 1
+        for (int j = 0; j < DK; j += 16) {
+          const int d = half_d * (D / 2) + off + j;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
+          wmma::load_matrix_sync(a, qs + half_d * DK + j, QLD);
+          wmma::load_matrix_sync(b, ks + tile * 16 * KLD + d, KLD);
+          wmma::mma_sync(acc, a, b, acc);
+        }
+      }
+    }
+    if (warp < 4) {
+      wmma::store_matrix_sync(sc + half_d * H * SLD + tile * 16, acc, SLD,
+                              wmma::mem_row_major);
+    }
+  } else if (warp < 4) {
     const int tile = warp & 1;
     const int half_d = warp >> 1;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;

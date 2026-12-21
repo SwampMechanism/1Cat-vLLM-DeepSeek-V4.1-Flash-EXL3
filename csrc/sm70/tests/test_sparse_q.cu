@@ -57,12 +57,13 @@ uint32_t bits(float v) {
   return b;
 }
 
-struct Input {
+template <int Slots>
+struct TestInput {
   int vk;
   float temperature = 1, top_p = 1, min_p = 0;
   int32_t top_k = K, draft[6]{};
   uint64_t seed = seed0, offset = step;
-  uint32_t proposal[5 * 16 * 2]{};
+  uint32_t proposal[5][Slots][2]{};
   uint32_t packed[4 * 6 * stride]{};
   float vals[4 * 6 * K]{};
   int32_t ids[4 * 6 * K]{};
@@ -83,15 +84,15 @@ struct Input {
   }
   void reset_q(int j, int token) {
     draft[j + 1] = token;
-    std::fill_n(proposal + 32 * j, 32, 0u);
+    std::memset(proposal[j], 0, sizeof(proposal[j]));
   }
   void offer(int j, int i, uint32_t id, uint32_t mass) {
-    proposal[32 * j + 2 * i] = id;
-    proposal[32 * j + 2 * i + 1] = mass;
+    proposal[j][i][0] = id;
+    proposal[j][i][1] = mass;
   }
 
   // Default: P = Q = (1/2, 1/4, 1/4). B precedes C on a cross-shard tie.
-  explicit Input(int n) : vk(n) {
+  explicit TestInput(int n) : vk(n) {
     draft[0] = D;  // anchor, never a proposal
     for (int j = 0; j < vk; ++j) {
       clear_target(j);
@@ -104,9 +105,9 @@ struct Input {
       offer(j, 1, UINT32_MAX, 0);
       offer(j, 4, B, M / 4);
       offer(j, 8, A, 0);  // zero mass never participates in duplicate checks
-      offer(j, 15, A, M / 2);
+      offer(j, Slots - 1, A, M / 2);
     }
-    if (vk == 5) offer(4, 15, D, M);  // packet present, no draft to verify
+    if (vk == 5) offer(4, Slots - 1, D, M);  // packet present, no draft to verify
   }
   int bonus() const {
     const uint32_t t = philox(seed, offset, vk - 1, 0).x >> 9;
@@ -116,7 +117,8 @@ struct Input {
 
 struct Output {
   int32_t count, guard, tokens[7];
-  void expect(const Input& in, int n, int last, int line) const {
+  template <int Slots>
+  void expect(const TestInput<Slots>& in, int n, int last, int line) const {
     const auto trial = static_cast<unsigned long long>(in.seed - seed0);
     if (count != n) {
       fail("line %d vk=%d seed+%llu count=%d want=%d", line, in.vk, trial, count, n);
@@ -131,9 +133,11 @@ struct Output {
   }
 };
 
-struct Storage { Input in; Output out; };
 enum class Mode { Packed, Split, Stock };
+template <int Slots>
 struct Fixture {
+  using Input = TestInput<Slots>;
+  struct Storage { Input in; Output out; };
   OnecatSession session{};
   OnecatStream stream{};
   Storage* dev;
@@ -147,6 +151,14 @@ struct Fixture {
   ~Fixture() {
     onecat_vram_free(session, dev);
     onecat_session_destroy(session);
+  }
+  const uint32_t* proposal() const { return dev->in.proposal[0][0]; }
+  OnecatStatus sample(const Desc* d, const uint32_t* q) const {
+    static_assert(Slots == 16 || Slots == 32);
+    if constexpr (Slots == 32) {
+      return onecat_spec_rejection_sample_sparse_wide(d, q, stream);
+    }
+    return onecat_spec_rejection_sample_sparse(d, q, stream);
   }
   Desc desc(const Input& in, Mode mode = Mode::Packed) const {
     Desc d{};
@@ -181,7 +193,7 @@ struct Fixture {
     } else if (mode == Mode::Stock) {
       OK(onecat_spec_rejection_sample_topk(&d, stream));
     } else {
-      OK(onecat_spec_rejection_sample_sparse(&d, dev->in.proposal, stream));
+      OK(sample(&d, proposal()));
     }
     Output out;
     OK(onecat_memcpy_d2h_async(&out, &dev->out, sizeof(out), stream));
@@ -192,12 +204,12 @@ struct Fixture {
   }
 };
 
-void distribution(Fixture& f) {
+void distribution(Fixture<16>& f) {
   // Q = (1/4, 1/2, 1/4). Only B can reject, and only A has positive P-Q.
   // Check every conditional outcome, not just the resulting marginal.
   int na = 0, nb = 0, nc = 0, accepted = 0;
   for (int vk : {5, 6}) {
-    Input in(vk);
+    TestInput<16> in(vk);
     if (vk == 5) in.offset = 0;
     in.reset_q(0, B);
     in.offer(0, 0, A, M / 4);
@@ -222,14 +234,52 @@ void distribution(Fixture& f) {
       std::abs(nc - 1024) > 128 || std::abs(accepted - 3072) > 128) fail("bad marginal");
 }
 
-void integer_edges(Fixture& f) {
-  Input in(6);
+void distribution(Fixture<32>& f) {
+  // At the last draft, P is uniform over 64 IDs spanning all four ranks.
+  // Q is uniform over the 32 even bins. Accept with probability 1/2; the
+  // residual must cover exactly the odd bins, not just exclude the draft.
+  auto id = [](int bin) { return (bin / 16) * shard + bin; };
+  int bins[K]{}, accepted = 0;
+  for (int vk : {5, 6}) {
+    TestInput<32> in(vk);
+    if (vk == 5) {
+      in.offset = 0;
+      in.draft[5] = -1;  // Q[4] is valid but the bonus has no draft
+    }
+    const int j = vk - 2;
+    in.clear_target(j);
+    for (int i = 0; i < K; ++i) in.set(i / 16, j, i % 16, id(i), 0.f);
+    for (int i = 0; i < 32; ++i) in.offer(j, i, id(2 * i), M / 32);
+    for (int i = 0; i < 2048; ++i) {
+      in.seed = seed0 + i + (vk - 5) * 2048;
+      const uint32_t ticket = philox(in.seed, in.offset, j, 1).x >> 9;
+      in.draft[j + 1] = id(2 * (ticket / (M / 32)));
+      const Words w = philox(in.seed, in.offset, j, 0);
+      const bool keep = w.x < 0x80000000u;
+      const int correction = id(2 * (w.y >> 27) + 1);
+      const Output out = f.run(in, vk == 5 ? Mode::Split : Mode::Packed);
+      out.expect(in, keep ? vk : j + 1, keep ? in.bonus() : correction, __LINE__);
+      ++bins[out.tokens[j] % shard];
+      accepted += out.count == vk;
+    }
+  }
+  std::printf("wide Q: accepted=%d of 4096\n", accepted);
+  if (std::abs(accepted - 2048) > 128) fail("bad wide acceptance");
+  for (int i = 0; i < K; ++i) {
+    if (std::abs(bins[i] - 64) > 48) fail("wide bin %d: %d", i, bins[i]);
+  }
+}
+
+template <int Slots>
+void integer_edges(Fixture<Slots>& f) {
+  TestInput<Slots> in(6);
+  constexpr int base = Slots - 16;  // repeat the retry vectors in the high half
   // Conditional draft outside support: subtract Q(A) and Q(C) even though
   // neither was drafted. The correction is uniform on A and B, driven by y.
   in.reset_q(2, D);
-  in.offer(2, 0, D, M / 2);
-  in.offer(2, 3, A, M / 4);
-  in.offer(2, 9, C, M / 4);
+  in.offer(2, base, D, M / 2);
+  in.offer(2, base + 3, A, M / 4);
+  in.offer(2, base + 9, C, M / 4);
   for (int i = 0; i < 64; ++i) {
     in.seed = seed0 + i;
     const int correction = philox(in.seed, step, 2, 0).y < 0x80000000u ? A : B;
@@ -241,8 +291,8 @@ void integer_edges(Fixture& f) {
   in.seed = seed0;
   for (uint32_t b : {3910825u, 3910826u}) {
     in.reset_q(2, B);
-    in.offer(2, 0, B, b);
-    in.offer(2, 1, D, M - b);
+    in.offer(2, base, B, b);
+    in.offer(2, base + 1, D, M - b);
     const bool keep = b == 3910825u;
     f.run(in).expect(in, keep ? 6 : 3, keep ? in.bonus() : A, __LINE__);
   }
@@ -251,16 +301,18 @@ void integer_edges(Fixture& f) {
   // discarded y, respectively. Using the biased initial high product OR
   // retrying with PP0's domain 1 instead of domain 2 flips each outcome.
   in.reset_q(2, B);
-  in.offer(2, 0, A, 123457);
-  in.offer(2, 1, B, 6300123);
-  in.offer(2, 2, D, M - 123457 - 6300123);
+  in.offer(2, base, A, 123457);
+  in.offer(2, base + 1, B, 6300123);
+  in.offer(2, base + 2, D, M - 123457 - 6300123);
   in.seed = seed0 + 2628;  // x: 4773953 -> 164888; accept
   f.run(in).expect(in, 6, in.bonus(), __LINE__);
   in.seed = seed0 + 23625;  // y: 359825 -> 5025441; correct to C
   f.run(in).expect(in, 3, C, __LINE__);
 }
 
-void cdf_edges(Fixture& f) {
+template <int Slots>
+void cdf_edges(Fixture<Slots>& f) {
+  using Input = TestInput<Slots>;
   // Equal logits avoid any host/device exp approximation. At n=3, the
   // second prefix hits a midpoint exactly. At 10 and 12, the prefix before
   // a tiny positive final bin overshoots/undershoots by one ticket.
@@ -283,7 +335,7 @@ void cdf_edges(Fixture& f) {
       if (!p[take]) continue;
       in.reset_q(0, D);
       for (int i = 0; i <= n; ++i) in.offer(0, i, i, p[i] - (i == take));
-      in.offer(0, 15, D, 1);
+      in.offer(0, Slots - 1, D, 1);
       f.run(in).expect(in, 1, take, __LINE__);
     }
     if (n == 12) {
@@ -292,7 +344,7 @@ void cdf_edges(Fixture& f) {
       in.set(0, 0, n, n, -103.f);
       in.reset_q(0, D);
       for (int i = 0; i < n; ++i) in.offer(0, i, i, p[i]);
-      in.offer(0, 15, D, 1);
+      in.offer(0, Slots - 1, D, 1);
       f.run(in).expect(in, 1, n - 1, __LINE__);
     }
   }
@@ -306,11 +358,27 @@ void cdf_edges(Fixture& f) {
   }
   in.reset_q(0, shard);
   for (int i = 0; i < 15; ++i) in.offer(0, i, i, M / K);
-  in.offer(0, 15, shard, 49 * M / K);
+  in.offer(0, Slots - 1, shard, 49 * M / K);
   f.run(in).expect(in, 1, 63, __LINE__);
+
+  if constexpr (Slots == 32) {
+    // The only residual ticket belongs to a different upper-half slot each
+    // time, including the very last (ID, mass) pair in the five-row packet.
+    Input tail(6);
+    tail.clear_target(4);
+    tail.reset_q(4, D);
+    tail.offer(4, 0, D, 1);
+    for (int i = 0; i < 16; ++i) tail.set(0, 4, i, i, 0.f);
+    for (int take = 0; take < 16; ++take) {
+      for (int i = 0; i < 16; ++i) tail.offer(4, 16 + i, i, M / 16 - (i == take));
+      f.run(tail).expect(tail, 5, take, __LINE__);
+    }
+  }
 }
 
-void delta_parity(Fixture& f) {
+template <int Slots>
+void delta_parity(Fixture<Slots>& f) {
+  using Input = TestInput<Slots>;
   for (int vk : {5, 6}) {
     Input in(vk);
     for (int i = 0; i < 128; ++i) {
@@ -318,7 +386,7 @@ void delta_parity(Fixture& f) {
       for (int j = 0; j < vk - 1; ++j) {
         const int draft = (i % 4 == 0 && j == 1) ? D : A;
         in.reset_q(j, draft);
-        in.offer(j, 15, draft, M);
+        in.offer(j, Slots - 1, draft, M);
       }
       const Output old = f.run(in, Mode::Stock);
       if (old.count < 1 || old.count > vk) fail("bad stock count");
@@ -340,18 +408,19 @@ void delta_parity(Fixture& f) {
   f.run(mixed).expect(mixed, 5, 1, __LINE__);
 }
 
-void invalid(Fixture& f) {
+template <int Slots>
+void invalid(Fixture<Slots>& f) {
+  using Input = TestInput<Slots>;
   const Desc d = f.desc(Input(6));
   auto reject = [&](const Desc* p, const uint32_t* q) {
-    if (onecat_spec_rejection_sample_sparse(p, q, f.stream) != ONECAT_ERR_INVALID_ARG)
-      fail("invalid host descriptor admitted");
+    if (f.sample(p, q) != ONECAT_ERR_INVALID_ARG) fail("invalid host descriptor admitted");
   };
-  reject(nullptr, f.dev->in.proposal);
+  reject(nullptr, f.proposal());
   reject(&d, nullptr);
   auto field = [&](auto member, auto value) {
     Desc bad = d;
     bad.*member = value;
-    reject(&bad, f.dev->in.proposal);
+    reject(&bad, f.proposal());
   };
   field(&Desc::num_seqs, 2);
   field(&Desc::tp_size, 1);
@@ -359,7 +428,7 @@ void invalid(Fixture& f) {
   for (int vk : {4, 7}) {
     Desc bad = d;
     bad.verify_k = bad.draft_row_stride = vk;
-    reject(&bad, f.dev->in.proposal);
+    reject(&bad, f.proposal());
   }
   field(&Desc::draft_row_stride, 0);
   field(&Desc::draft_col_offset, 0);
@@ -396,18 +465,30 @@ void invalid(Fixture& f) {
   bad([](Input& x) { x.set(0, 2, 1, B, -3.f); }, __LINE__);
   bad([](Input& x) { x.set(1, 0, 0, D, NAN); }, __LINE__);
   bad([](Input& x) { x.set(1, 0, 0, -2, 0.f); }, __LINE__);
+  if constexpr (Slots == 32) {
+    // Row 4 drafts B. Keep its mass valid while corrupting the final pair.
+    bad([](Input& x) { x.offer(4, 31, C, M / 2); }, __LINE__);  // duplicates slot 0
+    bad([](Input& x) { x.offer(4, 16, A, 1); x.offer(4, 31, A, M / 2 - 1); }, __LINE__);
+    bad([](Input& x) { x.offer(4, 31, 0x80000000u, M / 2); }, __LINE__);
+    bad([](Input& x) { x.offer(4, 31, A, M / 2 + 1); }, __LINE__);
+    // A 32-bit sum alone would wrap to exactly M.
+    bad([](Input& x) { x.offer(4, 30, D, M / 2 + 1); x.offer(4, 31, A, UINT32_MAX); }, __LINE__);
+    bad([](Input& x) { x.draft[5] = D; x.offer(4, 30, D, 0); }, __LINE__);
+  }
   Input short_verify(5);
-  short_verify.offer(4, 15, D, M - 1);
+  short_verify.offer(4, Slots - 1, D, M - 1);
   f.run(short_verify).expect(short_verify, -1, -1, __LINE__);
 }
 
-void replay(Fixture& f) {
+template <int Slots>
+void replay(Fixture<Slots>& f) {
+  using Input = TestInput<Slots>;
   Input in(6);
   const auto d = f.desc(in);
   OnecatGraphCache graph{};
   OK(onecat_graph_cache_create(f.session, &graph));
   OK(onecat_graph_begin_capture(graph, f.stream));
-  OK(onecat_spec_rejection_sample_sparse(&d, f.dev->in.proposal, f.stream));
+  OK(f.sample(&d, f.proposal()));
   OK(onecat_graph_end_capture(graph, 1, f.stream));
   f.run(in, Mode::Packed, graph).expect(in, 6, in.bonus(), __LINE__);
   in.reset_q(0, D);
@@ -422,6 +503,17 @@ void replay(Fixture& f) {
   f.run(in, Mode::Packed, graph).expect(in, 6, in.bonus(), __LINE__);
   onecat_graph_cache_destroy(graph);
 }
+
+template <int Slots>
+void run_suite() {
+  Fixture<Slots> f;
+  distribution(f);
+  integer_edges(f);
+  cdf_edges(f);
+  delta_parity(f);
+  invalid(f);
+  replay(f);
+}
 }  // namespace
 
 int main() {
@@ -433,14 +525,9 @@ int main() {
     std::puts("[SKIP] test_sparse_q requires an SM70 GPU");
     return 77;
   }
-  Fixture f;
-  distribution(f);
-  integer_edges(f);
-  cdf_edges(f);
-  delta_parity(f);
-  invalid(f);
-  replay(f);
-  std::puts("[PASS] test_sparse_q: TP4 verify 5/6, exact sparse rejection, "
+  run_suite<16>();
+  run_suite<32>();
+  std::puts("[PASS] test_sparse_q: TP4 verify 5/6, exact 16/32-slot sparse rejection, "
             "delta and graph replay");
   return EXIT_SUCCESS;
 }

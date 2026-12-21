@@ -38,7 +38,7 @@ fn score_rows(bytes: usize, columns: usize, half: bool, fp32_limit: usize) -> us
 // FP32 stripes at H=8192 and 32768 (both ratios, both verify widths) fit the
 // same 6*80*256 uint4 TP4 LL path, summed in rank order. No compatibility
 // padding is needed for the new tier. Keep other captures unchanged.
-fn sampled_score_stride(columns: i32, rows: i32) -> i32 {
+pub(super) fn sampled_score_stride(columns: i32, rows: i32) -> i32 {
     if columns <= 512
         || (cfg!(feature = "pp-near-verify")
             && matches!(rows, 5 | 6)
@@ -438,7 +438,7 @@ impl DeepseekV41Rank {
         );
         let b1 = index.b1;
         let id = layer.global_id;
-        let path = long_index(b1, id, ratio, num_tokens, max_comp_len);
+        let path = long_index(b1, id, ratio, num_tokens, max_comp_len, max_kv_len);
         let mut row_start = 0usize;
         while row_start < total {
             let rows = (total - row_start).min(chunk).min(width as usize);

@@ -17,6 +17,9 @@
 // regs on Volta SM70.
 
 #include "../common/sm70_common.cuh"
+#ifdef ONECAT_VERIFY_TOPK
+#include "local_topk_fp16.h"
+#endif
 
 #include <cfloat>
 #include <cmath>
@@ -1387,6 +1390,15 @@ OnecatStatus onecat_local_topk_fp16(const OnecatLocalTopkDesc* desc,
                                       "onecat_local_topk_fp16(dev)");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+#ifdef ONECAT_VERIFY_TOPK
+  // Retain the existing FP32, non-sharded and general batching paths. No
+  // changes to the TP merge, Q16/Q32 residuals, Philox or draft proposals.
+  if (!d.logits_fp32 && d.local_vocab_size == 32320 && d.k == 64 &&
+      (d.num_rows == 5 || d.num_rows == 6) && d.rows_per_seq == d.num_rows &&
+      d.out_packed != nullptr) {
+    return onecat::sm70::topk::launch_local_topk_fp16(d, cu_stream);
+  }
+#endif
   if (d.logits_fp32) {
     local_topk_f32_kernel<<<static_cast<unsigned int>(d.num_rows), 256, 0,
                             cu_stream>>>(d);
@@ -1475,19 +1487,13 @@ OnecatStatus onecat_spec_rejection_sample_topk(
 OnecatStatus onecat_spec_rejection_sample_sparse(
     const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
     OnecatStream stream) {
-  const auto status = validate_sparse_proposal(desc, proposal_u32);
-  if (status != ONECAT_OK) return status;
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(
-        dev_guard.err, "onecat_spec_rejection_sample_sparse(dev)");
-  }
-  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  spec_rejection_sample_sparse_kernel<<<1, 128 * desc->verify_k, 0, cu_stream>>>(
-      *desc, proposal_u32);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_spec_rejection_sample_sparse");
+  return launch_sparse_proposal<16>(desc, proposal_u32, stream);
+}
+
+OnecatStatus onecat_spec_rejection_sample_sparse_wide(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream) {
+  return launch_sparse_proposal<32>(desc, proposal_u32, stream);
 }
 
 }  // extern "C"

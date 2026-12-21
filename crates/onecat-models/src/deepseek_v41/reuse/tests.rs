@@ -13,16 +13,43 @@ fn dims(m: i32) -> GraphCaptureDims {
     }
 }
 
+fn stage() -> Stage {
+    Stage {
+        candidate: true,
+        device: 0,
+        stream: OnecatStream::null(),
+        first: Some(20),
+        #[cfg(feature = "ll-post-ffn")]
+        ll_post_ffn_comm: None,
+        prepared: None,
+    }
+}
+
+#[cfg(feature = "ll-post-ffn")]
+#[test]
+fn ll_post_ffn_unanimous_or_disabled() {
+    let votes = [Some(1), Some(2), Some(3), Some(4)];
+    for (rank, &own) in votes.iter().enumerate() {
+        let mut stage = stage();
+        stage.bind_ll_post_ffn(1, rank, votes);
+        assert_eq!(stage.ll_post_ffn_comm, own);
+        for veto in 0..4 {
+            let mut declined = votes;
+            declined[veto] = None;
+            stage.bind_ll_post_ffn(1, rank, declined);
+            assert_eq!(stage.ll_post_ffn_comm, None);
+            assert_eq!(stage.first, Some(20)); // no effect on reuse11
+        }
+        stage.first = None;
+        stage.bind_ll_post_ffn(1, rank, votes);
+        assert_eq!(stage.ll_post_ffn_comm, None);
+    }
+}
+
 #[test]
 fn reuse11_only_full_b1_target() {
     let s = OnecatStream::null();
-    let mut stage = Stage {
-        candidate: true,
-        device: 0,
-        stream: s,
-        first: Some(20),
-        prepared: None,
-    };
+    let mut stage = stage();
     for m in 0..=8 {
         for decode in [false, true] {
             for verify in [false, true] {

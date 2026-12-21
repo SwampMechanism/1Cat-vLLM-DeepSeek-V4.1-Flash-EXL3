@@ -11,6 +11,8 @@ use crate::pp_worker::adaptive_verify::{
     SAMPLED_HORIZONS, SpecSlotState, add_b1_shape, resolve_step_graph_and_xfer, sampled_horizon,
     sampled_verify_graph_key, stage_verify_shapes, verify_graph_key,
 };
+#[cfg(feature = "pp-sparse-q")]
+use crate::pp_worker::q_layout::{GROUPS, OTHER_WORDS, PACKET, STRIDE, WINNERS, WORDS};
 use crate::pp_worker::radix_sync::DistributedRadixTracker;
 use crate::pp_worker::verify_contract::{validate_frame, validate_reply};
 use crate::pp_worker::wire::{
@@ -118,13 +120,18 @@ pub(in crate::pp_worker) fn sparse_frame(k: i32, end: i32) -> PpWireFrame {
     f.step.presence_penalties = vec![0.0];
     f.step.frequency_penalties = vec![0.0];
     for _ in 0..5 {
-        for i in 0..16u32 {
-            let id = if i == 0 {
+        for i in 0..WINNERS as u32 {
+            let base = 32_320 * (i / GROUPS);
+            let id = if cfg!(feature = "pp-wide-q") {
+                // Rank zero spans 40..=47, so 42 occurs exactly once, in stripe 2.
+                base + 40 + i % GROUPS
+            } else if i == 0 {
                 42
             } else {
-                32_320 * (i / 4) + 404 * (i % 4)
+                base + 404 * (i % GROUPS)
             };
-            f.proposal_q.extend([id, if i == 0 { 1 << 23 } else { 0 }]);
+            f.proposal_q
+                .extend([id, if id == 42 { 1 << 23 } else { 0 }]);
         }
     }
     f
@@ -152,12 +159,23 @@ fn b1_sparse_q_tcp_matches_payload_without_growth() {
         let decoded = PpWireFrame::decode(&bytes[5..]).unwrap();
         validate_frame(&decoded, 4, 16_384).unwrap();
         assert_eq!(decoded.proposal_q, f.proposal_q);
+        assert_eq!(
+            decoded.proposal_q.len(),
+            if cfg!(feature = "pp-wide-q") {
+                320
+            } else {
+                160
+            }
+        );
+        assert_eq!(decoded.encode(), payload);
     }
 }
 
 #[cfg(feature = "pp-sparse-q")]
 #[test]
 fn sparse_proposal_frame_is_fail_closed() {
+    use crate::pp_worker::sparse_q;
+
     for k in [5, 6] {
         let mut f = sparse_frame(k, 1024);
         let wire = f.encode();
@@ -167,25 +185,55 @@ fn sparse_proposal_frame_is_fail_closed() {
         incoming.step.top_ps = vec![0.8];
         assert!(validate_frame(&incoming, 4, 16_384).is_err());
         incoming.step.top_ps = vec![1.0];
-        incoming.proposal_q[1] -= 1;
+        let hot = if cfg!(feature = "pp-wide-q") { 2 } else { 0 };
+        for row in incoming.proposal_q.chunks_exact(STRIDE) {
+            let bins = row.as_chunks::<2>().0;
+            assert_eq!(bins[hot], [42, 1 << 23]);
+            assert_eq!(bins.iter().filter(|p| p[0] == 42).count(), 1);
+        }
+        incoming.proposal_q[2 * hot + 1] -= 1;
         assert!(validate_frame(&incoming, 4, 16_384).is_err());
         f.micro_batch_id = 0;
         assert!(PpWireFrame::decode(&f.encode()).is_err());
         f.micro_batch_id = B1_TRIAL_ID;
-        f.proposal_q.pop();
-        assert!(PpWireFrame::decode(&f.encode()).is_err());
+        for n in [WORDS - 1, WORDS + 1, OTHER_WORDS] {
+            f.proposal_q.resize(n, 0);
+            assert!(PpWireFrame::decode(&f.encode()).is_err());
+            assert!(validate_frame(&f, 4, 16_384).is_err());
+        }
+        let (groups, drafts) = sparse_q::test_packet(f.step.seeds[0], 18);
+        assert_eq!(groups.len(), PACKET);
         let reply = StageStepReply::Verify6Dspark {
-            groups: vec![77; 162],
+            groups,
             paired_horizon: true,
             accepted_counts: vec![1],
             accepted_tokens: vec![18],
-            new_drafts: vec![2; 5],
+            new_drafts: drafts.to_vec(),
             logprobs: Vec::new(),
         };
         let encoded = reply.encode_tagged(B1_TRIAL_ID);
         assert_eq!(StageStepReply::decode(&encoded).unwrap(), reply);
         assert!(StageStepReply::decode(&reply.encode_tagged(0)).is_err());
         assert!(StageStepReply::decode(&encoded[..encoded.len() - 8]).is_err());
+        for n in [PACKET - 1, PACKET + 1, 2 + OTHER_WORDS] {
+            let mut bad = reply.clone();
+            let StageStepReply::Verify6Dspark { groups, .. } = &mut bad else {
+                unreachable!()
+            };
+            groups.resize(n, 0);
+            assert!(StageStepReply::decode(&bad.encode_tagged(B1_TRIAL_ID)).is_err());
+        }
+        if cfg!(feature = "pp-wide-q") {
+            // Change only the header: even a full-sized, otherwise valid old Q32 must fail.
+            for magic in [0, 0x5747_3136, 0x5747_3137, 0x5747_3138] {
+                let mut bad = reply.clone();
+                let StageStepReply::Verify6Dspark { groups, .. } = &mut bad else {
+                    unreachable!()
+                };
+                groups[0] = magic;
+                assert!(StageStepReply::decode(&bad.encode_tagged(B1_TRIAL_ID)).is_err());
+            }
+        }
     }
 }
 

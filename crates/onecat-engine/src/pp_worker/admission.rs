@@ -51,7 +51,12 @@ impl Admission {
         // Same packed weights, but mixing reader paths would invalidate A/B timing.
         let warp = plan.accel.moe.policy == MoeAccelPolicy::Exl3Mul1Warp;
         let packed = plan.kv_codec == onecat_plan::KvCodecKind::Nvfp4Planar;
-        geometry.u8(u8::from(partition.ep) | (u8::from(warp) << 1) | (u8::from(packed) << 2));
+        // Reject a Q16/Q32 wire mismatch before any PP receive is posted.
+        let wide = cfg!(feature = "pp-wide-q") && plan.mtp_steps > 0;
+        geometry.u8(u8::from(partition.ep)
+            | (u8::from(warp) << 1)
+            | (u8::from(packed) << 2)
+            | (u8::from(wide) << 3));
         for hash in partition.widths_fnv64 {
             geometry.u64(hash);
         }
@@ -99,7 +104,7 @@ impl Admission {
         if !self.devices.is_empty() {
             ensure!(
                 peer.take(self.geometry.len())? == self.geometry,
-                "EXL3 ABI, partition, payload, placement, reader or precision schedule differs"
+                "EXL3 ABI, partition, payload, placement, reader, precision schedule or proposal width differs"
             );
             ensure!(
                 peer.take(self.scheduling.len())? == self.scheduling,
@@ -157,6 +162,9 @@ mod tests {
         rx.geometry[1] ^= 2;
         assert!(check(&rx).is_err());
         rx.geometry[1] ^= 2;
+        rx.geometry[1] ^= 8;
+        assert!(check(&rx).is_err());
+        rx.geometry[1] ^= 8;
         rx.scheduling[0] += 1;
         assert!(check(&rx).is_err());
         assert!(tx.check(&mut WireReader::new(&[])).is_err());

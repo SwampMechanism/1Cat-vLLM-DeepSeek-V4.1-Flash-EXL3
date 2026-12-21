@@ -11,15 +11,21 @@ pp-near-verify = []
 mla-compact-prefill = []
 # Parallel radix over full FP32 source rows, independent of owner scoring.
 mla-parallel-verify = []
+# Opt in to measured TP4 owner tiles on bounded B1 verify graphs only.
+mla-medium-owner = []
 engram-fast-prep = []
 # Admit PP0's unpadded, single-sequence ordinary decode to the same readers.
 engram-b1-prep = ["engram-fast-prep"]
 dspark-proposal-shadow = []
+branch-q = []
+wide-q = ["branch-q"]
 # PP2/TP4 target MLA: QPN8 wo_b DirectPush + rank-ordered FP16 receive.
 target12-fused = []
 # Local B1 history staging. Independent of the output projection policy.
 target12-reuse = ["onecat-ops/mla-reuse11"]
 chain13 = ["target12-reuse", "onecat-ops/chain13"]
+# T23 B1 verify only. Requires an admitted target12-reuse stage; never enable MLA on its own.
+ll-post-ffn = []
 
 [dependencies]
 anyhow.workspace = true

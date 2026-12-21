@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// B1 FP16 history reuse and its optional grouped projection. Compile the four
+// B1 FP16 history reuse and its optional grouped projection. Compile the
 // kernels together so preflight can load the exact handles used by capture.
 #include "mla_attn_reuse_hmma.cuh"
 #include "../gemm/fp8_qpn8_grouped.cuh"
@@ -7,6 +7,7 @@
 namespace {
 namespace cache = onecat::mla_cache;
 namespace fp8 = onecat::sm70::target12_fp8;
+using onecat::mla_reuse::kHitSmem;
 using onecat::mla_reuse::mla3_split;
 using onecat::mla_reuse::v41_mla_attn_hmma_dec_combine_kernel;
 
@@ -15,6 +16,7 @@ static_assert(sizeof(OnecatStream) == 8 && sizeof(OnecatMlaHistory) == 48 &&
               sizeof(OnecatMlaWindow) == 16 && sizeof(OnecatMlaAttnDesc) == 208 &&
               sizeof(OnecatGemmFp8Desc) == 80);
 
+constexpr int kGraphPitch = 262144 / 16 + 1;
 constexpr int kChunks = (128 + 512) / 32;
 constexpr int kSmem = sizeof(half) * (16 * 520 + 32 * 520) +
                       sizeof(float) * (2 * 16 * 40) + sizeof(half) * (16 * 40) +
@@ -51,7 +53,7 @@ bool valid_attention(const OnecatMlaAttnDesc& d, size_t bytes) {
   const int m = d.num_tokens;
   if (!(m == 1 || m == 5 || m == 6) || d.num_q_heads != 16 || d.head_dim != 512 ||
       d.block_size != 16 || d.window_size != 128 || d.topk != 512 ||
-      d.max_blocks_per_seq < 1 || d.max_blocks_per_seq > 16385 ||
+      d.max_blocks_per_seq < 1 || d.max_blocks_per_seq > kGraphPitch ||
       !((d.ratio == 2 && d.max_position == ONECAT_MLA_ROPE_STEP) ||
         (d.ratio == 1 && d.max_position == 262144)) ||
       !valid_output(d.out_fp16, bytes) || d.history.shards != 4 || d.history.packed ||
@@ -145,6 +147,25 @@ extern "C" OnecatStatus onecat_attn_mla_reuse_preload(
     ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&proj, fp8::grouped13));
     if (proj.binaryVersion != 70 || proj.maxThreadsPerBlock < 256) return ONECAT_OK;
   }
+#ifdef ONECAT_MLA_HIT2
+  // Optional scheduling choice, not a veto on reuse. The measured hit fits
+  // the default block limit; two CTAs need the 96 KiB SM carveout. Load and
+  // configure only this handle, on the owning device and outside capture.
+  int blocks = 0;
+  if (prop.sharedMemPerMultiprocessor >= 96 * 1024) {
+    ONECAT_CUDA_CHECK(cudaFuncSetAttribute(mla3_split<false, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    cudaFuncAttributes compact{};
+    ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&compact, mla3_split<false, true>));
+    if (compact.binaryVersion == 70 && compact.maxThreadsPerBlock >= 256 &&
+        compact.maxDynamicSharedSizeBytes >= kHitSmem && !compact.localSizeBytes &&
+        compact.numRegs <= 128) {
+      ONECAT_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks, mla3_split<false, true>, 256, kHitSmem));
+    }
+  }
+  stream->mla_hit2_ready.store(blocks == 2, std::memory_order_release);
+#endif
   *available = true;
   return ONECAT_OK;
 }
@@ -170,8 +191,16 @@ extern "C" OnecatStatus onecat_attn_mla_reuse_invrope_fp16(
   auto* rows = reinterpret_cast<half*>(out + kRows);
   auto* masks = reinterpret_cast<unsigned*>(out + kMasks);
   const dim3 grid(m, kChunks);
+  // valid_attention already binds dense TP4, ratio 2/step or 1/absolute,
+  // and the S11 workspace. Shorter live horizons keep the same graph pitch.
   if (fill) {
     mla3_split<true><<<grid, 256, kSmem, cu>>>(d, po, pm, pl, rows, masks);
+#ifdef ONECAT_MLA_HIT2
+  } else if ((m == 5 || m == 6) && d.max_blocks_per_seq == kGraphPitch &&
+             d.softmax_scale == 1.0f / std::sqrt(512.0f) &&
+             stream->mla_hit2_ready.load(std::memory_order_acquire)) {
+    mla3_split<false, true><<<grid, 256, kHitSmem, cu>>>(d, po, pm, pl, rows, masks);
+#endif
   } else {
     mla3_split<false><<<grid, 256, kSmem, cu>>>(d, po, pm, pl, rows, masks);
   }

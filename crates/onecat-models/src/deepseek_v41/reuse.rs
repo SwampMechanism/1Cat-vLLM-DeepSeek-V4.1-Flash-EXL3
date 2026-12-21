@@ -58,6 +58,9 @@ pub(super) struct Stage {
     device: i32,
     stream: OnecatStream,
     first: Option<usize>,
+    // Identity only; never dereference or retain a borrow of the TP communicator.
+    #[cfg(feature = "ll-post-ffn")]
+    ll_post_ffn_comm: Option<usize>,
     prepared: Option<(Frame, bool)>,
 }
 
@@ -84,6 +87,8 @@ impl Stage {
             device: sess.device_id(),
             stream: sess.compute_stream(),
             first: None,
+            #[cfg(feature = "ll-post-ffn")]
+            ll_post_ffn_comm: None,
             prepared: None,
         }
     }
@@ -127,6 +132,45 @@ impl Stage {
             stream,
             filled: None,
         })
+    }
+
+    #[cfg(feature = "ll-post-ffn")]
+    pub(super) fn bind_ll_post_ffn(
+        &mut self,
+        stage: usize,
+        rank: usize,
+        votes: [Option<usize>; 4],
+    ) {
+        let ready = self.first.is_some() && votes.iter().all(Option::is_some);
+        self.ll_post_ffn_comm = if ready { votes[rank] } else { None };
+        if rank == 0 {
+            let votes = votes.map(|v| v.is_some());
+            tracing::info!(stage, ?votes, ready, "LL post-FFN TP4 preflight");
+        }
+    }
+
+    #[cfg(feature = "ll-post-ffn")]
+    pub(super) fn ll_post_ffn(
+        &self,
+        dims: GraphCaptureDims,
+        verify: bool,
+        full_pp: bool,
+        attention: &AttentionPass<'_>,
+    ) -> Result<bool> {
+        let Some(bound) = self.ll_post_ffn_comm else {
+            return Ok(false);
+        };
+        // Frame(false) requires one unpadded sequence, M == Q == 5 or 6.
+        // Only common frame facts can decline. A changed local binding is an
+        // error, never permission to enqueue a different collective on one GPU.
+        if !verify || !full_pp || Frame::new(dims, false).is_none() {
+            return Ok(false);
+        }
+        ensure!(
+            attention.reuse.is_some() && attention.comm.is_some_and(|c| c.raw().addr() == bound),
+            "LL post-FFN requires the prepared reuse11 pass and its voted TP group"
+        );
+        Ok(true)
     }
 
     pub(super) fn replay(
@@ -314,6 +358,35 @@ impl DeepseekV41Rank {
             return Ok(false);
         }
         mla::preload_reuse11(self.reuse.stream, self.reuse.device, &self.d_attn_out)
+    }
+
+    // publish_mla already checked local TP4 NVLink. reuse_vote covers the 20+20
+    // T23 plan, EXL3, H=5120, HC=4 and can_bound_sampled_verify (FP32 LL input).
+    // Vote separately on the transition storage and identical Engram schedule:
+    // a veto must not change MLA or ordinary M1 on any rank.
+    #[cfg(feature = "ll-post-ffn")]
+    pub(super) fn ll_post_ffn_vote(&self) -> bool {
+        const ELEMS: usize = MAX_M * 5120;
+        let aligned = |p: onecat_ops::DevicePtr, n| !p.is_null() && p.as_u64().is_multiple_of(n);
+        let offset = self.step_io.max_step_tokens * size_of::<f32>();
+        fits(&self.d_block_out_fp32, ELEMS * 4)
+            && self.d_block_out_fp32.owns_compute_stream(self.reuse.stream)
+            && fits(&self.d_hidden_fp32, ELEMS * 4 * 4)
+            && fits(&self.d_moe_out_fp32, ELEMS * 4)
+            && fits(&self.d_block_in, ELEMS * 2)
+            && fits(&self.d_pre_a, MAX_M * 4 * 4)
+            && fits(&self.d_pre_b, MAX_M * 4 * 4)
+            && fits(&self.d_post_fp32, MAX_M * 4 * 4)
+            && fits(&self.d_comb_fp32, MAX_M * 16 * 4)
+            && offset.is_multiple_of(16)
+            && fits(&self.d_hc_mixes_ws, offset + MAX_M * 26 * 80 * 4)
+            && self.layers.iter().all(|l| {
+                l.engram.is_some() == super::types::dsv41_engram_channel(l.global_id).is_some()
+                    && aligned(l.attn_norm, 16)
+                    && aligned(l.hc_attn.fn_weight, 16)
+                    && aligned(l.hc_attn.base, 4)
+                    && aligned(l.hc_attn.scale, 4)
+            })
     }
 
     pub(super) fn bind_reuse(&mut self, votes: [bool; 4]) -> Result<()> {

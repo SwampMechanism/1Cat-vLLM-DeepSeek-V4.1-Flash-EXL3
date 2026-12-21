@@ -514,6 +514,8 @@ impl PpCoordinator {
                             vb == 1 && trial.verify_k == mb.verify_k,
                             "invalid running B1 trial"
                         );
+                        #[cfg(feature = "pp-wide-q")]
+                        trial.check_offer(_paired, &_groups, &accepted_tokens, &new_drafts)?;
                         trial.finish(&mut self.spec_slots, _paired, &accepted_tokens)?;
                     }
                     // Issue the oldest queued frame after validating a real

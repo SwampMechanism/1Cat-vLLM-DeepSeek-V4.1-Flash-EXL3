@@ -17,18 +17,114 @@ static_assert(kShadowOffset + kShadowPairs * sizeof(uint2) <= 16u * 1024u);
 #endif
 
 #if defined(ONECAT_PROPOSAL_GROUPS)
-// Independent of the shadow: one uint2 header, then [step][rank][group].
-constexpr int kGroupsPerRank = 4;
-constexpr int kGroupSlots = 4 * kGroupsPerRank;
+// One uint2 header, then [step][rank][group]. Always exchange eight groups;
+// legacy observations and the narrow branch fold them back to four per rank.
+constexpr int kGroupsPerRank = 8;
+constexpr int kGroupSlots = 4 * kGroupsPerRank, kNarrowSlots = kGroupSlots / 2;
 constexpr size_t kGroupOffset = 13u * 1024u;
 constexpr size_t kGroupWorkspaceBytes = 16u * 1024u;
 constexpr size_t kGroupPairs = 1u + 5u * kGroupSlots;
+static_assert(kGroupSlots == 32 && 2 * kGroupPairs == 322);
 static_assert(kGroupsPerRank < kMkMaxR && kGroupsPerRank < kTop1MaxRows);
 static_assert(kGroupOffset >= kMkStateMinBytes && kGroupOffset % alignof(uint2) == 0);
 static_assert(kGroupOffset + kGroupPairs * sizeof(uint2) <= kGroupWorkspaceBytes);
 #if defined(ONECAT_PROPOSAL_SHADOW)
 static_assert(kShadowOffset + kShadowPairs * sizeof(uint2) <= kGroupOffset);
 #endif
+
+// Private B1 extension: eight read-only words at byte 16384 on EACH rank.
+// [magic, ticket0..3, 0, 0, 0] is staged before enqueue, including graph replay.
+constexpr size_t kBranchBytes = kGroupWorkspaceBytes + 8u * sizeof(uint32_t);
+constexpr size_t kWideBytes = kGroupWorkspaceBytes + 64u;  // 32 bytes reserved.
+constexpr int kBranchShard = 32320, kBranchVocab = 4 * kBranchShard;
+constexpr uint32_t kBranchMagic = 0x51424e31u, kWideMagic = 0x51424e33u;
+static_assert(kBranchShard == 404 * kMkCtas && kMkCtas % kGroupsPerRank == 0);
+constexpr uint32_t kBranchUnit = 1u << 23;
+
+// Reproduce XOR 4 of the CTA reduction in rank-major lanes 0..15. All 32
+// lanes participate: the upper half supplies both rank 2 and rank 3.
+__device__ __forceinline__ uint2 mk_narrow_pair(uint2 pair, int lane) {
+  const int slot = lane % kNarrowSlots;
+  const int src = (slot / 4) * kGroupsPerRank + slot % 4;
+  const uint2 a = make_uint2(__shfl_sync(0xffffffffu, pair.x, src),
+                            __shfl_sync(0xffffffffu, pair.y, src));
+  const uint2 b = make_uint2(__shfl_sync(0xffffffffu, pair.x, src + 4),
+                            __shfl_sync(0xffffffffu, pair.y, src + 4));
+  const float av = __uint_as_float(a.x), bv = __uint_as_float(b.x);
+  const bool lower = static_cast<int32_t>(b.y) < static_cast<int32_t>(a.y);
+  return (bv > av || (bv == av && lower)) ? b : a;
+}
+
+// Inclusive scan on lanes 0..Slots-1. In each subtree, add the SAME left total
+// to every right prefix. Nonnegative RN adds preserve order across the join
+// and within both halves, including identical endpoints for zero weights.
+template <int Slots>
+__device__ __forceinline__ uint32_t mk_group_cdf(float score, float peak,
+                                                 int lane, unsigned mask) {
+  double prefix = exp(static_cast<double>(score) - static_cast<double>(peak));
+#pragma unroll
+  for (int span = 1; span < Slots; span *= 2) {
+    const double left = __shfl_sync(mask, prefix, span - 1, 2 * span);
+    if (lane & span) prefix = __dadd_rn(left, prefix);
+  }
+  const double total = __shfl_sync(mask, prefix, Slots - 1);
+  // Count ticket midpoints <= CDF, rounding half up. The last positive slot
+  // and any trailing zeros all end at UNIT; never donate a residual to padding.
+  if (prefix == total) return kBranchUnit;
+  return (__double2uint_rd(prefix * (2 * kBranchUnit) / total) + 1u) >> 1;
+}
+
+// Warp 1 owns the complete row in [rank][group] order, independent of which
+// CTA arrived last. Use the same FP64 prefix tree for either active width.
+template <int Slots>
+__device__ __forceinline__ void mk_group_draw(
+    uint2 pair, int lane, int step, const uint32_t* control, uint2* observation,
+    int32_t* draft_out, int32_t* prev_tok) {
+  constexpr unsigned mask = 0xffffffffu >> (32 - Slots);
+  const float score = __uint_as_float(pair.x);
+  float peak = score;
+  uint32_t best = pair.y;
+#pragma unroll
+  for (int off = Slots / 2; off > 0; off >>= 1) {
+    const float v = __shfl_xor_sync(mask, peak, off);
+    const uint32_t id = __shfl_xor_sync(mask, best, off);
+    if (v > peak || (v == peak && id < best)) {
+      peak = v;
+      best = id;
+    }
+  }
+  const uint32_t ticket = step < 4 ? __ldg(control + 1 + step) : 0u;
+  const unsigned same = __match_any_sync(mask, pair.y);
+  // A masked -inf contributes zero; a row with no finite peak is invalid.
+  const bool slot_ok = pair.y < kBranchVocab && __popc(same) == 1 &&
+                       (isfinite(score) || score == -INFINITY);
+  const bool valid = __all_sync(
+      mask, slot_ok && isfinite(peak) && ticket < kBranchUnit);
+  // Bad rows publish sum=0 for host rejection. Still advance with a safe ID
+  // and perform every remaining poll, barrier and step on all four ranks.
+  uint32_t mass = 0;
+  bool take = !valid && lane == 0;
+  if (valid) {
+    if (step == 4) {
+      take = pair.y == best;  // Same max-score, smallest-ID tie break as row 0.
+      mass = take ? kBranchUnit : 0u;
+    } else {
+      const uint32_t end = mk_group_cdf<Slots>(score, peak, lane, mask);
+      const uint32_t prior = __shfl_up_sync(mask, end, 1);
+      const uint32_t begin = lane == 0 ? 0u : prior;
+      mass = end - begin;
+      take = begin <= ticket && ticket < end;
+    }
+  }
+  if (observation != nullptr) {
+    observation[1 + step * Slots + lane] = make_uint2(pair.y, mass);
+  }
+  if (take) {
+    const int32_t token = valid ? static_cast<int32_t>(pair.y) : 0;
+    draft_out[step] = token;
+    mk_st_vol_i32(prev_tok, token);
+  }
+}
 #endif
 
 // Persistent 80-CTA cooperative kernel executing all `block_size` (5) Markov
@@ -64,10 +160,27 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
 
   // Snapshot monotonic step_done BEFORE step 0 (100% CUDA Graph safe!).
   const int32_t base_done = mk_ld_vol_i32(ctrl + 1);
-  const int32_t v0 = static_cast<int32_t>(
+  int32_t v0 = static_cast<int32_t>(
       (static_cast<int64_t>(cta) * local_vocab) / kMkCtas);
-  const int32_t v1 = static_cast<int32_t>(
+  int32_t v1 = static_cast<int32_t>(
       (static_cast<int64_t>(cta + 1) * local_vocab) / kMkCtas);
+  int32_t stride = 1;
+#if defined(ONECAT_PROPOSAL_GROUPS)
+  // Only the armed Q32 mode on the exact TP4 geometry opts in. Interleave
+  // the eight CTAs of each 3232-ID slab. Their old XOR groups now partition
+  // the shard by ID % 8 rather than by 404-ID slices. No weight permutation,
+  // extra scratch or change to the score arithmetic. v1 is a logical end.
+  const bool branch = R_FIXED == 1 && peers.group_control != nullptr &&
+                      __ldg(peers.group_control) == peers.group_magic;
+  const bool wide = branch && peers.group_magic == kWideMagic;
+  if (wide) {
+    stride = kGroupsPerRank;
+    v0 = (cta & ~7) * 404 + (cta & 7);
+    v1 = v0 + 404;
+  }
+#else
+  constexpr bool branch = false;
+#endif
   const int64_t seq_logit_stride =
       static_cast<int64_t>(block_size) * local_vocab;
 
@@ -103,7 +216,7 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
     }
     __syncthreads();
 
-    // 2. Scan vocab slice [v0, v1), loading BF16 weights ONCE across all R seqs.
+    // 2. Scan logical [v0, v1), loading BF16 weights ONCE across all R seqs.
     float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
     int32_t bi0 = INT_MAX, bi1 = INT_MAX, bi2 = INT_MAX, bi3 = INT_MAX;
     const __half* step_logits =
@@ -116,11 +229,12 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
         // Seed the same warp top-1, then finish any incomplete tile below.
         scalar_begin = onecat::sm70::markov_tile4::scan(
             markov_head_bf16, step_logits, &s_emb.f[0][emb_base], vocab_start,
-            v0, v1, warp, lane, bv0, bi0);
+            v0, v1, stride, warp, lane, bv0, bi0);
       }
     }
 #endif
-    for (int32_t v = scalar_begin + warp; v < v1; v += 8) {
+    for (int32_t u = scalar_begin + warp; u < v1; u += 8) {
+      const int32_t v = v0 + (u - v0) * stride;
       const uint4 wraw = __ldcs(
           reinterpret_cast<const uint4*>(
               markov_head_bf16 + static_cast<int64_t>(v) * 256) +
@@ -307,8 +421,8 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
           }
 #if defined(ONECAT_PROPOSAL_GROUPS)
           if constexpr (R_FIXED == 1) {
-            // Stride 32 and XOR 16,8,4 preserve cta % 4. Lanes 0..3 now
-            // hold the four maxima; XOR 2,1 still produce the original winner.
+            // Stride 32 and XOR 16,8 preserve cta % 8. Send lanes 0..7,
+            // then XOR 4,2,1 as before for the independent row-0 winner.
             if (off == kGroupsPerRank && block_size == 5 &&
                 peers.has_p2p != 0 && lane < kGroupsPerRank) {
               const int row = 1 + lane;  // B1 reserves row 0 for top-1.
@@ -353,8 +467,8 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
 #if defined(ONECAT_PROPOSAL_GROUPS)
         if constexpr (R_FIXED == 1) {
           // Warp 1 drains every peer row on EVERY rank before the existing
-          // tag-commit barrier. Only the local store depends on scratch space.
-          if (block_size == 5 && warp == 1 && lane < kGroupSlots) {
+          // tag-commit barrier, regardless of scratch size or control words.
+          if (block_size == 5 && warp == 1) {
             const int src = lane / kGroupsPerRank;
             const int row = 1 + lane % kGroupsPerRank;
             const uint2 pair = (src == peers.rank)
@@ -362,8 +476,22 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
                              static_cast<uint32_t>(s_own_i[row]))
                 : mk_poll_top1_peer(peers.buf_self + slot_off +
                                         src * kTop1MaxRows + row, tag);
-            if (peers.group_observation != nullptr) {
-              peers.group_observation[1 + step * kGroupSlots + lane] = pair;
+            if (wide) {
+              mk_group_draw<kGroupSlots>(
+                  pair, lane, step, peers.group_control,
+                  peers.group_observation, draft_out, prev_tok);
+            } else if (branch || peers.group_observation != nullptr) {
+              const uint2 folded = mk_narrow_pair(pair, lane);
+              if (lane < kNarrowSlots) {
+                if (branch) {
+                  mk_group_draw<kNarrowSlots>(
+                      folded, lane, step, peers.group_control,
+                      peers.group_observation, draft_out, prev_tok);
+                } else {
+                  const int idx = 1 + step * kNarrowSlots + lane;
+                  peers.group_observation[idx] = folded;
+                }
+              }
             }
           }
         }
@@ -423,18 +551,24 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
             gv = v3r;
             gi = i3r;
           }
-          const int32_t winner = (gi == INT_MAX) ? 0 : gi;
-          draft_out[r * block_size + step] = winner;
-          const int32_t clamped =
-              (winner < 0 || winner >= full_vocab) ? 0 : winner;
-          mk_st_vol_i32(prev_tok + r, clamped);
+          // Warp 1 is the sole writer in branch mode. Row 0 still drains
+          // the original top-1 exchange and supplies the independent shadow.
+          if (!branch) {
+            const int32_t winner = (gi == INT_MAX) ? 0 : gi;
+            draft_out[r * block_size + step] = winner;
+            const int32_t clamped =
+                (winner < 0 || winner >= full_vocab) ? 0 : winner;
+            mk_st_vol_i32(prev_tok + r, clamped);
+          }
         }
         __syncthreads();
         if (tid == 0) {
 #if defined(ONECAT_PROPOSAL_GROUPS)
           if constexpr (R_FIXED == 1) {
             if (step == 4 && peers.group_observation != nullptr) {
-              peers.group_observation[0] = make_uint2(0x57473136u, __ldg(anchor_tokens));
+              peers.group_observation[0] = make_uint2(
+                  wide ? 0x57473139u : (branch ? 0x57473137u : 0x57473136u),
+                  __ldg(anchor_tokens));
             }
           }
 #endif
@@ -463,10 +597,11 @@ __global__ __launch_bounds__(256, 1) void v41_markov_5step_persistent_kernel(
 OnecatStatus launch_markov_persistent(const OnecatSpecMarkovDesc* desc,
                                       OnecatStream stream, MkTop1Peers peers) {
   const int32_t num_seqs = desc->num_seqs;
-  if (peers.has_p2p && peers.rank == 0 && num_seqs == 1 && desc->block_size == 5 &&
+  if (peers.has_p2p && num_seqs == 1 && desc->block_size == 5 &&
       (reinterpret_cast<uintptr_t>(desc->workspace) % alignof(uint2)) == 0) {
 #if defined(ONECAT_PROPOSAL_SHADOW)
-    if (desc->workspace_bytes >= kShadowOffset + kShadowPairs * sizeof(uint2)) {
+    if (peers.rank == 0 &&
+        desc->workspace_bytes >= kShadowOffset + kShadowPairs * sizeof(uint2)) {
       peers.observation = reinterpret_cast<uint2*>(
           static_cast<char*>(desc->workspace) + kShadowOffset);
     }
@@ -474,9 +609,17 @@ OnecatStatus launch_markov_persistent(const OnecatSpecMarkovDesc* desc,
 #if defined(ONECAT_PROPOSAL_GROUPS)
     // The TP4 handle selects the exchange. Like the shadow, only rank zero
     // needs a destination, and a smaller valid state still participates.
-    if (desc->workspace_bytes >= kGroupWorkspaceBytes) {
+    if (peers.rank == 0 && desc->workspace_bytes >= kGroupWorkspaceBytes) {
       peers.group_observation = reinterpret_cast<uint2*>(
           static_cast<char*>(desc->workspace) + kGroupOffset);
+    }
+    const bool wide_capacity = desc->workspace_bytes == kWideBytes;
+    if (desc->tp_size == 4 && desc->local_vocab == kBranchShard &&
+        desc->full_vocab == kBranchVocab &&
+        (wide_capacity || desc->workspace_bytes == kBranchBytes)) {
+      peers.group_control = reinterpret_cast<const uint32_t*>(
+          static_cast<char*>(desc->workspace) + kGroupWorkspaceBytes);
+      peers.group_magic = wide_capacity ? kWideMagic : kBranchMagic;
     }
 #endif
   }

@@ -14,11 +14,39 @@ use super::types::{
 };
 
 const C2_ROW_BYTES: usize = 2 * 512 * size_of::<f32>();
+const FIRST_LONG_OWNER: i32 = 131_072;
 
 /// Only produced by the ordinary graph preflight. No persistent verify flags.
 #[derive(Clone, Copy, Debug)]
 pub struct B1DecodePlan {
     pub(super) owner: bool,
+}
+
+#[cfg(feature = "mla-medium-owner")]
+#[path = "medium_owner.rs"]
+mod medium_owner;
+
+#[derive(Default)]
+pub(super) struct VerifyOwner {
+    long: bool,
+    #[cfg(feature = "mla-medium-owner")]
+    medium: medium_owner::Admission,
+}
+
+impl VerifyOwner {
+    #[cfg(not(feature = "mla-medium-owner"))]
+    pub(super) fn enabled(&self, _: GraphCaptureDims, _: usize) -> bool {
+        self.long
+    }
+
+    #[cfg(feature = "mla-medium-owner")]
+    pub(super) fn enabled(&self, d: GraphCaptureDims, table_stride: usize) -> bool {
+        if d.max_kv_len >= FIRST_LONG_OWNER {
+            self.long
+        } else {
+            self.medium.enabled(d, table_stride)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,19 +64,29 @@ pub(super) fn long_index(
     ratio: i32,
     rows: i32,
     columns: i32,
+    graph_horizon: i32,
 ) -> LongIndex {
     if !bounded_b1 || !matches!(rows, 1 | 5 | 6) {
         return LongIndex::Dense;
     }
-    // Ordinary one-row graphs retain the actual compressed width.
-    // Verify still starts at 131072 for owners and 98304 for consumers.
     let horizon = columns.checked_mul(ratio);
+    let medium = matches!(horizon, Some(32_768 | 65_536 | 67_584 | 98_304));
     let long = matches!(
         horizon,
-        Some(131_072 | 163_840 | 196_608 | 229_376 | 262_144)
-    ) || (rows == 1 && matches!(horizon, Some(32_768 | 65_536 | 67_584 | 98_304)));
+        Some(FIRST_LONG_OWNER | 163_840 | 196_608 | 229_376 | 262_144)
+    ) || (rows == 1 && medium);
+    // A short M5 C2 stripe can be padded to 16384 columns. Only the actual
+    // H=32768 graph, not that padded stripe, is a measured medium tile.
+    let source = if cfg!(feature = "mla-medium-owner")
+        && matches!(rows, 5 | 6)
+        && graph_horizon < FIRST_LONG_OWNER
+    {
+        medium && horizon == Some(graph_horizon)
+    } else {
+        long
+    };
     match (layer, ratio) {
-        (2 | 8 | 14, 2) | (CANDIDATE_SOURCE, 1) if long => LongIndex::Source,
+        (2 | 8 | 14, 2) | (CANDIDATE_SOURCE, 1) if source => LongIndex::Source,
         (24 | 28 | 32 | 36, 1) if long || columns == 98_304 => LongIndex::Consumer,
         _ => LongIndex::Dense,
     }
@@ -64,12 +102,12 @@ fn owner_tiles_ready(
 ) -> bool {
     let mut checked = false;
     for &horizon in horizons {
-        // Long tiers are unpadded and divisible by both source ratios.
+        // Eligible tiers are unpadded and divisible by both source ratios.
         let Some(width) = horizon.checked_div(score.ratio) else {
             return false;
         };
         for &k in rows {
-            if long_index(true, layer, score.ratio, k, width) != LongIndex::Source {
+            if long_index(true, layer, score.ratio, k, width, horizon) != LongIndex::Source {
                 continue;
             }
             score.num_rows = k;
@@ -267,16 +305,33 @@ impl DeepseekV41Rank {
             })
     }
 
-    /// Vote exactly once per stage, even on a local descriptor or native failure.
+    /// Keep the original long vote independent of optional medium checks.
+    /// All votes finish before any graph warmup, including on local failure.
     pub fn configure_owner_verify(
         &mut self,
         comm: Option<&Comm>,
         stream: OnecatStream,
         horizons: &[i32],
-        all: impl FnOnce(bool) -> bool,
+        #[cfg(not(feature = "mla-medium-owner"))] all: impl FnOnce(bool) -> bool,
+        #[cfg(feature = "mla-medium-owner")] all: impl FnMut(bool) -> bool,
     ) -> bool {
-        self.owner_verify = all(self.owner_ready(comm, stream, horizons, &[5, 6]));
-        self.owner_verify
+        let ready = |tiers: &[i32]| self.owner_ready(comm, stream, tiers, &[5, 6]);
+        #[cfg(not(feature = "mla-medium-owner"))]
+        {
+            self.owner_verify.long = all(ready(horizons));
+        }
+        #[cfg(feature = "mla-medium-owner")]
+        {
+            self.owner_verify = VerifyOwner::preflight(horizons, ready, all);
+            if self.rank == 0 {
+                tracing::info!(
+                    stage = self.pp_stage,
+                    horizons = ?self.owner_verify.medium,
+                    "PP medium owner verify admission"
+                );
+            }
+        }
+        self.owner_verify.long
     }
 
     /// Only for PP1 after publish_mla/bind_mla with a local TP4 group. A rank
@@ -596,26 +651,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_verify_only_scores_long_sources_at_the_stage_ratio() {
+    fn long_verify_only_scores_sources_at_the_stage_ratio() {
         use LongIndex::{Consumer, Dense, Source};
         for k in [5, 6] {
             for h in [131_072, 163_840, 196_608, 229_376, 262_144] {
                 for layer in [2, 8, 14] {
-                    assert_eq!(long_index(true, layer, 2, k, h / 2), Source);
-                    assert_eq!(long_index(true, layer, 1, k, h), Dense);
+                    assert_eq!(long_index(true, layer, 2, k, h / 2, h), Source);
+                    assert_eq!(long_index(true, layer, 1, k, h, h), Dense);
                 }
-                assert_eq!(long_index(true, 20, 1, k, h), Source);
+                assert_eq!(long_index(true, 20, 1, k, h, h), Source);
                 for layer in [24, 28, 32, 36] {
-                    assert_eq!(long_index(true, layer, 1, k, h), Consumer);
+                    assert_eq!(long_index(true, layer, 1, k, h, h), Consumer);
                 }
                 for id in [2, 20, 24] {
                     let r = if id == 2 { 2 } else { 1 };
                     for width in [67_584 / r, h / r - 1, h / r + 1, i32::MAX] {
-                        assert_eq!(long_index(true, id, r, k, width), Dense);
+                        assert_eq!(long_index(true, id, r, k, width, h), Dense);
                     }
-                    assert_eq!(long_index(false, id, r, k, h / r), Dense);
+                    assert_eq!(long_index(false, id, r, k, h / r, h), Dense);
                     for other in [2, 4, 7, 10, 12] {
-                        assert_eq!(long_index(true, id, r, other, h / r), Dense);
+                        assert_eq!(long_index(true, id, r, other, h / r, h), Dense);
                     }
                 }
             }
@@ -623,24 +678,35 @@ mod tests {
     }
 
     #[test]
-    fn owner_excluded_from_edge_consumer_tiles() {
-        for layer in 0..40 {
-            for ratio in [1, 2] {
-                for k in [2, 4, 5, 6, 7] {
-                    let w = 98_304 / ratio;
-                    let path =
-                        if matches!(layer, 24 | 28 | 32 | 36) && ratio == 1 && matches!(k, 5 | 6) {
-                            LongIndex::Consumer
-                        } else {
-                            LongIndex::Dense
+    fn medium_verify_does_not_expand_consumers_or_admit_pairs_and_padded_aliases() {
+        use LongIndex::{Consumer, Dense, Source};
+        let enabled = cfg!(feature = "mla-medium-owner");
+        for h in [32_768, 65_536, 67_584, 98_304] {
+            for layer in 0..40 {
+                for r in [1, 2] {
+                    let w = h / r;
+                    for k in [2, 4, 5, 6, 7, 10, 12] {
+                        let expected = match (layer, r, k) {
+                            (24 | 28 | 32 | 36, 1, 5 | 6) if h == 98_304 => Consumer,
+                            (2 | 8 | 14, 2, 5 | 6) | (20, 1, 5 | 6) if enabled => Source,
+                            _ => Dense,
                         };
-                    assert_eq!(long_index(true, layer, ratio, k, w), path);
-                    assert_eq!(long_index(false, layer, ratio, k, w), LongIndex::Dense);
-                    for other in [65_536 / ratio, 67_584 / ratio, w - 1, w + 1] {
-                        assert_eq!(long_index(true, layer, ratio, k, other), LongIndex::Dense);
+                        assert_eq!(long_index(true, layer, r, k, w, h), expected);
+                        assert_eq!(long_index(false, layer, r, k, w, h), Dense);
+                        for other in [w - 1, w + 1] {
+                            assert_eq!(long_index(true, layer, r, k, other, h), Dense);
+                        }
                     }
                 }
             }
+        }
+        for h in [1024, 5120, 8192, 32_767, 32_769] {
+            assert_eq!(long_index(true, 2, 2, 5, 16_384, h), Dense);
+        }
+        // An uncompressed C2 width could otherwise alias a legacy long tier.
+        #[cfg(feature = "mla-medium-owner")]
+        for h in [65_536, 98_304] {
+            assert_eq!(long_index(true, 14, 2, 6, h, h), Dense);
         }
     }
 
@@ -660,15 +726,16 @@ mod tests {
                 seen.push((d.num_rows, d.max_comp_len));
                 Ok(())
             }));
-            assert_eq!(seen.len(), 10);
-            for &h in &horizons[1..] {
+            let first = usize::from(!cfg!(feature = "mla-medium-owner"));
+            assert_eq!(seen.len(), (horizons.len() - first) * 2);
+            for &h in &horizons[first..] {
                 for k in [5, 6] {
                     assert!(seen.contains(&(k, h / ratio)));
                 }
             }
             let verify = &[5, 6];
-            let edge = &horizons[..1];
-            assert!(!owner_tiles_ready(layer, score, edge, verify, |_| Ok(())));
+            let near_ready = owner_tiles_ready(layer, score, &[8192], verify, |_| Ok(()));
+            assert!(!near_ready);
             assert!(!owner_tiles_ready(layer, score, &horizons, verify, |d| {
                 anyhow::ensure!(d.num_rows != 5 || d.max_comp_len != 196_608 / ratio);
                 Ok(())
@@ -700,13 +767,13 @@ mod tests {
             for &h in tiers {
                 let w = h / ratio;
                 let path = if h > 1024 { Source } else { Dense };
-                assert_eq!(long_index(true, id, ratio, 1, w), path);
-                assert_eq!(long_index(false, id, ratio, 1, w), Dense);
-                assert_eq!(long_index(true, id, ratio, 1, w - 1), Dense);
+                assert_eq!(long_index(true, id, ratio, 1, w, h), path);
+                assert_eq!(long_index(false, id, ratio, 1, w, h), Dense);
+                assert_eq!(long_index(true, id, ratio, 1, w - 1, h), Dense);
                 for layer in [24, 28, 32, 36] {
                     let path = if h > 1024 { Consumer } else { Dense };
-                    assert_eq!(long_index(true, layer, 1, 1, h), path);
-                    assert_eq!(long_index(false, layer, 1, 1, h), Dense);
+                    assert_eq!(long_index(true, layer, 1, 1, h, h), path);
+                    assert_eq!(long_index(false, layer, 1, 1, h, h), Dense);
                 }
             }
         }

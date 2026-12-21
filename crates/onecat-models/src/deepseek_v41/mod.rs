@@ -17,6 +17,7 @@
 mod b1_graphs;
 mod dspark;
 mod dspark_load;
+mod dspark_proposal;
 mod engram;
 mod engram_host;
 mod engram_io;
@@ -151,8 +152,9 @@ pub struct DeepseekV41Rank {
     d_kv_copy_src: DeviceBuffer,      // [max_batch * 2] i32
     d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
     verify_save_c2: bool,
-    compact_verify: bool, // TP-wide decision before any graph warmup.
-    owner_verify: bool,   // Independent TP-wide vote for full-history sources.
+    // Independent TP-wide decisions, frozen before graph warmup.
+    compact_verify: bool,
+    owner_verify: verify::VerifyOwner,
     b1_graphs: b1_graphs::Recordings,
     dspark: Option<DsparkDrafter>,
 

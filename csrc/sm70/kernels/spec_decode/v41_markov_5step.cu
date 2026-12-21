@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — L2 Speculative Decoding: Zero-Barrier Split-Step
-// 5-Step Markov Rank-256 Transition + 1-CTA Inline NVLink P2P-LL TP4 Argmax.
+// Rank-256 Markov + NVLink P2P-LL TP4: split steps or persistent proposals.
 // SILICON HYGIENE: Zero libtorch, zero getenv(), lmem == 0, <= 128 regs, AOT sm_70.
 
 #include "comm/comm_internal.hpp"
@@ -22,10 +21,8 @@
 
 namespace {
 
-// The split scan rounds CTA boundaries to even rows and reserves 120 CTA
-// slots, overlapping the proposal packets at 12/13 KiB. Proposal builds
-// retain the original 80-way partition, scratch and grid barrier. Never
-// choose the protocol by local scratch size: TP4 ranks may differ.
+// Split scratch (120 CTAs) overlaps the packets at 12/13 KiB. Proposal builds
+// always use 80 persistent CTAs: local scratch size must not select the protocol.
 #if defined(ONECAT_PROPOSAL_GROUPS) || defined(ONECAT_PROPOSAL_SHADOW) || \
     defined(ONECAT_PROPOSAL_TILE4)
 #define ONECAT_MARKOV_PERSISTENT 1
@@ -33,16 +30,13 @@ constexpr int32_t kMkMaxCtas = 80;
 #else
 constexpr int32_t kMkMaxCtas = 120;
 #endif
-constexpr int32_t kMkMaxR = 16;
-constexpr int32_t kTop1MaxRows = 512;
+constexpr int32_t kMkMaxR = 16, kTop1MaxRows = 512;
 constexpr size_t kTop1SlotStrideU4 = 4u * static_cast<size_t>(kTop1MaxRows);
 constexpr size_t kMkStateMinBytes =
-    (32u + 2u * static_cast<size_t>(kMkMaxR) * static_cast<size_t>(kMkMaxCtas)) *
-    sizeof(uint32_t);
+    (32u + 2u * kMkMaxR * kMkMaxCtas) * sizeof(uint32_t);
 
 struct Tp4Top1BufsPod {
-  int32_t rank;
-  int32_t device_id;
+  int32_t rank, device_id;
   uint4* top1[4];
   uint32_t* top1_seq;
 };
@@ -56,10 +50,11 @@ struct MkTop1Peers {
   uint4* buf_p1;
   uint4* buf_p2;
   uint32_t* seq_ptr;
-  int32_t rank;
-  int32_t has_p2p;
+  int32_t rank, has_p2p;
 #if defined(ONECAT_PROPOSAL_GROUPS)
   uint2* group_observation;
+  const uint32_t* group_control;  // Optional, read-only on every TP4 rank.
+  uint32_t group_magic;           // Expected magic for this exact capacity.
 #endif
 };
 

@@ -189,6 +189,9 @@ pub(super) struct Trial {
     yield_only: bool,
     sparse: bool,
     alternate: bool,
+    // The key belongs to the producing logical row, including a prelaunch.
+    #[cfg(feature = "pp-wide-q")]
+    offer_seed: Option<u64>,
     #[cfg(feature = "pp-q-profile")]
     profile: Option<super::q_profile::Draw>,
     started: Instant,
@@ -229,6 +232,27 @@ impl Trial {
         }
         self.drafts = ids;
         Ok(q)
+    }
+
+    /// Check PP1's actual draw before a live or drained reply can publish its
+    /// drafts. Positive mass alone does not prove that this row drew the ID.
+    #[cfg(feature = "pp-wide-q")]
+    pub(super) fn check_offer(
+        &self,
+        paired: bool,
+        packet: &[u32],
+        accepted: &[i32],
+        drafts: &[i32],
+    ) -> Result<()> {
+        let Some(seed) = self.offer_seed.filter(|_| paired) else {
+            ensure!(packet.is_empty(), "unexpected conditional offer");
+            return Ok(());
+        };
+        let anchor = *accepted
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("missing offer anchor"))?;
+        let tickets = super::sparse_q::branch_tickets(seed);
+        super::sparse_q::check_generation(packet, tickets, anchor, drafts)
     }
 
     pub(super) fn finish(
@@ -325,6 +349,8 @@ impl PpCoordinator {
             yield_only,
             sparse: false,
             alternate: false,
+            #[cfg(feature = "pp-wide-q")]
+            offer_seed: super::group_draft::eligible(step).then(|| step.seeds[0]),
             #[cfg(feature = "pp-q-profile")]
             profile: None,
             verify_k: if yield_only {
@@ -388,6 +414,8 @@ mod tests {
             yield_only: false,
             sparse: false,
             alternate: false,
+            #[cfg(feature = "pp-wide-q")]
+            offer_seed: None,
             #[cfg(feature = "pp-q-profile")]
             profile: None,
             drafts: [7; DSPARK_BLOCK_SIZE],
@@ -560,6 +588,28 @@ mod tests {
         let t = trial(&slot.b1);
         slot.b1.record(&t, true, &[7], 0);
         assert_eq!(slot.b1.next, None);
+    }
+
+    #[cfg(feature = "pp-wide-q")]
+    #[test]
+    fn conditional_offer_must_match_the_producing_trial() -> Result<()> {
+        use crate::pp_worker::sparse_q::test_packet;
+
+        let mut t = trial(&warm());
+        let (p, ids) = test_packet(1234, 42);
+        assert!(t.check_offer(true, &p, &[42], &ids).is_err());
+        t.check_offer(true, &[], &[42], &ids)?;
+        t.offer_seed = Some(1234);
+        t.check_offer(false, &[], &[42], &ids)?;
+        assert!(t.check_offer(false, &p, &[42], &ids).is_err());
+        assert!(t.check_offer(true, &[], &[42], &ids).is_err());
+        assert!(t.check_offer(true, &p, &[42, 43], &ids).is_err());
+        t.check_offer(true, &p, &[17, 42], &ids)?;
+        let (_, other) = test_packet(1237, 42);
+        assert!(t.check_offer(true, &p, &[42], &other).is_err());
+        t.offer_seed = Some(1237);
+        assert!(t.check_offer(true, &p, &[42], &ids).is_err());
+        t.check_offer(true, &p, &[42], &other)
     }
 
     #[test]

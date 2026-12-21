@@ -9,6 +9,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -20,6 +21,11 @@ struct OnecatStreamImpl {
   int32_t device_id = -1;
   bool owned = true;
   bool mla_topk_preallocated = false;
+  // Private stream-local qualification, never shared by device ordinal or
+  // inherited by a recreated stream. Keep the layout identical in all TUs.
+  enum class Wave26 : uint8_t { untested, fallback, ready };
+  std::atomic<Wave26> mhc_wave26{Wave26::untested};
+  std::atomic<bool> mla_hit2_ready{false};
   uint32_t* mla_topk_part_hist = nullptr;
   uint32_t* mla_topk_meta = nullptr;
 };

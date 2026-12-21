@@ -3,6 +3,9 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp16_gemm_common.cuh"
+#ifdef ONECAT_VERIFY_TC
+#include "fp16_dense_tc.h"
+#endif
 
 namespace {
 
@@ -1163,6 +1166,18 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   *handled = false;
+#ifdef ONECAT_VERIFY_TC
+  // Numerical qualification is shape-specific. Keep the original reduction
+  // outside these projections, including the LM head, router and M=1.
+  if ((desc->m == 5 || desc->m == 6) && desc->accumulate_fp32 &&
+      desc->alpha == 1.0f &&
+      ((desc->n == 512 && desc->k == 5120) ||
+       (desc->n == 128 && desc->k == 512 && !desc->out_fp32)) &&
+      fp16_tc_decode_served(desc)) {
+    *handled = true;
+    return launch_fp16_tc_decode(desc, cu_stream);
+  }
+#endif
   // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 4,
   // tiny-N, short-K, or very wide vocab N > 4096). For M in 5..8 with
   // 256 <= N <= 4096 && K >= 1024 (e.g. DeepSeek-V4.1 C2 compressor 512x5120

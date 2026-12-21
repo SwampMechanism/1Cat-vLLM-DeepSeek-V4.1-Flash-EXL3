@@ -47,8 +47,8 @@ __device__ __forceinline__ void consider(float v, int32_t id, float& best,
 // is consumed by that loop and the unchanged CTA reduction.
 __device__ __forceinline__ int32_t scan(
     const uint16_t* head, const __half* logits, const float* emb,
-    int32_t vocab_start, int32_t begin, int32_t end, int warp, int lane,
-    float& best, int32_t& token) {
+    int32_t vocab_start, int32_t begin, int32_t end, int32_t stride,
+    int warp, int lane, float& best, int32_t& token) {
   const int32_t tiles = (end - begin) / 4;
   const int32_t tail = begin + tiles * 4;
   if (warp >= tiles) return tail;
@@ -58,14 +58,16 @@ __device__ __forceinline__ int32_t scan(
   const float4 hi = make_float4(emb[4], emb[5], emb[6], emb[7]);
 #pragma unroll 1
   for (int32_t t = warp; t < tiles; t += 8) {
-    const int32_t row = begin + 4 * t;
-    const int32_t v = row + (lane >> 3);
+    // Only the row addresses change. Each 512-byte row is still loaded
+    // by one entire warp, and the logit and returned ID use the same stride.
+    const int32_t row = begin + 4 * t * stride;
+    const int32_t v = row + (lane >> 3) * stride;
     const uint4* w = reinterpret_cast<const uint4*>(
                          head + static_cast<int64_t>(row) * 256) + lane;
     const uint4 w0 = __ldcs(w);
-    const uint4 w1 = __ldcs(w + 32);
-    const uint4 w2 = __ldcs(w + 64);
-    const uint4 w3 = __ldcs(w + 96);
+    const uint4 w1 = __ldcs(w + 32 * stride);
+    const uint4 w2 = __ldcs(w + 64 * stride);
+    const uint4 w3 = __ldcs(w + 96 * stride);
     const float base = __half2float(__ldg(logits + v));
 
     // XOR 16 selects rows 0/2 and 1/3; XOR 8 selects even/odd. Now each

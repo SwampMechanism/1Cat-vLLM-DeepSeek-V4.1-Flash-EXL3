@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Only an anchor-checked, slot-owned B1 trial may draw an
-//! alternative. Until then the ordinary five argmax IDs are authoritative.
+//! Only an anchor-checked, slot-owned B1 trial can spend an offer.
+//! Conditional drafts are already drawn; only legacy scores need a CPU draw.
 //! The full support travels with the actual verify frame, never in a mutable
 //! GPU cache keyed by a slot that could have been retired or preempted.
 
@@ -9,7 +9,8 @@ use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_ops::{DeviceBuffer, OnecatStream, PinnedBuf, Session};
 
 use super::adaptive_verify::SpecSlotState;
-use super::sparse_q::{self, PACKET, WORDS};
+use super::q_layout::{PACKET, WORDS};
+use super::sparse_q;
 use super::wire::{PpStepWire, PpWireFrame};
 
 const VOCAB: i32 = 129_280;
@@ -95,6 +96,10 @@ pub(super) struct Scratch {
 
 impl Scratch {
     pub(super) fn new(sess: &Session, stream: OnecatStream) -> Result<Self> {
+        ensure!(
+            onecat_models::DeepseekV41Rank::DSPARK_GROUP_PACKET_WORDS == PACKET,
+            "engine and drafter proposal widths differ"
+        );
         Ok(Self {
             packet: PinnedBuf::zeroed(PACKET)?,
             q: sess.alloc_zeroed(WORDS * size_of::<u32>(), stream)?,
@@ -105,6 +110,44 @@ impl Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pp_worker::pipeline_tests::pipeline_b1_tests::sparse_frame;
+
+    #[test]
+    fn drained_and_immediate_offers_replay_once_across_prelaunch() -> Result<()> {
+        let (packet, ids) = sparse_q::test_packet(1234, 42);
+        sparse_q::check_generation(&packet, sparse_q::branch_tickets(1234), 42, &ids)?;
+        let pending = Some((101, 42, ids));
+        let mut s = sparse_frame(1, 102).step;
+        s.input.is_pure_decode = true;
+        s.seeds[0] = 1237;
+        let mut slot = SpecSlotState {
+            owner: Some(23),
+            ..Default::default()
+        };
+        for drained in [false, true] {
+            if drained {
+                slot.save_groups_at(pending, packet.clone());
+                slot.pending_drafts = pending;
+            } else {
+                slot.pending_drafts = pending;
+                slot.save_groups(packet.clone());
+            }
+            slot.prelaunch_seed = Some(s.seeds[0]);
+            let q = slot.draw_groups(&s, VOCAB as usize)?;
+            assert_eq!(q.len(), WORDS);
+            if cfg!(feature = "pp-branch-q") {
+                assert_eq!(q, packet[2..]);
+            }
+            assert_eq!(slot.pending_drafts, pending);
+            assert!(slot.draw_groups(&s, VOCAB as usize)?.is_empty());
+            slot.confirm_prelaunch_seed(&s, 0)?;
+            let mut tokens = Vec::new();
+            slot.append_verify_row(101, 42, 5, &mut tokens, &mut Vec::new())?;
+            sparse_q::validate(&q, &tokens, VOCAB)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn clearing_a_slot_drops_unspent_proposals() {
         let mut slot = SpecSlotState {

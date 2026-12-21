@@ -56,29 +56,6 @@ impl DeepseekV41Rank {
         Ok(true)
     }
 
-    /// Immediately after the B1 replay, before the usual rank-zero draft
-    /// fence. The caller keeps `dst` pinned and alive through that fence.
-    pub fn dspark_read_groups(&self, dst: &mut [u32], stream: OnecatStream) -> Result<bool> {
-        const OFFSET: usize = 13 * 1024;
-        if self.rank != 0
-            || self.tp_size != 4
-            || self.pp_size != 2
-            || !self.is_last_stage()
-            || self.vocab_size != 129_280
-            || self.lm_head.p2p_ll_handle().is_none()
-            || self.dspark_draft_graph_bucket(1) != Some(1)
-            || dst.len() != 162
-        {
-            return Ok(false);
-        }
-        let ws = &self.dspark_ref()?.d_markov_state_ws;
-        if ws.len() < 16 * 1024 {
-            return Ok(false);
-        }
-        ops_mem::memcpy_d2h_slice_async(dst, DevicePtr::from_buf_offset(ws, OFFSET), stream)?;
-        Ok(true)
-    }
-
     /// Configures target aux feature capture for an eager prefill chunk (last <=128 tokens/seq).
     /// Returns `(ctx_slots, ctx_positions)` to pass to `dspark_commit_context_kv` right after forward.
     pub fn dspark_prepare_prefill_aux(
@@ -596,6 +573,9 @@ impl DeepseekV41Rank {
                     workspace: dspark.d_markov_state_ws.as_mut_ptr(),
                     workspace_bytes: dspark.d_markov_state_ws.len(),
                     p2p_ll_handle: p2p_raw,
+                    // The conditional selector also checks the explicit TP
+                    // extent. The LL handle alone only selects the exchange.
+                    tp_size: self.tp_size as i32,
                     num_seqs: b,
                     block_size: DSPARK_BLOCK_SIZE as i32,
                     local_vocab: self.lm_head.vocab_local,
@@ -663,7 +643,7 @@ impl DeepseekV41Rank {
     /// launches the `DSpark5` draft CUDA Graph (or eager fallback), and enqueues rank-0 async D2H
     /// WITHOUT calling `stream_sync` (non-zero ranks return immediately to avoid TP4 wakeup skew).
     #[allow(clippy::too_many_arguments)]
-    pub fn dspark_enqueue_draft_5(
+    pub fn dspark_enqueue_proposal_5(
         &mut self,
         sess: &Session,
         tp_comm: Option<&Comm>,
@@ -672,6 +652,7 @@ impl DeepseekV41Rank {
         state_slots: &[i32],
         stream: OnecatStream,
         ev_meta_done: Option<&Event>,
+        tickets: Option<[u32; 4]>,
     ) -> Result<usize> {
         let actual_b = anchor_tokens.len();
         if actual_b == 0 || self.dspark.is_none() {
@@ -686,6 +667,7 @@ impl DeepseekV41Rank {
         let dummy_slot = self.dummy_state_slot;
         let use_bucket = self.dspark_ref()?.draft_runner.select_bucket(actual_b);
         let run_b = use_bucket.unwrap_or(actual_b);
+        self.stage_markov_tickets(tickets, use_bucket, stream)?;
 
         {
             let dspark = self.dspark_mut()?;

@@ -380,12 +380,14 @@ pub(super) struct DsparkDrafter {
     pub(super) d_draft_query_kv: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5, 512] FP16
     pub(super) d_markov_local_pair: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
-    pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
-    pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    pub(super) d_markov_state_ws: DeviceBuffer, // 16 KiB Markov scratch + optional B1 control area
+    pub(super) d_draft_out: DeviceBuffer,      // [DSPARK_MAX_DRAFT_BATCH * 5] i32
     pub(super) h_ctx_slots: PinnedBuf<i32>,
     pub(super) h_ctx_positions: PinnedBuf<i32>,
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
     pub(super) h_draft_meta: PinnedBuf<i32>,
+    #[cfg(feature = "branch-q")]
+    pub(super) h_branch: PinnedBuf<u32>,
     pub(super) h_draft_out: PinnedBuf<i32>,
     pub(super) draft_runner: BucketedGraphRunner,
     pub(super) ctx_runner: BucketedGraphRunner,

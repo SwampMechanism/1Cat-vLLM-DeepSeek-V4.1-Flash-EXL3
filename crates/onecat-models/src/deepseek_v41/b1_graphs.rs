@@ -13,6 +13,8 @@ pub(super) struct Paths {
     pub reuse11_hit: usize,
     pub grouped13: usize,
     pub direct_push: usize,
+    #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+    pub ll_post_ffn: usize,
 }
 
 #[derive(Default)]
@@ -119,6 +121,8 @@ fn count_confirmed_b1_recordings_only() {
         reuse11_hit: 15,
         grouped13: 20,
         direct_push: 20,
+        #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+        ll_post_ffn: 17,
     };
     log.prepare(d);
     log.observe(d, paths);

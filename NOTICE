@@ -63,7 +63,21 @@ assets/engram-1214/LICENSE for the MIT terms and assets/engram-1214/README.md
 for provenance. Model weights and Engram embedding shards are not included.
 
 ================================================================================
-4. SM70 EXL3 MUL1 routed experts (Apache License, Version 2.0)
+4. SM70 FP16 verification kernels (Apache License, Version 2.0)
+================================================================================
+
+The FP16 local Top-K and tensor-core decode kernels, helpers and tests
+include Apache-2.0 contributions by Peuqui to 1CatAI/1CatRT:
+  FP16 local Top-K, PR #2006, cb5e7ebe807a5aceb450cdce40a0199231ab69a5
+  FP16 decode GEMM, PR #2012, 09325662d3bb64cd10289c58b425ddbd09efa653
+
+This fork modifies masked-row handling and the test cases, and integrates
+these files with its own build options and shape-specific dispatch in
+CMakeLists.txt, rejection_sampler.cu and fp16_hmma_decode.cu under csrc/sm70.
+See LICENSE for the Apache-2.0 terms.
+
+================================================================================
+5. SM70 EXL3 MUL1 routed experts (Apache License, Version 2.0)
 ================================================================================
 
 Copyright contributors to the vLLM project.

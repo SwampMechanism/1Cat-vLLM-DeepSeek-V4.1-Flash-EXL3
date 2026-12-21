@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The single physical target ends here. Both rejection samplers run before
 //! either B1 draft reuses the logits buffer. All ranks follow the same order.
+use super::q_layout::{PACKET, WORDS};
 use super::stage_step_spec::run_verify6_sparse_rejection;
 use super::wire::{PpWireFrame, StageStepReply, pack_verify_accepts};
 use super::{paired_rows, stage_worker::StageSamplerBufs, step_gate::StepGate};
@@ -27,6 +28,7 @@ pub(super) fn run(
         world_size == 4
             && runner.lm_head_is_sharded()
             && vocab_size == 129_280
+            && frame.proposal_q.len() == 2 * WORDS
             && runner.has_dspark(),
         "invalid paired head"
     );
@@ -38,10 +40,9 @@ pub(super) fn run(
     let mut tokens = Vec::with_capacity(2 * k);
     let mut anchors = Vec::with_capacity(2);
     for (i, step) in rows.iter().enumerate() {
-        let q = super::sparse_q::WORDS;
         sb.group_draft
             .q
-            .copy_from_host_slice(&frame.proposal_q[i * q..(i + 1) * q], stream)?;
+            .copy_from_host_slice(&frame.proposal_q[i * WORDS..(i + 1) * WORDS], stream)?;
         let (n, t, _) = run_verify6_sparse_rejection(
             rank,
             world_size,
@@ -71,7 +72,7 @@ pub(super) fn run(
         }
     }
     let mut drafts = Vec::with_capacity(10);
-    let mut groups = Vec::with_capacity(2 * super::sparse_q::PACKET);
+    let mut groups = Vec::with_capacity(2 * PACKET);
     for (i, (at, ap, slots)) in anchors.iter().enumerate() {
         if i == 1 {
             runner.dspark_advance_verify_pair(k, stream)?;
@@ -80,19 +81,19 @@ pub(super) fn run(
         ensure!(n == k, "invalid C4 context rows");
         runner.dspark_launch_staged_ctx_commit(sess, n, stream)?;
         gate.wait()?;
-        let n = runner.dspark_enqueue_draft_5(sess, tp_comm, at, ap, slots, stream, None)?;
+        let tickets = super::sparse_q::branch_tickets(rows[i].seeds[0]);
+        let n = runner
+            .dspark_enqueue_proposal_5(sess, tp_comm, at, ap, slots, stream, None, tickets)?;
         if rank == 0 {
             ensure!(
                 n == 5
                     && runner.dspark_read_groups(sb.group_draft.packet.as_mut_slice(), stream)?,
                 "missing C4 group capture"
             );
-            drafts.extend(runner.dspark_finish_draft_5_rank0(n, stream)?);
+            let drawn = runner.dspark_finish_draft_5_rank0(n, stream)?;
             let packet = sb.group_draft.packet.as_slice();
-            ensure!(
-                packet[0] == 0x5747_3136 && packet[1] as i32 == at[0],
-                "bad C4 Markov anchor"
-            );
+            super::sparse_q::check_generation(packet, tickets, at[0], &drawn)?;
+            drafts.extend(drawn);
             groups.extend_from_slice(packet);
         } else {
             stream_sync(stream)?;

@@ -126,6 +126,15 @@ impl DeepseekV41Rank {
                 true,
                 stream,
             )?;
+            // Keep the per-request HMMA reduction also at the vocabulary projection.
+            #[cfg(feature = "pp-c4-target")]
+            if logits_only
+                && self.verify_save_c2
+                && logit_token_indices.is_none()
+                && super::pair_math::project_head(self, sess, lm_input, logit_rows, stream)?
+            {
+                return Ok(self.lm_head.logits_ptr());
+            }
             // Sparse rejection reads the projected logits, never d_verify_tokens.
             let project = if logits_only {
                 UnifiedLmHead::project_logits_only
@@ -433,6 +442,7 @@ impl DeepseekV41Rank {
                     && self.can_capture_short_decode()),
             "invalid ordinary B1 graph capture"
         );
+        let table_stride = self.step_io.max_blocks_per_seq_cap;
         anyhow::ensure!(
             bounded_decode.is_none()
                 || (!logits_only
@@ -440,18 +450,22 @@ impl DeepseekV41Rank {
                     && !self.verify_save_c2
                     && logit_token_indices.is_none()
                     && (num_seqs, num_tokens, dims.max_q_len) == (1, 1, 1)
-                    && max_blocks_per_seq as usize == self.step_io.max_blocks_per_seq_cap
+                    && max_blocks_per_seq as usize == table_stride
                     && Self::B1_HORIZONS.contains(&max_kv_len)),
             "invalid bounded ordinary B1 graph capture"
         );
         // The new ordinary graphs change the indexer only. In particular,
         // keep normal MoE tuning and produce local argmax as well as logits.
-        let verify_tile = logits_only && self.verify_save_c2 && num_seqs == 1;
+        let verify_tile =
+            logits_only && self.verify_save_c2 && num_seqs == 1 && matches!(num_tokens, 5 | 6);
         let index = IndexPolicy {
             sampled: logits_only,
-            b1: bounded_decode.is_some() || (verify_tile && matches!(num_tokens, 5 | 6)),
+            b1: bounded_decode.is_some() || verify_tile,
             compact: bounded_decode.is_some() || self.compact_verify,
-            owner: bounded_decode.map_or(self.owner_verify, |plan| plan.owner),
+            owner: bounded_decode.map_or_else(
+                || verify_tile && self.owner_verify.enabled(dims, table_stride),
+                |plan| plan.owner,
+            ),
         };
         if self.max_rope_pos == onecat_ops::mla::ONECAT_MLA_ROPE_STEP {
             // Inside capture: replay reads this step's positions, never the
@@ -466,21 +480,22 @@ impl DeepseekV41Rank {
         }
         // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
         let single_stage = self.is_first_stage() && self.is_last_stage();
+        #[cfg(feature = "target12-reuse")]
+        let full_pp = self.pp_external_io && logit_token_indices.is_none() && cancel.is_none();
         let mut attention = AttentionPass {
             comm,
             index,
             #[cfg(feature = "target12-reuse")]
-            reuse: self.reuse.begin(
-                dims,
-                self.verify_save_c2,
-                self.pp_external_io && logit_token_indices.is_none() && cancel.is_none(),
-                stream,
-            ),
+            reuse: self.reuse.begin(dims, self.verify_save_c2, full_pp, stream),
             // The mailbox and output are fixed; only the device generation changes per layer.
             #[cfg(feature = "target12-fused")]
             push: self.target12_push(comm, num_tokens, stream)?,
             paths: Default::default(),
         };
+        #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+        let ll_post_ffn = self
+            .reuse
+            .ll_post_ffn(dims, self.verify_save_c2, full_pp, &attention)?;
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
@@ -661,6 +676,12 @@ impl DeepseekV41Rank {
                 stream,
             )?;
 
+            // Only a local successor without Engram can consume the reduced
+            // value inside mHC. At a boundary, expand needs a materialized sum.
+            let next_attn = self.layers.get(li + 1).filter(|l| l.engram.is_none());
+            #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+            let ll_next = next_attn.filter(|_| ll_post_ffn);
+
             // ---- Routed MoE + async-overlapped FP8 shared expert + FP32 AllReduce ----
             if let Some(t) = &mut timer {
                 t.begin(Component::Moe, stream);
@@ -674,6 +695,8 @@ impl DeepseekV41Rank {
                 num_tokens,
                 hidden_elems,
                 short_decode,
+                #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+                ll_next,
                 stream,
                 timer.as_deref_mut(),
             )?;
@@ -682,23 +705,15 @@ impl DeepseekV41Rank {
             }
 
             // ---- Post-FFN FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
-            let can_fuse_next_attn =
-                li + 1 < self.layers.len() && self.layers[li + 1].engram.is_none();
-            if can_fuse_next_attn {
-                let next_layer = &self.layers[li + 1];
-                self.run_mhc_transition(
-                    DevicePtr::from_buf(&self.d_block_out_fp32),
-                    DevicePtr::from_buf(&self.d_pre_a),
-                    next_layer.attn_norm,
-                    &next_layer.hc_attn,
-                    DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
-                    true,
-                    stream,
-                )?;
-                attn_mhc_precomputed = true;
-            } else {
-                ops_mhc::hc_expand_fp32(
+            attn_mhc_precomputed = next_attn.is_some();
+            match next_attn {
+                // Already transitioned. d_block_out_fp32 is still rank-local.
+                #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
+                Some(_) if ll_next.is_some() => attention.paths.ll_post_ffn += 1,
+                Some(next) => {
+                    ops_mhc::hc_transition_fp32(&self.post_ffn_desc(next, num_tokens), stream)?;
+                }
+                None => ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
                         block_out: self.d_block_out_fp32.as_ptr(),
                         hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
@@ -711,8 +726,7 @@ impl DeepseekV41Rank {
                         ..Default::default()
                     },
                     stream,
-                )?;
-                attn_mhc_precomputed = false;
+                )?,
             }
             pacer.after_layer(li, stream)?;
         }

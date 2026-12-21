@@ -555,7 +555,15 @@ pub(super) fn execute_pp_rank_step(
                 gate.wait()?;
             }
             timing.draft(runner, anc_toks.len(), stream);
-            let out_n = runner.dspark_enqueue_draft_5(
+            #[cfg(feature = "pp-sparse-q")]
+            let tickets = if paired_horizon && super::group_draft::paired(frame) {
+                super::sparse_q::branch_tickets(step.seeds[0])
+            } else {
+                None
+            };
+            #[cfg(not(feature = "pp-sparse-q"))]
+            let tickets = None;
+            let out_n = runner.dspark_enqueue_proposal_5(
                 sess,
                 tp_comm,
                 &anc_toks,
@@ -563,23 +571,27 @@ pub(super) fn execute_pp_rank_step(
                 &anc_slots,
                 stream,
                 Some(&async_state.ev_prep_done),
+                tickets,
             )?;
             timing.mark(Mark::DraftDone, stream);
             if rank == 0 {
                 #[cfg(feature = "pp-sparse-q")]
                 let pending_groups = paired_horizon
                     && super::group_draft::paired(frame)
+                    && (!cfg!(feature = "pp-wide-q") || tickets.is_some())
                     && out_n == 5
                     && runner.lm_head_is_sharded()
                     && runner.dspark_read_groups(sb.group_draft.packet.as_mut_slice(), stream)?;
                 let drafts = runner.dspark_finish_draft_5_rank0(out_n, stream)?;
                 #[cfg(feature = "pp-sparse-q")]
+                anyhow::ensure!(
+                    tickets.is_none() || pending_groups,
+                    "missing conditional draft"
+                );
+                #[cfg(feature = "pp-sparse-q")]
                 if pending_groups {
                     let packet = sb.group_draft.packet.as_slice();
-                    anyhow::ensure!(
-                        packet[0] == 0x5747_3136 && packet[1] as i32 == anc_toks[0],
-                        "missing Markov groups"
-                    );
+                    super::sparse_q::check_generation(packet, tickets, anc_toks[0], &drafts)?;
                     groups = packet.to_vec();
                 }
                 #[cfg(feature = "pp-proposal-shadow")]

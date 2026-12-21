@@ -3,6 +3,7 @@
 //! trial, including its proposal, acceptance, rollback, draft and FIFO reply.
 use super::coordinator::{InFlightMb, PpCoordinator};
 use super::dspark_launch::VerifyWindow;
+use super::q_layout::{PACKET, WORDS};
 use super::wire::{B1_TRIAL_ID, PpWireFrame, StageStepReply, TAG_TOKENS, write_frame};
 use anyhow::{Result, ensure};
 use std::{collections::VecDeque, net::TcpStream, sync::Arc};
@@ -12,8 +13,6 @@ use std::{collections::VecDeque, net::TcpStream, sync::Arc};
 mod tests;
 
 pub(super) const PAIR_ID: u32 = B1_TRIAL_ID | 1;
-const WORDS: usize = 160;
-const PACKET: usize = 162;
 #[cfg(feature = "pp-near-verify")]
 pub(super) const TIERS: [i32; 4] = [512, 1024, 8192, 32768];
 #[cfg(not(feature = "pp-near-verify"))]

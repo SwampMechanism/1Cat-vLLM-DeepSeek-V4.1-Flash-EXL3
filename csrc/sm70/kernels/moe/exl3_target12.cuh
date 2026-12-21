@@ -62,15 +62,39 @@ struct Stage {
   unsigned v[B2 / 2 + 1];
 
   __device__ __forceinline__ void load(const unsigned* strip, const uint4* a, int j, int lane) {
-    VoltaPacket::read<B2>(strip + j * (8 * B2), lane, v);
+    if constexpr (B2 == 6) {
+      // Both K3 consumers load the same three words. Only the circular
+      // predecessor needs a shuffle, deferred until this bank is issued.
+      const unsigned* p = strip + j * 48 + VoltaPacket::group(lane) * 3;
+      v[1] = __ldg(p);
+      v[2] = __ldg(p + 1);
+      v[3] = __ldg(p + 2);
+    } else {
+      VoltaPacket::read<B2>(strip + j * (8 * B2), lane, v);
+    }
     lo = __ldg(a + 2 * j);
     hi = __ldg(a + 2 * j + 1);
   }
   __device__ __forceinline__ void issue(int lane, float (&acc)[8]) {
-    VoltaPacket::exchange<B2>(lane, v);
+    if constexpr (B2 == 6) {
+      v[0] = __shfl_sync(0xffffffffu, v[3], VoltaPacket::previous(lane));
+    } else {
+      VoltaPacket::exchange<B2>(lane, v);
+    }
     short_strip2::consume<B2 / 2>(v, lane, lo, hi, acc);
   }
 };
+
+static_assert([] {
+  for (int lane = 0; lane < 32; ++lane) {
+    const int last = 3 * VoltaPacket::group(VoltaPacket::previous(lane)) + 2;
+    if (last != packet_word(6, lane, 0)) return false;
+    for (int i = 0; i < 3; ++i) {
+      if (3 * VoltaPacket::group(lane) + i != packet_word(6, lane, i + 1)) return false;
+    }
+  }
+  return true;
+}());
 #endif
 
 // M1 and the control paths:
@@ -90,16 +114,18 @@ __device__ __forceinline__ void walk(const unsigned* __restrict__ strip,
   const auto* a = reinterpret_cast<const uint4*>(row);
 #if ONECAT_TARGET12_VERIFY3
   if constexpr (!Single) {
-    // Explicit banks rather than a dynamic array index or a loop-carried
-    // copy of both uint4s. W13 spans 20/40, W2 8/10. Guard even the odd tail.
+    // Full M5/M6 calls only. The host admits complete pairs in both
+    // projections. Keep the last odd issue in the loop, including W13.
     Stage<B2> even, odd;
     even.load(strip, a, 0, lane);
 #pragma unroll 1
     for (int j = 0; j < span; j += 2) {
-      if (j + 1 < span) odd.load(strip, a, j + 1, lane);
+      odd.load(strip, a, 1, lane);
       even.issue(lane, acc);
-      if (j + 2 < span) even.load(strip, a, j + 2, lane);
-      if (j + 1 < span) odd.issue(lane, acc);
+      strip += 2 * step;
+      a += 4;
+      if (j + 2 < span) even.load(strip, a, 0, lane);
+      odd.issue(lane, acc);
     }
     return;
   }

@@ -517,6 +517,8 @@ impl PpCoordinator {
                     vb == 1 && trial.verify_k == mb.verify_k,
                     "invalid queued B1 trial"
                 );
+                #[cfg(feature = "pp-wide-q")]
+                trial.check_offer(_paired, &_groups, &accepted_tokens, &new_drafts)?;
                 if !mb.seqs[0].retired {
                     trial.finish(&mut self.spec_slots, _paired, &accepted_tokens)?;
                 }

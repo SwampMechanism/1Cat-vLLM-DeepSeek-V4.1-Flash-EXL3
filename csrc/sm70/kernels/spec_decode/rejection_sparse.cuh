@@ -3,16 +3,17 @@
 #pragma once
 
 constexpr uint32_t kTickets = 1u << 23;
-constexpr int kProposalRows = 5, kProposalSlots = 16;
+constexpr int kProposalRows = 5;
 
 OnecatStatus validate_sparse_proposal(const OnecatSpecRejectionTopkDesc* desc,
-                                      const uint32_t* proposal_u32) {
+                                      const uint32_t* proposal_u32, bool wide) {
   if (desc == nullptr || desc->num_seqs != 1 || desc->tp_size != 4 ||
       desc->k != kMaxTopK || (desc->verify_k != 5 && desc->verify_k != 6) ||
       desc->draft_col_offset != 1 || desc->draft_row_stride != desc->verify_k ||
       desc->draft_probs != nullptr || desc->out_accepted_logprobs != nullptr) {
     onecat::detail::set_last_error(
-        "onecat_spec_rejection_sample_sparse: unsupported descriptor");
+        wide ? "onecat_spec_rejection_sample_sparse_wide: unsupported descriptor"
+             : "onecat_spec_rejection_sample_sparse: unsupported descriptor");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (proposal_u32 == nullptr || desc->draft_tokens == nullptr ||
@@ -23,12 +24,14 @@ OnecatStatus validate_sparse_proposal(const OnecatSpecRejectionTopkDesc* desc,
       (desc->gathered_packed == nullptr &&
        (desc->gathered_vals == nullptr || desc->gathered_ids == nullptr))) {
     onecat::detail::set_last_error(
-        "onecat_spec_rejection_sample_sparse: null required pointer");
+        wide ? "onecat_spec_rejection_sample_sparse_wide: null required pointer"
+             : "onecat_spec_rejection_sample_sparse: null required pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
   return ONECAT_OK;
 }
 
+template <int kProposalSlots>
 struct SparseVerifyRow {
   float val[128], prob[kMaxTopK], lse, probe;
   int32_t id[128];
@@ -63,8 +66,9 @@ __device__ __forceinline__ uint32_t sparse_cdf_end(float prefix, bool last) {
 
 // Preserve the stock one-hot path's strict float comparison and renormalized
 // y draw, including on delta rows mixed with non-degenerate proposals.
+template <int kProposalSlots>
 __device__ __forceinline__ int32_t sparse_delta(
-    SparseVerifyRow& s, int kept, int32_t draft, float2 u) {
+    SparseVerifyRow<kProposalSlots>& s, int kept, int32_t draft, float2 u) {
   float sum = 0.0f;
   for (int i = 0; i < kept; ++i) {
     if (s.id[i] == draft) {
@@ -79,9 +83,10 @@ __device__ __forceinline__ int32_t sparse_delta(
   return s.id[sample_categorical_t0(s.prob, kept, u.y)];
 }
 
+template <int kProposalSlots>
 __device__ __forceinline__ int32_t sparse_pick(
-    SparseVerifyRow& s, int kept, int32_t draft, uint32_t q_draft,
-    uint64_t seed, uint64_t step, uint32_t row) {
+    SparseVerifyRow<kProposalSlots>& s, int kept, int32_t draft,
+    uint32_t q_draft, uint64_t seed, uint64_t step, uint32_t row) {
   const uint2 words = philox4x32_10_words(seed, step, row, 0u);
   if (draft < 0) {  // unconditional bonus, no proposal row
     return s.id[sample_categorical_t0(s.prob, kept, philox_midpoints(words).x)];
@@ -119,13 +124,17 @@ __device__ __forceinline__ int32_t sparse_pick(
 // One 128-thread merge group per row in a single CTA. All groups execute the
 // same TP4 sort barriers, including the bonus. Even width five carries all
 // five Q rows; check the last row's law but never read a fifth draft then.
+template <int kProposalSlots>
 __global__ __launch_bounds__(768, 1) void spec_rejection_sample_sparse_kernel(
     OnecatSpecRejectionTopkDesc a, const uint32_t* proposal) {
-  __shared__ SparseVerifyRow rows[6];
+  static_assert(kProposalSlots == 16 || kProposalSlots == 32);
+  // One warp covers the whole support, including cross-half duplicates.
+  constexpr uint32_t kSlotMask = kProposalSlots == 32 ? 0xffffffffu : 0xffffu;
+  __shared__ SparseVerifyRow<kProposalSlots> rows[6];
   const int row = threadIdx.x / 128;
   const int tid = threadIdx.x % 128;
   const bool bonus = row == a.verify_k - 1;
-  SparseVerifyRow& s = rows[row];
+  auto& s = rows[row];
   bool bad = false;
   if (threadIdx.x == 0) {
     bad = __ldg(a.temperatures) != 1.0f || __ldg(a.top_ks) != kMaxTopK ||
@@ -135,7 +144,7 @@ __global__ __launch_bounds__(768, 1) void spec_rejection_sample_sparse_kernel(
     const uint32_t* slot = proposal + 2 * (row * kProposalSlots + tid);
     const uint32_t mass = __ldg(slot + 1);
     const uint32_t id = mass ? __ldg(slot) : UINT32_MAX;
-    const uint32_t same = __match_any_sync(0xffffu, id);
+    const uint32_t same = __match_any_sync(kSlotMask, id);
     bad |= mass != 0 && (id > INT32_MAX || __popc(same) != 1);
     s.q_id[tid] = id;
     s.q_mass[tid] = mass;
@@ -220,4 +229,26 @@ __global__ __launch_bounds__(768, 1) void spec_rejection_sample_sparse_kernel(
     }
     a.out_accepted_counts[0] = count;
   }
+}
+
+template <int kProposalSlots>
+OnecatStatus launch_sparse_proposal(const OnecatSpecRejectionTopkDesc* desc,
+                                    const uint32_t* proposal_u32,
+                                    OnecatStream stream) {
+  constexpr bool wide = kProposalSlots == 32;
+  const auto status = validate_sparse_proposal(desc, proposal_u32, wide);
+  if (status != ONECAT_OK) return status;
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, wide ? "onecat_spec_rejection_sample_sparse_wide(dev)"
+                            : "onecat_spec_rejection_sample_sparse(dev)");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  spec_rejection_sample_sparse_kernel<kProposalSlots>
+      <<<1, 128 * desc->verify_k, 0, cu_stream>>>(*desc, proposal_u32);
+  return onecat::detail::check_cuda(
+      cudaGetLastError(), wide ? "onecat_spec_rejection_sample_sparse_wide"
+                               : "onecat_spec_rejection_sample_sparse");
 }

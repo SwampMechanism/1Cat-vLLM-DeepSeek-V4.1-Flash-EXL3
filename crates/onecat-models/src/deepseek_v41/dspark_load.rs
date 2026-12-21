@@ -238,7 +238,8 @@ impl DeepseekV41Rank {
         let d_draft_query_kv = sess.alloc_zeroed(max_dt * 512 * 2, stream)?;
         let d_markov_local_pair = sess.alloc_zeroed(max_db * 2 * 4, stream)?;
         let d_markov_gather_pair = sess.alloc_zeroed(self.tp_size * max_db * 2 * 4, stream)?;
-        let d_markov_state_ws = sess.alloc_zeroed(16 * 1024, stream)?;
+        let d_markov_state_ws =
+            sess.alloc_zeroed(super::dspark_proposal::WORKSPACE_BYTES, stream)?;
         let d_draft_out = sess.alloc_zeroed(max_dt * 4, stream)?;
         let draft_runner = BucketedGraphRunner::new(
             sess,
@@ -317,6 +318,8 @@ impl DeepseekV41Rank {
             h_ctx_slots: PinnedBuf::filled(aux_capacity, -1)?,
             h_ctx_positions: PinnedBuf::filled(aux_capacity, 0)?,
             h_draft_meta,
+            #[cfg(feature = "branch-q")]
+            h_branch: PinnedBuf::zeroed(super::dspark_proposal::CONTROL_WORDS)?,
             h_draft_out: PinnedBuf::filled(max_dt, 0)?,
             draft_runner,
             ctx_runner,
