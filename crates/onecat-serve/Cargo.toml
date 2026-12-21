@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Isolated operator only. Direct never shares across accepted TCP connections.
+warm-token-cache = []
+warm-token-direct = ["warm-token-cache"]
+warm-token-private = []
+warm-token-shadow = []
+warm-token-timing = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

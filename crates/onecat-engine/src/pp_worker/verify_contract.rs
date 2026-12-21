@@ -91,6 +91,16 @@ impl SpecSlotState {
             .pending_drafts
             .take_if(|(p, t, _)| (*p, *t) == (pos, tok))
             .ok_or_else(|| anyhow::anyhow!("missing or stale PP verify proposals"))?;
+        // Record the actual verify inputs, after sparse/group re-sampling.
+        #[cfg(feature = "pp-tail-shadow")]
+        {
+            self.issued_tail = Some(super::tail_receipt::Issued {
+                pos,
+                tok,
+                k,
+                drafts,
+            });
+        }
         ids.push(tok);
         ids.extend_from_slice(&drafts[..k - 1]);
         positions.extend(pos..end);

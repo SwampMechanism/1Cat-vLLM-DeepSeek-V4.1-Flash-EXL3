@@ -56,7 +56,9 @@ impl Admission {
         geometry.u8(u8::from(partition.ep)
             | (u8::from(warp) << 1)
             | (u8::from(packed) << 2)
-            | (u8::from(wide) << 3));
+            | (u8::from(wide) << 3)
+            // Every reader must drain its own TP group on a private ring hand-off.
+            | (u8::from(cfg!(feature = "pp-tail-reuse")) << 4));
         for hash in partition.widths_fnv64 {
             geometry.u64(hash);
         }
@@ -104,7 +106,7 @@ impl Admission {
         if !self.devices.is_empty() {
             ensure!(
                 peer.take(self.geometry.len())? == self.geometry,
-                "EXL3 ABI, partition, payload, placement, reader, precision schedule or proposal width differs"
+                "EXL3 ABI, partition, payload, placement, reader, precision schedule, proposal width or tail mode differs"
             );
             ensure!(
                 peer.take(self.scheduling.len())? == self.scheduling,

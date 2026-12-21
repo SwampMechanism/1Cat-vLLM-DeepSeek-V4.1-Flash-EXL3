@@ -58,6 +58,8 @@ pub(super) fn execute_pp_rank_step(
         async_state.prep_pending = false;
     }
 
+    #[cfg(feature = "pp-tail-reuse")]
+    super::tail_receipt::acquire_window(frame, gate, stream)?;
     // 0. Apply any piggybacked Distributed RadixCache deltas (zero extra RTT) & post-verify commits!
     if rank == 0 && !frame.prefix_deltas.is_empty() {
         async_state

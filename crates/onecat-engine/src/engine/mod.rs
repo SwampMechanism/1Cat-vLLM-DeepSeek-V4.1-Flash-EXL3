@@ -447,6 +447,15 @@ impl OnecatEngine {
         })
     }
 
+    /// Read-only startup qualification of the actual prompt encoder, not a reopened path.
+    #[doc(hidden)]
+    pub fn loaded_hf_tokenizer(&self) -> Option<&tokenizers::Tokenizer> {
+        match self.tokenizer.as_ref() {
+            OnecatTokenizer::HuggingFace(hf) => Some(hf.as_ref()),
+            OnecatTokenizer::Tekken(_) => None,
+        }
+    }
+
     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
         let ids = self.tokenizer.encode_prompt(text)?;
         Ok(ids.into_iter().map(|id| id as i32).collect())

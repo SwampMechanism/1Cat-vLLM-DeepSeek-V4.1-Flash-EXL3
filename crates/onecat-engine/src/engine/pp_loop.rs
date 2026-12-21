@@ -38,6 +38,8 @@ pub(super) fn pp_coordinator_loop(
 
     loop {
         while let Some(cmd) = take_control_cmd(&shared) {
+            #[cfg(feature = "pp-tail-shadow")]
+            scheduler.discard_private_tail();
             handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
         }
         {
@@ -295,6 +297,8 @@ pub(super) fn pp_coordinator_loop(
         }
 
         let (wire, allow_dspark) = make_wire(&scheduled);
+        #[cfg(feature = "pp-tail-shadow")]
+        let solo_issue = pp_coord.begin_tail_issue(&scheduled);
         let t_step = Instant::now();
         let PpStepResult {
             accepted_per_seq,
@@ -316,6 +320,15 @@ pub(super) fn pp_coordinator_loop(
 
         let is_dspark_round = draft_widths.iter().any(|&width| width > 0);
         let has_multi_token = is_dspark_round || accepted_per_seq.iter().any(|v| v.len() > 1);
+        #[cfg(feature = "pp-tail-shadow")]
+        if scheduled.input.is_pure_decode {
+            let receipt = if solo_issue {
+                pp_coord.tail_receipt(&scheduled, &draft_widths, &accepted_per_seq)
+            } else {
+                None
+            };
+            scheduler.record_private_verify(&scheduled, &accepted_per_seq, receipt);
+        }
         let commit_stats = if scheduled.input.is_pure_decode && has_multi_token {
             let cs = scheduler.commit_pp_spec_step_with_widths(
                 &scheduled,

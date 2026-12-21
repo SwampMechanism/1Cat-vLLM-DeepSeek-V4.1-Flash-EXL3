@@ -8,6 +8,14 @@ use onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
 
 use super::{ActiveSequence, ContinuousScheduler, ScheduledStep, vision_prefix};
 
+#[cfg(feature = "pp-restore-pipe")]
+#[path = "pp_restore.rs"]
+mod pp_restore;
+
+#[cfg(all(test, feature = "pp-restore-pipe"))]
+#[path = "pp_restore_tests.rs"]
+mod pp_restore_tests;
+
 impl ContinuousScheduler {
     /// Only cross a periodic save if publishing it cannot replace a single page
     /// in the successor's block table. Use raw Radix LPM, not the shorter joint
@@ -90,6 +98,10 @@ impl ContinuousScheduler {
         };
         let owner = self.running.iter().position(|s| s.req.id == meta.seq_id)?;
         let seq = &self.running[owner];
+        #[cfg(feature = "pp-restore-pipe")]
+        if Self::pp_restore_head(seq, current) {
+            return self.pp_restore_successor(current).map(|n| (owner, n));
+        }
         if !seq.is_prefilling()
             || self.pp_prompt_frame_limit() == 1
             || self.running.iter().any(|s| {
@@ -278,6 +290,10 @@ impl ContinuousScheduler {
         else {
             anyhow::bail!("PP lookahead lost the reservation owner");
         };
+        #[cfg(feature = "pp-restore-pipe")]
+        if Self::pp_restore_head(seq, current) {
+            return self.ack_pp_restore(current, next);
+        }
         let end = seq.prompt_processed + prev.chunk_tokens;
         ensure!(
             prev.seq_id == seq.req.id

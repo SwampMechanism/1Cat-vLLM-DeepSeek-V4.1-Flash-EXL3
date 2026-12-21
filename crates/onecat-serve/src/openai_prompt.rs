@@ -261,6 +261,8 @@ pub(crate) struct ChatPromptInput {
 pub(crate) struct PreparedChatPrompt {
     pub tmpl_msgs: Vec<TemplateMessage>,
     pub rendered: RenderedPrompt,
+    #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+    pub render_time: std::time::Duration,
     pub constraint: Option<StructuredConstraint>,
     pub tool_constraint: Option<StructuredConstraint>,
     pub tools: Option<Vec<Value>>,
@@ -314,6 +316,8 @@ pub(crate) fn prepare_chat_prompt(
         input.reasoning_effort.as_deref(),
         input.chat_template_kwargs.as_ref(),
     );
+    #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+    let render_start = cfg!(feature = "warm-token-timing").then(Instant::now);
     let rendered = chat_renderer.render(
         &tmpl_msgs,
         &RenderOptions {
@@ -324,6 +328,8 @@ pub(crate) fn prepare_chat_prompt(
             extra_kwargs: input.chat_template_kwargs.as_ref(),
         },
     );
+    #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+    let render_time = render_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     let ReasoningParse {
         parse_reasoning,
         implicit_thinking,
@@ -348,6 +354,8 @@ pub(crate) fn prepare_chat_prompt(
     Ok(PreparedChatPrompt {
         tmpl_msgs,
         rendered,
+        #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+        render_time,
         constraint,
         tool_constraint,
         tools: input.tools,
@@ -370,6 +378,10 @@ pub(super) async fn encode_chat_prompt(
     tmpl_msgs: &[TemplateMessage],
     rendered: &RenderedPrompt,
     request_bounds: vision_input::VisionPixelBounds,
+    #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))] context: Option<(
+        std::time::Duration,
+        Option<crate::warm_token_cache::Peer>,
+    )>,
 ) -> Result<EncodedChatPrompt, String> {
     if vision_input::has_media(tmpl_msgs) {
         let t_media = Instant::now();
@@ -394,10 +406,16 @@ pub(super) async fn encode_chat_prompt(
         })
     } else {
         let t_tok = Instant::now();
-        let prompt_tokens = state
-            .engine
-            .encode(&rendered.text)
-            .map_err(|e| e.to_string())?;
+        #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+        let encoded = match (&state.warm_tokens, context) {
+            (Some(experiment), Some((render, socket))) if rendered.image_count == 0 => {
+                experiment.encode(&state.engine, &rendered.text, render, socket)
+            }
+            _ => state.engine.encode(&rendered.text),
+        };
+        #[cfg(not(any(feature = "warm-token-cache", feature = "warm-token-timing")))]
+        let encoded = state.engine.encode(&rendered.text);
+        let prompt_tokens = encoded.map_err(|e| e.to_string())?;
         span.record_tokenize(t_tok.elapsed());
         Ok(EncodedChatPrompt {
             prompt_tokens,
@@ -458,6 +476,8 @@ pub async fn tokenize_handler(
                 &prepared.tmpl_msgs,
                 &prepared.rendered,
                 prepared.request_bounds,
+                #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+                None,
             )
             .await
             {

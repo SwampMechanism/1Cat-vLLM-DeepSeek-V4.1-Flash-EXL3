@@ -25,7 +25,7 @@ The starting point was a V2 checkout with a DeepSeek runner but **no routed EXL3
 | Pack and admission | `crates/onecat-weights/src/pack_dsv41_exl3/` streams ordered expert banks and handles uneven TP shards. `onecat-plan/src/exl3*.rs` and `onecat-engine/src/packed_{plan,dspark}.rs` check rank geometry, layout and arena sizes, including a separate TP4 draft arena on the final stage. The measured run reused prepared packs, not a fresh conversion. |
 | Expert execution | `csrc/sm70/kernels/moe/{moe_exl3.cu,exl3_*.cuh}` and Rust sys/ops bindings decode MUL1 strips into Volta MMA operands. Review H128 transforms, scratch, route grouping, FP32 accumulation and ordered reduction separately from the shared expert path. See [NOTICE](../NOTICE) for philbert440 and ExLlamaV3 attribution. |
 | Long context | `onecat-models/src/deepseek_v41/{engram*,kv,mla,verify}.rs`, `onecat-plan/src/exl3_kv.rs` and the scheduler maintain a local window, paged latent/index history, Engram state and prefix checkpoints. Verify page staging, partial acceptance and rollback together. A repeated prompt alone does not guarantee the same prefill splits. |
-| Selection | For sampled B1 verify tiles (K5/K6), graph limits of 65,536, 67,584 and 98,304–262,144 in steps of 32,768 can use FP32 split-row radix selection on C2 source layers 2/8/14 and C1 layer 20. From 98,304, 4 consumers can evaluate the L20 candidate list. From 131,072, eligible TP4 sources score on history owners, exchange and remap the stripes. Source and consumer eligibility are separate. Shorter or ineligible tiles retain their reference paths. Do not switch collective paths after a per-rank launch error. |
+| Selection | For sampled B1 verify tiles (K5/K6), graph limits of 65,536, 67,584 and 98,304–262,144 in steps of 32,768 can use FP32 split-row radix selection on C2 source layers 2/8/14 and C1 layer 20. From 98,304, 4 consumers can evaluate the L20 candidate list. From 131,072, eligible TP4 sources score on history owners, exchange and remap the stripes. With `mla-medium-owner`, [startup preflight](../crates/onecat-models/src/deepseek_v41/medium_owner.rs) can also admit graph horizons 32,768, 65,536, 67,584 and 98,304 for K5/K6. Source and consumer eligibility are separate. Shorter or ineligible tiles retain their reference paths. Do not switch collective paths after a per-rank launch error. |
 | Scheduling and delivery | `onecat-engine/src/pp_worker/` handles prefill handoff, sparse proposals, verification and correction, paired graph limits, active slot resets and frame encoding. K5/K6 include the anchor: 4 or 5 proposals, not guaranteed output. The model still has an ordinary decode path. Server rolling wall rates, the last completed step and per-response decode are distinct. |
 
 ### Markov synchronization limitation
@@ -34,7 +34,9 @@ The ungrouped default build uses the split scan and reduction from upstream [#18
 
 ## Rebuild the measured profile
 
-Use **ABI 20316** for G3 with [S10, S11 and C16](1214-short-paths.md), including [Vision](1214-vision.md). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
+The current **ABI 20316** profile adds conditional Q32 verification and restored-prefix prefill to G3 with [S10, S11 and C16](1214-short-paths.md) and [Vision](1214-vision.md). For the earlier G3 + S10/S11/C16 build, use [its source and recipe together](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/blob/11f8a99ba13d0d1260e432f4143599cd71b3dcd0/docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
+
+**Private client only:** the final `feat+=` line enables a CPU cache for a single trusted client connecting directly over HTTP/1.1. Omit that entire line for a shared server or a proxy. `warm-token-private` asserts isolation; it does not enforce it. Direct mode can qualify without an API key, and the server cannot detect all connection pooling.
 
 From the repository root, set `OUT` to a new absolute path **outside the checkout**. Populate the Cargo cache once if needed. The subsequent build runs offline. Use the feature and CMake flags below, not a default release.
 
@@ -61,13 +63,19 @@ feat+=,onecat-engine/pp-near-verify,onecat-engine/pp-mixed-pair,onecat-engine/pp
 feat+=,onecat-engine/pp-mixed-bridge,onecat-engine/pp-fast-sample,onecat-engine/pp-local-b1
 feat+=,onecat-models/target12-fused,onecat-engine/pp-target12-owner,onecat-models/engram-b1-prep
 feat+=,onecat-models/target12-reuse,onecat-models/chain13
+feat+=,onecat-engine/pp-wide-q,onecat-models/ll-post-ffn,onecat-models/mla-medium-owner
+feat+=,onecat-engine/pp-restore-pipe
+# Dedicated direct client only. Omit the next line for shared or proxied service.
+feat+=,onecat-serve/warm-token-direct,onecat-serve/warm-token-private,onecat-serve/warm-token-timing
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DONECAT_TARGET_FAST=ON -DONECAT_GRAPH_TIMERS=ON -DONECAT_PROPOSAL_SHADOW=ON \
   -DONECAT_PROPOSAL_TILE4=ON -DONECAT_RADIX_FAST=ON -DONECAT_PROPOSAL_GROUPS=ON \
   -DONECAT_TEST_MLA_COMPACT_TP4=ON \
   -DONECAT_TARGET12_FP8=ON -DONECAT_TARGET12_EXL3=ON \
-  -DONECAT_TARGET12_VERIFY2=ON -DONECAT_TARGET12_VERIFY3=ON
+  -DONECAT_TARGET12_VERIFY2=ON -DONECAT_TARGET12_VERIFY3=ON \
+  -DONECAT_VERIFY_TC=OFF -DONECAT_VERIFY_TOPK=ON \
+  -DONECAT_MHC_WAVE26=ON -DONECAT_MLA_HIT2=ON
 cmake --build "$OUT/build" -j 3 --target 1cat_sm70
 common=(--manifest-path crates/Cargo.toml --workspace --locked --offline)
 cargo build "${common[@]}" --release --features "$feat"
@@ -77,7 +85,13 @@ cli=$OUT/target/release/onecat
 ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram1214"
 ```
 
-`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. `pp-mixed-bridge`, `pp-fast-sample` and `pp-local-b1` enable an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. The last two `feat` lines and four `ONECAT_TARGET12_*` options add the [short target paths](1214-short-paths.md#activation). Native graph timer support stays on; the Cargo features `pp-graph-profile`, `pp-q-profile` and `pp-c1-timing` are off. These are Cargo features, **not** additional `serve` flags. Keep `ONECAT_PROPOSAL_GROUPS=ON` for the two independent draft packets. Neither the default build nor `--all-features` matches this profile: the latter also selects the experimental warp reader. Reuse existing compatible packs.
+`pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. `pp-mixed-bridge`, `pp-fast-sample` and `pp-local-b1` enable an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. `target12-fused`, `pp-target12-owner`, `engram-b1-prep`, `target12-reuse`, `chain13` and the four `ONECAT_TARGET12_*` options enable the [short target paths](1214-short-paths.md#activation).
+
+- **DSpark5:** `pp-wide-q` conditions each subsequent proposal on the sampled token. Q32 uses 8 ID stripes per TP rank, not global top-32. It changes neither sampling `top_k=64` nor attention `index_topk=512`. Keep `ONECAT_PROPOSAL_GROUPS=ON` and use matching Rust and native builds on both stages. Old proposal layouts are incompatible. Paired verification keeps the two FP16 output projections separate to preserve single-request accumulation order.
+- **Prefill:** `pp-restore-pipe` allows one eligible successor chunk after a restored prefix. It does not enable live decode-tail reuse. Leave `pp-tail-shadow` and `pp-tail-reuse` off.
+- **Tokenization:** the [direct cache](../crates/onecat-serve/src/warm_token_cache.rs) is independent of KV reuse. Look for `qualified=true direct=true shadow=false` in `DS41 text boundary qualification`. One router slot holds rendered text and IDs (up to 2,000,000 bytes and 262,144 IDs; 120-second expiry). A hit requires the same accepted TCP connection and an exact qualified text prefix. Reconnecting misses. HTTP/2 and detected proxy headers bypass reuse.
+
+These are build options, **not** additional `serve` flags. Native graph timers and proposal shadow support are compiled in; Rust `pp-graph-profile`, `pp-q-profile`, `pp-c1-timing` and `warm-token-shadow` are off. Neither the default build nor `--all-features` matches this profile. Reuse existing compatible packs.
 
 **For deployment, continue to [prepare the inputs](1214-inputs.md#external-inputs).** A regular workspace build does not create the offline example automatically.
 
@@ -113,16 +127,20 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$cli" doctor --json
   export CUDA_VISIBLE_DEVICES=0
   ./bench_target12_fp8 --check
   ./test_mla_reuse
+  ./test_local_topk_ties
+  ./test_mhc_wave26
   ./test_radix_b1 --parallel
   ./test_mxfp4_order
   ./test_sparse_q; ./test_exl3; ./test_graph_timers; ./test_radix_b1; ./test_markov_tile4; ./test_mla_layout
   for mask in 0,1,2,3 4,5,6,7; do
     export CUDA_VISIBLE_DEVICES=$mask
     ./test_markov_groups
-    cargo test --manifest-path "$OLDPWD/crates/Cargo.toml" --locked --offline -p onecat-models \
-      --features target12-fused,chain13,engram-b1-prep,mla-compact-prefill,mla-parallel-verify \
-      --lib target12_tp4_parity -- --ignored --nocapture --test-threads=1
-    for mode in --tp4-index --tp4 --tp4-verify --tp4-owner; do ./test_mla_tp4 "$mode"; done
+    for test in target12_tp4_parity ll_post_ffn_tp4_parity; do
+      cargo test --manifest-path "$OLDPWD/crates/Cargo.toml" --locked --offline -p onecat-models \
+        --features target12-fused,chain13,engram-b1-prep,mla-compact-prefill,mla-parallel-verify,ll-post-ffn,mla-medium-owner \
+        --lib "$test" -- --ignored --nocapture --test-threads=1
+    done
+    for mode in --tp4-index --tp4 --tp4-verify --tp4-owner --tp4-medium; do ./test_mla_tp4 "$mode"; done
   done
   ./test_mla_tp4 --tp4-compact
   ctest --test-dir . -j1 --timeout 150 --output-on-failure

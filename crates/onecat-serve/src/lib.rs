@@ -37,6 +37,8 @@ mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
 pub mod vision_input;
+#[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+mod warm_token_cache;
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,6 +110,8 @@ pub struct ServeState {
     eos_token_ids: Vec<u32>,
     grammar_factory: Arc<OnceLock<CachedGrammarFactory>>,
     qwen4_tool_factory: Arc<OnceLock<CachedGrammarFactory>>,
+    #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+    warm_tokens: Option<Arc<warm_token_cache::Experiment>>,
 }
 
 /// Backwards-compatible alias for `ServeState`.
@@ -202,6 +206,8 @@ impl ServeState {
             eos_token_ids,
             grammar_factory: Arc::new(OnceLock::new()),
             qwen4_tool_factory: Arc::new(OnceLock::new()),
+            #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+            warm_tokens: None,
         }
     }
 
@@ -282,6 +288,10 @@ impl ServeState {
 }
 
 pub fn build_router_from_state(state: ServeState) -> Router {
+    // Bind only inside this router. Ops auth is unchanged. The dedicated direct
+    // experiment additionally requires a live server-created connection scope.
+    #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+    let state = warm_token_cache::attach(state);
     let ops = Arc::clone(&state.ops);
     let router = Router::new()
         .route("/health", get(health_handler))
@@ -387,6 +397,8 @@ async fn serve_listener(listener: TcpListener, app: Router, ops: Arc<OpsState>) 
     // Capture the cause before Axum drops its router (and the last strong engine
     // reference). Probing the weak handle after a normal SIGTERM would look fatal.
     let (failed, mut failure) = tokio::sync::oneshot::channel();
+    #[cfg(feature = "warm-token-direct")]
+    let app = app.into_make_service_with_connect_info::<warm_token_cache::Peer>();
     axum::serve(listener, app)
         // SSE writes are small; don't hold the next token behind a delayed
         // ACK for the previous burst. This does not change event framing.
@@ -581,6 +593,11 @@ async fn metrics_handler(State(state): State<ServeState>) -> Response {
         Some(moe),
         &state.served_name,
     );
+    #[cfg(feature = "warm-token-timing")]
+    let body = match &state.warm_tokens {
+        Some(experiment) => experiment.append_metrics(body),
+        None => body,
+    };
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

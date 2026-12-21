@@ -383,6 +383,8 @@ impl PagedKvPool {
         self.seqs.insert(
             seq_id,
             SequenceKvState {
+                #[cfg(feature = "private-tail")]
+                private_tail: false,
                 block_table,
                 committed_len: cached_tokens,
                 hashed_blocks: matched_blocks,

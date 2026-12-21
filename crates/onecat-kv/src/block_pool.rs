@@ -6,6 +6,10 @@ use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Result, bail};
 
+#[cfg(feature = "private-tail")]
+#[path = "private_tail.rs"]
+mod private_tail;
+
 use crate::hicache::{HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache};
 use crate::prefix_state::HybridStateKind;
 use crate::unified_radix::{
@@ -21,6 +25,8 @@ pub(crate) struct PhysicalBlock {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SequenceKvState {
+    #[cfg(feature = "private-tail")]
+    pub(crate) private_tail: bool,
     pub(crate) block_table: Vec<i32>,
     /// Number of tokens already written into physical KV slots.
     pub(crate) committed_len: usize,
@@ -392,6 +398,8 @@ impl PagedKvPool {
         self.seqs.insert(
             seq_id,
             SequenceKvState {
+                #[cfg(feature = "private-tail")]
+                private_tail: false,
                 block_table,
                 committed_len: cached_tokens,
                 hashed_blocks: matched_blocks,
@@ -712,6 +720,12 @@ impl PagedKvPool {
         new_keys: &[u64],
         new_phys_blocks: &[i32],
     ) {
+        // A decode-origin suffix never enters the public trie, even if a
+        // future caller asks to commit beyond its original prompt anchor.
+        #[cfg(feature = "private-tail")]
+        if self.has_private_tail(seq_id) {
+            return;
+        }
         let (end_node, adopted, canonical) =
             self.radix
                 .insert_from_canonical(radix_leaf, new_keys, new_phys_blocks, true);

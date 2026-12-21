@@ -2,6 +2,7 @@
 //! PP2, one ordinary physical prompt block per stage. No speculative cache
 //! publication: read ACK(n) after submitting n+1, before reserving n+2.
 
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,8 @@ use tracing::info;
 
 use super::coordinator::PpCoordinator;
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame,
-    write_frame,
+    PpStepWire, PpWireFrame, REPLY_STATUS_ERR, REPLY_STATUS_OK, STEP_MODE_STANDARD, StageStepReply,
+    TAG_STEP, TAG_TOKENS, read_frame, write_frame,
 };
 use crate::scheduler::{ContinuousScheduler, ScheduledStep, StepCommitStats};
 use crate::tokenizer::TokenizerDecode;
@@ -36,7 +37,7 @@ impl PromptBridge<'_> {
         // PP0 has submitted the verify. Its ring transfer can run while PP1
         // processes the previous prompt. PP0 now starts the next full frame.
         let next_end = co.submit_prompt(self.second, wire)?;
-        let waited = co.prompt_ack(self.first_end)?;
+        let waited = co.prompt_ack(self.first_end, false)?;
         self.receipt = Some((next_end, waited, Instant::now()));
         Ok(())
     }
@@ -62,6 +63,33 @@ fn rolling_input(step: &PpStepWire) -> bool {
         && x.logit_token_indices.is_empty()
         && x.max_kv_len >= x.num_tokens
         && x.seq_lens == [x.max_kv_len]
+}
+
+// A framing error is fatal: never drain a claimed length or retry this FIFO.
+fn read_restore_ack(peer: &mut impl Read, expected: u32) -> Result<()> {
+    let mut header = [0; 5];
+    peer.read_exact(&mut header)?;
+    let [tag, len @ ..] = header;
+    ensure!(tag == TAG_TOKENS, "unexpected PP prefill tag {tag}");
+    let len = u32::from_le_bytes(len);
+    // Empty Standard: status, end, zero tokens. Empty logprobs add no bytes.
+    let mut ack = [0; 9];
+    ensure!(
+        len == ack.len() as u32,
+        "invalid PP restore ACK length {len}"
+    );
+    peer.read_exact(&mut ack)?;
+    // Reject ERR outright, even when its variable-length body happens to fit.
+    ensure!(ack[0] != REPLY_STATUS_ERR, "PP1 restore prefill failed");
+    ensure!(
+        ack[0] == REPLY_STATUS_OK && ack[5..] == [0; 4],
+        "malformed PP restore ACK"
+    );
+    ensure!(
+        ack[1..5] == expected.to_le_bytes(),
+        "PP restore ACK expected end={expected}"
+    );
+    Ok(())
 }
 
 fn check_ack(tag: u8, bytes: &[u8], expected: u32) -> Result<()> {
@@ -114,11 +142,15 @@ impl PpCoordinator {
         self.stage0_pool.submit_local_step(frame)
     }
 
-    fn prompt_ack(&mut self, expected: u32) -> Result<Duration> {
+    fn prompt_ack(&mut self, expected: u32, restore_pipe: bool) -> Result<Duration> {
         let start = Instant::now();
         let peer = self.peer_streams.first_mut().context("missing PP1")?;
-        let (tag, reply) = read_frame(peer).context("receiving PP1 prefill ACK")?;
-        check_ack(tag, &reply, expected)?;
+        if restore_pipe {
+            read_restore_ack(peer, expected).context("receiving PP1 restore ACK")?;
+        } else {
+            let (tag, reply) = read_frame(peer).context("receiving PP1 prefill ACK")?;
+            check_ack(tag, &reply, expected)?;
+        }
         Ok(start.elapsed())
     }
 
@@ -174,6 +206,9 @@ impl PpCoordinator {
         // Stop earlier for admission, cancellation or a checkpoint hazard.
         let frame_limit = scheduler.pp_prompt_frame_limit();
         let mixed = frame_limit == 2;
+        // Keep the same strict ACK contract through the successor's drain.
+        let restore_pipe =
+            cfg!(feature = "pp-restore-pipe") && !current.restore_gdn_copies.is_empty();
         let started = Instant::now();
         let mut last = started;
         let mut expected = self.submit_prompt(&current, wire(&current))?;
@@ -241,7 +276,7 @@ impl PpCoordinator {
                 None
             };
             if decoded.is_none() {
-                ack_wait += self.prompt_ack(expected)?.as_secs_f64();
+                ack_wait += self.prompt_ack(expected, restore_pipe)?.as_secs_f64();
             }
             let n = if let Some((next, _)) = &pending {
                 scheduler.ack_pp_predecessor(&current, next)?
@@ -315,6 +350,58 @@ impl PpCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "pp-restore-pipe")]
+    fn restore_frame(end: u32) -> Vec<u8> {
+        let reply = StageStepReply::Standard {
+            tokens: Vec::new(),
+            logprobs: Vec::new(),
+        }
+        .encode_tagged(end);
+        let mut frame = vec![TAG_TOKENS];
+        frame.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&reply);
+        frame
+    }
+
+    #[cfg(feature = "pp-restore-pipe")]
+    #[test]
+    fn restore_ack_rejects_bad_headers_without_reading_payload() {
+        let mut frame = restore_frame(1280);
+        for (tag, len) in [
+            (TAG_STEP, 9),
+            (TAG_TOKENS, 0),
+            (TAG_TOKENS, 8),
+            (TAG_TOKENS, 10),
+            (TAG_TOKENS, u32::MAX),
+        ] {
+            frame[0] = tag;
+            frame[1..5].copy_from_slice(&len.to_le_bytes());
+            let mut input = frame.as_slice();
+            assert!(read_restore_ack(&mut input, 1280).is_err());
+            assert_eq!(input, &frame[5..]);
+        }
+    }
+
+    #[cfg(feature = "pp-restore-pipe")]
+    #[test]
+    fn restore_ack_consumes_exactly_one_empty_standard_reply() {
+        let mut frame = restore_frame(1280);
+        let pair = [frame.clone(), restore_frame(2304)].concat();
+        let mut input = pair.as_slice();
+        read_restore_ack(&mut input, 1280).unwrap();
+        read_restore_ack(&mut input, 2304).unwrap();
+        assert!(input.is_empty());
+        assert!(read_restore_ack(&mut frame.as_slice(), 1296).is_err());
+        for n in 0..frame.len() {
+            assert!(read_restore_ack(&mut &frame[..n], 1280).is_err());
+        }
+        frame[5] = REPLY_STATUS_ERR;
+        assert!(read_restore_ack(&mut frame.as_slice(), 1280).is_err());
+        frame[5] = REPLY_STATUS_OK;
+        frame[10..].fill(0xff);
+        assert!(read_restore_ack(&mut frame.as_slice(), 1280).is_err());
+    }
 
     #[test]
     fn only_the_expected_prompt_ack_retires_pages() {

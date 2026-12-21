@@ -267,6 +267,8 @@ pub(super) struct PrefetchedVerifyResult {
 #[derive(Debug, Default, Clone)]
 pub(super) struct SpecSlotState {
     pub(super) owner: Option<u64>,
+    #[cfg(feature = "pp-tail-shadow")]
+    pub(super) issued_tail: Option<super::tail_receipt::Issued>,
     #[cfg(feature = "pp-adaptive-b1")]
     pub(super) b1: super::adaptive_b1::Window,
     #[cfg(feature = "pp-sparse-q")]
@@ -331,6 +333,10 @@ impl SpecSlotState {
             self.groups = None;
         }
         self.pending_drafts = None;
+        #[cfg(feature = "pp-tail-shadow")]
+        {
+            self.issued_tail = None;
+        }
         self.staged_blocks.clear();
         self.prefetched_result = None;
         self.prelaunch_seed = None;

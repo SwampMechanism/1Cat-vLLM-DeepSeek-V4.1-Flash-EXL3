@@ -43,6 +43,8 @@ mod stage_worker;
 mod stage_worker_init;
 mod step_gate;
 mod stream_prefill;
+#[cfg(feature = "pp-tail-shadow")]
+mod tail_receipt;
 mod verify_contract;
 mod wire;
 mod wire_codec;

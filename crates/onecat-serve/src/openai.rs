@@ -48,9 +48,15 @@ pub use self::openai_prompt::tokenize_handler;
 pub use crate::openai_stream::ChatSseDriver;
 pub use crate::openai_types::*;
 
+#[cfg(feature = "warm-token-direct")]
+pub use crate::warm_token_cache::Peer;
+
 pub async fn chat_completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    #[cfg(feature = "warm-token-direct")] peer: Option<Extension<axum::extract::ConnectInfo<Peer>>>,
+    #[cfg(feature = "warm-token-direct")] headers: axum::http::HeaderMap,
+    #[cfg(feature = "warm-token-direct")] version: axum::http::Version,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -117,6 +123,8 @@ pub async fn chat_completions_handler(
     let PreparedChatPrompt {
         tmpl_msgs,
         rendered,
+        #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+        render_time,
         constraint,
         tool_constraint,
         tools,
@@ -130,12 +138,33 @@ pub async fn chat_completions_handler(
     } = prepared;
     let tools_slice = tools.as_deref();
 
+    #[cfg(feature = "warm-token-direct")]
+    let socket = Peer::direct(
+        peer.map(|Extension(axum::extract::ConnectInfo(p))| p),
+        &headers,
+        version,
+    );
+    #[cfg(all(
+        not(feature = "warm-token-direct"),
+        any(feature = "warm-token-cache", feature = "warm-token-timing")
+    ))]
+    let socket = None;
     let EncodedChatPrompt {
         prompt_tokens,
         vision_images,
         mrope_positions,
         mrope_position_delta,
-    } = match encode_chat_prompt(&state, &span, &tmpl_msgs, &rendered, request_bounds).await {
+    } = match encode_chat_prompt(
+        &state,
+        &span,
+        &tmpl_msgs,
+        &rendered,
+        request_bounds,
+        #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+        lora_adapter.is_none().then_some((render_time, socket)),
+    )
+    .await
+    {
         Ok(e) => e,
         Err(err) => return bad_request(guard, err),
     };

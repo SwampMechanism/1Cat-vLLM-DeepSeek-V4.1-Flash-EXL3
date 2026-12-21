@@ -401,6 +401,18 @@ impl HybridPrefixCache {
         }
     }
 
+    /// A private checkpoint destination is in this bank, neither free nor published.
+    pub fn is_gdn_slot_reserved(&self, slot: i32) -> bool {
+        self.gdn_slot_start >= 0
+            && slot >= self.gdn_slot_start
+            && ((slot - self.gdn_slot_start) as usize) < self.gdn_slot_capacity
+            && !self.free_gdn_slots.contains(&slot)
+            && !self
+                .entries
+                .values()
+                .any(|e| e.state == HybridStateKind::GdnSlot(slot))
+    }
+
     /// Returns an unused reservation, never a published snapshot. A late abort
     /// must not put a restore source back on the free list.
     pub fn recycle_gdn_slot(&mut self, slot: i32) {

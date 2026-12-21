@@ -220,6 +220,23 @@ pub(super) fn build_pp_scheduler(
             .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
             .with_sparse_checkpoint_policy(policy);
     }
+    #[cfg(feature = "pp-tail-shadow")]
+    if pd_role == PdRole::Colocated
+        && plan.exl3_partition.as_ref().is_some_and(|p| !p.ep)
+        && plan.kv_codec == onecat_plan::KvCodecKind::Fp16
+        && plan.pp_size == 2
+        && plan.tp_size == 4
+        && plan.dcp_size == 1
+        && plan.block_size == 16
+        && plan.prefill_chunk == 1024
+        && plan.max_context == 262_144
+        && plan.mtp_steps == 5
+        && plan.spec_dynamic
+        && plan.enable_prefix_cache
+        && num_prefix_slots > 0
+    {
+        scheduler.enable_private_observation();
+    }
     scheduler.with_scheduler_policy_config(&plan.scheduler)
 }
 

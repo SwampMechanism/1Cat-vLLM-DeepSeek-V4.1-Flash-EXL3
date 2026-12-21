@@ -1200,6 +1200,12 @@ impl ContinuousScheduler {
         if end_len == 0 || !end_len.is_multiple_of(bs) || self.hybrid_cache.is_none() {
             return;
         }
+        // A continuation owns its decode-origin pages privately. Keep the usual
+        // replay cuts, but never publish a checkpoint for this page table.
+        #[cfg(feature = "pp-tail-reuse")]
+        if self.kv_pool.has_private_tail(self.running[seq_idx].req.id) {
+            return;
+        }
         if self.running[seq_idx]
             .checkpoint_targets
             .binary_search(&end_len)

@@ -42,6 +42,10 @@ pp-c4-target = ["pp-isolated-rows", "onecat-models/pp-c4-target"]
 # Independent, default-off 1214 release experiments.
 pp-fair-turns = ["pp-isolated-rows"]
 pp-cold-pipe = ["pp-isolated-rows", "pp-prefill-handoff"]
+# Independent opt-ins. The tail experiments are for a dedicated single-principal worker only.
+pp-restore-pipe = ["pp-cold-pipe"]
+pp-tail-shadow = ["pp-isolated-rows"]
+pp-tail-reuse = ["pp-tail-shadow", "onecat-kv/private-tail"]
 pp-mixed-pair = ["pp-cold-pipe", "pp-fair-turns"]
 # One independent sampled verify between the two existing prompt frames.
 pp-mixed-bridge = ["pp-mixed-pair"]

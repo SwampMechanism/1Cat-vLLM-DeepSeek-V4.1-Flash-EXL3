@@ -406,6 +406,15 @@ impl ContinuousScheduler {
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
+                #[cfg(feature = "pp-tail-reuse")]
+                if self.owns_private_tail(fid, seq.gdn_slot) {
+                    // Exactly one completed request can park its table + active ring.
+                    // All draft state still retires in the ordinary coordinator loop.
+                    self.release_mtp_slot(seq.mtp_slot);
+                    self.adaptive_spec.remove_seq(fid);
+                    self.promote_prefix_leader_followers(fid);
+                    continue;
+                }
                 self.release_gdn_slot(seq.gdn_slot);
                 self.release_mtp_slot(seq.mtp_slot);
             } else {
@@ -752,6 +761,8 @@ impl ContinuousScheduler {
             }
 
             if finished {
+                #[cfg(feature = "pp-tail-shadow")]
+                self.observe_finished_tail(idx, emitted);
                 super::vision_prefix::commit_decode_kv_prefix(
                     &mut self.kv_pool,
                     self.hybrid_cache.is_some(),

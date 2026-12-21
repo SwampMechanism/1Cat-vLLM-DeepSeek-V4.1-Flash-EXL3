@@ -12,6 +12,8 @@ mod loop_guard;
 mod pd_handoff;
 mod policy;
 mod pp_lookahead;
+#[cfg(feature = "pp-tail-shadow")]
+mod pp_tail;
 mod pp_turns;
 pub(crate) mod prefix;
 mod spec_cost;
@@ -266,6 +268,8 @@ pub struct ContinuousScheduler {
     /// Active MLA rings and prefix snapshots have separate slot namespaces.
     pub(super) pp_mla_windows: bool,
     pp_turn: pp_turns::DecodeTurn,
+    #[cfg(feature = "pp-tail-shadow")]
+    tail: pp_tail::Continuation,
     /// Next isolated prefill turn; never reorder `running` (also used by decode and preemption).
     pp_prefill_cursor: usize,
     pub(super) eos_token_ids: Vec<i32>,
@@ -341,6 +345,8 @@ impl ContinuousScheduler {
             prefix_replay_tokens: 1,
             pp_mla_windows: false,
             pp_turn: pp_turns::DecodeTurn::default(),
+            #[cfg(feature = "pp-tail-shadow")]
+            tail: pp_tail::Continuation::default(),
             pp_prefill_cursor: 0,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
@@ -969,6 +975,8 @@ impl ContinuousScheduler {
     /// Aborts and clears every in-flight (`running`, `waiting`, and Prefill Lane) request when
     /// the coordinator exits abnormally or shuts down, releasing all KV/GDN/MTP slots.
     pub fn abort_all_requests(&mut self) -> usize {
+        #[cfg(feature = "pp-tail-shadow")]
+        self.discard_private_tail();
         if self.has_active_lane_jobs() {
             self.disable_prefill_lane_and_requeue("coordinator exiting");
         }
@@ -1108,6 +1116,8 @@ impl ContinuousScheduler {
         }
 
         // 2. SGLang LPM / FCFS admission with AdmissionWatermark and anti-starvation aging.
+        #[cfg(feature = "pp-tail-shadow")]
+        self.expire_private_tail();
         let mut admitted_any = false;
         while self.running.len() + self.lane_active_jobs() < self.max_concurrency
             && !self.free_gdn_slots.is_empty()
@@ -1143,11 +1153,21 @@ impl ContinuousScheduler {
 
             let req = entry.req;
             let seq_id = req.id;
-            let plan = match self.register_admitted_prefix(
-                seq_id,
-                &req.prompt_tokens,
-                &req.vision_images,
-                req.lora_hash(),
+            #[cfg(feature = "pp-tail-shadow")]
+            let continuation =
+                self.take_private_tail(&req, !entry.preempted_generated_tokens.is_empty());
+            #[cfg(not(feature = "pp-tail-shadow"))]
+            let continuation: Option<prefix::AdmittedPrefixPlan> = None;
+            let plan = match continuation.map_or_else(
+                || {
+                    self.register_admitted_prefix(
+                        seq_id,
+                        &req.prompt_tokens,
+                        &req.vision_images,
+                        req.lora_hash(),
+                    )
+                },
+                Ok,
             ) {
                 Ok(res) => res,
                 Err(e) => {
@@ -1198,6 +1218,12 @@ impl ContinuousScheduler {
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
+            #[cfg(feature = "pp-tail-shadow")]
+            self.begin_private_candidate(
+                &req,
+                gdn_slot,
+                !entry.preempted_generated_tokens.is_empty(),
+            );
             self.running.push(ActiveSequence {
                 req,
                 gdn_slot,
