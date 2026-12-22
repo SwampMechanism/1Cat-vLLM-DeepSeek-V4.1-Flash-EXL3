@@ -25,7 +25,8 @@ extern "C" {
 // 20314: 1CatRT 2.0.0 plus PP2 MLA history/window, EXL3 and sparse proposals.
 // 20315: upstream 20303 descriptors and APIs (including Mistral) plus PP2 extensions.
 // 20316: coordinated weight replication and grouped proposal capability query.
-#define ONECAT_ABI_VERSION 20316u
+// 20317: combined router and local EXL3 projection (no POD changes).
+#define ONECAT_ABI_VERSION 20317u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,

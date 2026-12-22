@@ -496,6 +496,8 @@ impl DeepseekV41Rank {
         let ll_post_ffn = self
             .reuse
             .ll_post_ffn(dims, self.verify_save_c2, full_pp, &attention)?;
+        #[cfg(feature = "exl3-flow-zip")]
+        let flow = self.flow_frame(attention.reuse.as_ref());
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
@@ -695,6 +697,8 @@ impl DeepseekV41Rank {
                 num_tokens,
                 hidden_elems,
                 short_decode,
+                #[cfg(feature = "exl3-flow-zip")]
+                flow.then_some(&mut attention.paths.flow),
                 #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
                 ll_next,
                 stream,

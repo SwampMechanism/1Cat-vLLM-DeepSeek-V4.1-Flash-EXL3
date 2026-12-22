@@ -1,6 +1,6 @@
 # 1CatRT 2.0.0 Release Notes
 
-> This page describes the upstream release only. For DeepSeek 1214 use the [fork build instructions](docs/deepseek-v41-1214-sm70.md) and ABI 20316 pair, not these stock binaries.
+> This page describes the upstream release only. For DeepSeek 1214 use the [fork build instructions](docs/deepseek-v41-1214-sm70.md) and ABI 20317 pair, not these stock binaries.
 
 **1CatRT 2.0.0** (formerly 1Cat-vLLM V2) is the first official release of the pure-Rust 2024 + zero-PyTorch ahead-of-time (AOT) CUDA 12.8 inference engine engineered specifically for **NVIDIA Tesla V100 (SM70)**. It pairs a single native executable (`onecat`) with a precompiled SM70 kernel library (`lib1cat_sm70.so`, C ABI `20302`) — eliminating Python runtime startup overhead, PyTorch/libtorch bloat, and runtime Triton/NVCC JIT compilation.
 

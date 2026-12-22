@@ -34,7 +34,7 @@ The ungrouped default build uses the split scan and reduction from upstream [#18
 
 ## Rebuild the measured profile
 
-The current **ABI 20316** profile adds conditional Q32 verification and restored-prefix prefill to G3 with [S10, S11 and C16](1214-short-paths.md) and [Vision](1214-vision.md). For the earlier G3 + S10/S11/C16 build, use [its source and recipe together](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/blob/11f8a99ba13d0d1260e432f4143599cd71b3dcd0/docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20316. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
+The current **ABI 20317** profile combines two-wave expert execution and exact candidate selection with conditional Q32 verification and restored-prefix prefill on G3 with [S10, S11 and C16](1214-short-paths.md) and [Vision](1214-vision.md). For the earlier G3 + S10/S11/C16 build, use [its source and recipe together](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/blob/11f8a99ba13d0d1260e432f4143599cd71b3dcd0/docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20317. Do not mix this profile with an ABI 20316 library. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
 
 **Private client only:** the final `feat+=` line enables a CPU cache for a single trusted client connecting directly over HTTP/1.1. Omit that entire line for a shared server or a proxy. `warm-token-private` asserts isolation; it does not enforce it. Direct mode can qualify without an API key, and the server cannot detect all connection pooling.
 
@@ -65,6 +65,7 @@ feat+=,onecat-models/target12-fused,onecat-engine/pp-target12-owner,onecat-model
 feat+=,onecat-models/target12-reuse,onecat-models/chain13
 feat+=,onecat-engine/pp-wide-q,onecat-models/ll-post-ffn,onecat-models/mla-medium-owner
 feat+=,onecat-engine/pp-restore-pipe
+feat+=,onecat-models/exl3-flow-zip
 # Dedicated direct client only. Omit the next line for shared or proxied service.
 feat+=,onecat-serve/warm-token-direct,onecat-serve/warm-token-private,onecat-serve/warm-token-timing
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -75,7 +76,8 @@ cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DONECAT_TARGET12_FP8=ON -DONECAT_TARGET12_EXL3=ON \
   -DONECAT_TARGET12_VERIFY2=ON -DONECAT_TARGET12_VERIFY3=ON \
   -DONECAT_VERIFY_TC=OFF -DONECAT_VERIFY_TOPK=ON \
-  -DONECAT_MHC_WAVE26=ON -DONECAT_MLA_HIT2=ON
+  -DONECAT_MHC_WAVE26=ON -DONECAT_MLA_HIT2=ON \
+  -DONECAT_EXL3_FLOW_ZIP=ON -DONECAT_ORDINAL_VERIFY=ON -DONECAT_ORBIT_SELECT=ON
 cmake --build "$OUT/build" -j 3 --target 1cat_sm70
 common=(--manifest-path crates/Cargo.toml --workspace --locked --offline)
 cargo build "${common[@]}" --release --features "$feat"
@@ -87,6 +89,8 @@ ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram12
 
 `pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. `pp-mixed-bridge`, `pp-fast-sample` and `pp-local-b1` enable an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. `target12-fused`, `pp-target12-owner`, `engram-b1-prep`, `target12-reuse`, `chain13` and the four `ONECAT_TARGET12_*` options enable the [short target paths](1214-short-paths.md#activation).
 
+- **Routed experts:** `exl3-flow-zip` and `ONECAT_EXL3_FLOW_ZIP` enable the [two-wave route](../csrc/sm70/kernels/moe/moe_exl3.cu) on eligible text-only B1 verify graphs (5 or 6 rows). Look for `EXL3 route preflight` with all four votes per stage and `EXL3 route recordings` with 10 narrow and 10 wide layers per rank for each width. Ordinary one-row decode, eager forwards and the draft model keep their original routes. [Buffer and event rules](../csrc/sm70/include/onecat/ops_moe.h) apply to direct callers; only an unsupported route may be retried with separate operations.
+- **Long verify:** `ONECAT_ORDINAL_VERIFY` addresses compact candidate scores by ordinal. `ONECAT_ORBIT_SELECT` uses [exact threshold selection](../csrc/sm70/kernels/attention/mla_indexer_orbit.cuh) with deterministic tie handling. These options affect eligible late consumers of the layer-20 candidate list, not the sampler or KV format.
 - **DSpark5:** `pp-wide-q` conditions each subsequent proposal on the sampled token. Q32 uses 8 ID stripes per TP rank, not global top-32. It changes neither sampling `top_k=64` nor attention `index_topk=512`. Keep `ONECAT_PROPOSAL_GROUPS=ON` and use matching Rust and native builds on both stages. Old proposal layouts are incompatible. Paired verification keeps the two FP16 output projections separate to preserve single-request accumulation order.
 - **Prefill:** `pp-restore-pipe` allows one eligible successor chunk after a restored prefix. It does not enable live decode-tail reuse. Leave `pp-tail-shadow` and `pp-tail-reuse` off.
 - **Tokenization:** the [direct cache](../crates/onecat-serve/src/warm_token_cache.rs) is independent of KV reuse. Look for `qualified=true direct=true shadow=false` in `DS41 text boundary qualification`. One router slot holds rendered text and IDs (up to 2,000,000 bytes and 262,144 IDs; 120-second expiry). A hit requires the same accepted TCP connection and an exact qualified text prefix. Reconnecting misses. HTTP/2 and detected proxy headers bypass reuse.
@@ -117,7 +121,7 @@ cmake --build "$OUT/build" -j 3 --target test_mla_tp4 test_markov_groups bench_t
 )
 ```
 
-On a **reserved, idle** 8× V100 system only, confirm mapping, topology and library resolution before device tests. Adapt both masks to actual NVLink groups. Inspect `doctor --json` for `healthy=true`, 8 GPUs and ABI 20316. The CTest invocation below is for the second group, not 2 runs of the suite.
+On a **reserved, idle** 8× V100 system only, confirm mapping, topology and library resolution before device tests. Adapt both masks to actual NVLink groups. Inspect `doctor --json` for `healthy=true`, 8 GPUs and ABI 20317. The CTest invocation below is for the second group, not 2 runs of the suite.
 
 ```bash
 unset NVIDIA_VISIBLE_DEVICES
@@ -135,9 +139,10 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$cli" doctor --json
   for mask in 0,1,2,3 4,5,6,7; do
     export CUDA_VISIBLE_DEVICES=$mask
     ./test_markov_groups
+    ./test_exl3_flow
     for test in target12_tp4_parity ll_post_ffn_tp4_parity; do
       cargo test --manifest-path "$OLDPWD/crates/Cargo.toml" --locked --offline -p onecat-models \
-        --features target12-fused,chain13,engram-b1-prep,mla-compact-prefill,mla-parallel-verify,ll-post-ffn,mla-medium-owner \
+        --features target12-fused,chain13,engram-b1-prep,mla-compact-prefill,mla-parallel-verify,ll-post-ffn,mla-medium-owner,exl3-flow-zip \
         --lib "$test" -- --ignored --nocapture --test-threads=1
     done
     for mode in --tp4-index --tp4 --tp4-verify --tp4-owner --tp4-medium; do ./test_mla_tp4 "$mode"; done

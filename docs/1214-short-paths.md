@@ -69,7 +69,7 @@ END {
 
 ## Activation
 
-Start with the [complete build profile](deepseek-v41-1214-sm70.md#rebuild-the-measured-profile) on both stages. No new `serve` switch, pack format or quantization step is needed. Use the matching CLI and native library: the new entry points use existing ABI 20316 descriptors, but an older 20316 library does not implement those entry points. The control for this experiment was the G3 build at `40c2255` with its original flags, not the default build of this checkout.
+Start with the [complete build profile](deepseek-v41-1214-sm70.md#rebuild-the-measured-profile) on both stages. No new `serve` switch, pack format or quantization step is needed. Use a matching CLI and native library (currently ABI 20317). S10/S11/C16 originally used ABI 20316 descriptors; that library does not provide the combined text router and routed projection entry point. The control for this experiment was the G3 build at `40c2255` with its original flags, not the default build of this checkout.
 
 | Path | Selection | Work saved |
 | --- | --- | --- |

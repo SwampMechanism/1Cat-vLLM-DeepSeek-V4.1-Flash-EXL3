@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20316;
+pub const ONECAT_ABI_VERSION: u32 = 20317;
 pub const ONECAT_MLA_ROPE_STEP: i32 = -1;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
@@ -7684,6 +7684,14 @@ unsafe extern "C" {
     pub fn onecat_moe_exl3_forward_fp32(
         desc: *const OnecatMoeExl3ForwardDesc,
         stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_route_fp32(
+        router: *const OnecatMoeRouterSqrtSpDesc,
+        desc: *const OnecatMoeExl3ForwardDesc,
+        stream: OnecatStream,
+        tail: OnecatStream,
+        fork: OnecatEvent,
+        done: OnecatEvent,
     ) -> OnecatStatus;
     pub fn onecat_moe_router_topk_sqrtsoftplus_fp32(
         desc: *const OnecatMoeRouterSqrtSpDesc,

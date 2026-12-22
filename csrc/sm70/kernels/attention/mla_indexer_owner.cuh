@@ -20,10 +20,11 @@ static_assert(kOwnerPacketArea <= onecat::comm::kStageSlotBytes);
 static_assert(6 * 262144 * sizeof(float) <= onecat::comm::kStageSlotBytes);
 
 // A packet is [all Q rows][all weight rows], with no conversion or padding.
-__global__ __launch_bounds__(kOwnerThreads, 4) void mla_owner_pack_kernel(
-    const __grid_constant__ OnecatMlaIndexPartialDesc d, uint2* packet) {
+__device__ __forceinline__ void owner_pack_row(
+    const OnecatMlaIndexPartialDesc& d, uint2* packet, bool multi_seq) {
   const int row = blockIdx.x, t = threadIdx.x;
-  const bool live = __ldg(d.token_to_seq + row) == 0 && __ldg(d.positions + row) >= d.ratio - 1;
+  const int seq = __ldg(d.token_to_seq + row);
+  const bool live = (multi_seq ? seq >= 0 : seq == 0) && __ldg(d.positions + row) >= d.ratio - 1;
   const int i = row * kOwnerThreads + t;
   packet[i] = live ? __ldg(static_cast<const uint2*>(d.q_idx_fp16) + i) : make_uint2(0, 0);
   if (t < 8) {
@@ -31,6 +32,11 @@ __global__ __launch_bounds__(kOwnerThreads, 4) void mla_owner_pack_kernel(
     const int j = row * 8 + t;
     weights[j] = live ? __ldg(d.q_weights_fp32 + j) : 0.f;
   }
+}
+
+__global__ __launch_bounds__(kOwnerThreads, 4) void mla_owner_pack_kernel(
+    const __grid_constant__ OnecatMlaIndexPartialDesc d, uint2* packet) {
+  owner_pack_row(d, packet, false);
 }
 
 // Match release ll_ar_sum4<false> and p2p_allreduce_rs_ag_fp32_kernel:
@@ -55,8 +61,10 @@ __global__ __launch_bounds__(kOwnerThreads, 4) void mla_owner_remap_kernel(
 }
 
 // Lengths are bounded by the shape gate and positive int32 page counts.
-// Check the entire supplied scratch span, including any unused capacity.
-bool owner_buffers_ok(const OnecatMlaIndexPartialDesc& d, void* scratch, size_t bytes) {
+// Check both writable spans in full. For ordinal verify these are the dense
+// scores (including internal scratch) and the separate selector output.
+bool owner_buffers_ok(const OnecatMlaIndexPartialDesc& d, void* scratch, size_t bytes,
+                      const int32_t* candidates = nullptr) {
   static_assert(sizeof(size_t) == 8);
   const size_t rows = d.num_rows, out_bytes = rows * d.max_comp_len * sizeof(float);
   const auto tmp = uintptr_t(scratch), out = uintptr_t(d.out_scores);
@@ -72,6 +80,7 @@ bool owner_buffers_ok(const OnecatMlaIndexPartialDesc& d, void* scratch, size_t 
     if (!input_ok(d.history.peers[r], cache_bytes)) return false;
   }
   return !(uintptr_t(d.q_idx_fp16) & 7u) &&
+         (!candidates || input_ok(uintptr_t(candidates), rows * kCandidateBlocks * sizeof(int32_t))) &&
          input_ok(uintptr_t(d.q_idx_fp16), rows * kVerifyQRowBytes) &&
          input_ok(uintptr_t(d.q_weights_fp32), rows * 8 * sizeof(float)) &&
          input_ok(uintptr_t(d.token_to_seq), rows * sizeof(int32_t)) &&
@@ -208,6 +217,10 @@ OnecatStatus owner_dispatch(
 }
 
 }  // namespace
+
+#if ONECAT_ORDINAL_VERIFY
+#include "mla_indexer_ordinal.cuh"
+#endif
 
 extern "C" int32_t onecat_attn_mla_index_owner_available(void) { return 1; }
 

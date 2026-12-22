@@ -23,6 +23,8 @@ wide-q = ["branch-q"]
 target12-fused = []
 # Local B1 history staging. Independent of the output projection policy.
 target12-reuse = ["onecat-ops/mla-reuse11"]
+# Independent local routing vote on prepared text B1 graphs. Never enables the collective.
+exl3-flow-zip = ["target12-reuse"]
 chain13 = ["target12-reuse", "onecat-ops/chain13"]
 # T23 B1 verify only. Requires an admitted target12-reuse stage; never enable MLA on its own.
 ll-post-ffn = []

@@ -11,7 +11,7 @@ using onecat::mla_reuse::kHitSmem;
 using onecat::mla_reuse::mla3_split;
 using onecat::mla_reuse::v41_mla_attn_hmma_dec_combine_kernel;
 
-static_assert(ONECAT_ABI_VERSION == 20316u && ONECAT_MLA_ROPE_STEP == -1);
+static_assert(ONECAT_ABI_VERSION == 20317u && ONECAT_MLA_ROPE_STEP == -1);
 static_assert(sizeof(OnecatStream) == 8 && sizeof(OnecatMlaHistory) == 48 &&
               sizeof(OnecatMlaWindow) == 16 && sizeof(OnecatMlaAttnDesc) == 208 &&
               sizeof(OnecatGemmFp8Desc) == 80);

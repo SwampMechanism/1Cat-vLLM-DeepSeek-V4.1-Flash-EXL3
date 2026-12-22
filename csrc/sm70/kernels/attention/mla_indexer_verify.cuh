@@ -2,6 +2,13 @@
 // Included after the SIMT scorer and radix selector in mla_indexer_causal.cu.
 #pragma once
 
+#if ONECAT_ORBIT_SELECT && !ONECAT_ORDINAL_VERIFY
+#error "ONECAT_ORBIT_SELECT requires ONECAT_ORDINAL_VERIFY"
+#endif
+
+static OnecatStatus select_verified_candidates(const OnecatMlaTopkCausalDesc& sel,
+                                                const int32_t* blocks, cudaStream_t cu);
+
 // Later ratio-one indexers can score the already selected blocks directly.
 // L20's *own* dense reduction and candidate generation must precede this call
 // on every rank. The list is per query, not per sequence. The short replay
@@ -38,10 +45,32 @@ OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
       !tier || width > sel->max_pages_cap ||
       d->history.shards != 4 || d->history.packed ||
       comm->backend != onecat::comm::CommBackend::LOCAL_P2P || !comm->has_nvlink_p2p ||
-      comm->world_size != 4 || !comm->p2p_group || !comm->p2p_group->all_p2p ||
-      (uintptr_t(d->out_scores) & 15u)) {
+      comm->world_size != 4 || !comm->p2p_group || !comm->p2p_group->all_p2p) {
     return ONECAT_ERR_UNSUPPORTED;
   }
+#if ONECAT_ORDINAL_VERIFY
+  static_assert(ordinal_tail_bytes(5) <= 5 * (kFirstConsumer - kCandidateWindow) * sizeof(float));
+  static_assert(ordinal_tail_bytes(6) <= 6 * (kFirstConsumer - kCandidateWindow) * sizeof(float));
+  // Only the agreed M5/M6 graph shape selects two gathers instead of AR.
+  // Bad local storage is fatal, never permission to switch collectives.
+  if (!decode) {
+    const int device = onecat::detail::unwrap_stream_device(stream);
+    const auto cu = onecat::detail::unwrap_stream(stream);
+    if (!cu || !ordinal_verify_ok(comm, *d, *sel, blocks, device)) {
+      onecat::detail::set_last_error("MLA ordinal verify: invalid TP4 rank, stream or buffers");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    onecat::detail::ScopedDevice guard(device);
+    auto st = onecat::detail::check_cuda(guard.err, "MLA ordinal verify");
+    if (st == ONECAT_OK) st = launch_ordinal_verify(comm, *d, blocks, stream, sel->out_topk_i32);
+#if !ONECAT_ORBIT_SELECT
+    if (st == ONECAT_OK) st = select_verified_candidates(*sel, blocks, cu);
+#endif
+    // Includes cudaErrorNotSupported from any launch, even the final selector.
+    return st == ONECAT_ERR_UNSUPPORTED ? ONECAT_ERR_COMM : st;
+  }
+#endif
+  if (uintptr_t(d->out_scores) & 15u) return ONECAT_ERR_UNSUPPORTED;
   const size_t count = size_t(rows) * kCandidateWindow;
   auto overlaps = [&](const void* ptr, size_t bytes) {
     const auto a = uintptr_t(d->out_scores), b = uintptr_t(ptr);
@@ -74,14 +103,19 @@ OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
   // A retry after the first launch could desynchronise TP collectives.
   if (result == ONECAT_ERR_UNSUPPORTED) return ONECAT_ERR_COMM;
   if (result != ONECAT_OK) return result;
-  // Read by ordinal, emit logical IDs including the pinned newest block.
+  return select_verified_candidates(*sel, blocks, cu);
+}
+
+// Read by ordinal, emit logical IDs including the pinned newest block.
+static OnecatStatus select_verified_candidates(const OnecatMlaTopkCausalDesc& sel,
+                                                const int32_t* blocks, cudaStream_t cu) {
 #ifdef ONECAT_RADIX_FAST
   constexpr int threads = kRadixThreads;
 #else
   constexpr int threads = 256;
 #endif
   v41_mla_index_topk_causal_kernel<false, Search::Compact, threads>
-      <<<rows, threads, 0, cu>>>(sel->scores, sel->positions, sel->out_topk_i32,
-                               1, width, sel->max_pages_cap, sel->topk, blocks);
+      <<<sel.num_rows, threads, 0, cu>>>(sel.scores, sel.positions, sel.out_topk_i32,
+                                        1, sel.max_comp_len, sel.max_pages_cap, sel.topk, blocks);
   return onecat::detail::check_cuda(cudaGetLastError(), "FP32 MLA verify candidates");
 }

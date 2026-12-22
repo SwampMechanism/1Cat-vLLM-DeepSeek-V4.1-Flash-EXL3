@@ -21,6 +21,8 @@ fn stage() -> Stage {
         first: Some(20),
         #[cfg(feature = "ll-post-ffn")]
         ll_post_ffn_comm: None,
+        #[cfg(feature = "exl3-flow-zip")]
+        flow: None,
         prepared: None,
     }
 }
@@ -60,6 +62,13 @@ fn reuse11_only_full_b1_target() {
                 for _ in 0..2 {
                     let pass = stage.begin(d, verify, true, s);
                     assert_eq!(pass.is_some(), admit);
+                    #[cfg(feature = "exl3-flow-zip")]
+                    {
+                        let selected = flow::eligible(pass.as_ref(), true, true);
+                        assert_eq!(selected, admit && verify);
+                        assert!(!flow::eligible(pass.as_ref(), false, true));
+                        assert!(!flow::eligible(pass.as_ref(), true, false));
+                    }
                     assert!(pass.is_none_or(|p| p.next == 20 && p.filled.is_none()));
                 }
                 assert!(stage.begin(d, verify, true, s).is_none());
@@ -84,6 +93,58 @@ fn reuse11_only_full_b1_target() {
         d = dims(m);
         d.max_blocks_per_seq = STRIDE - 2;
         assert!(Frame::new(d, m == 1).is_none());
+    }
+}
+
+#[cfg(feature = "exl3-flow-zip")]
+#[test]
+fn failed_capture_cannot_enable_flow_on_eager_verify() {
+    let s = OnecatStream::null();
+    for m in [1, 5, 6] {
+        for k in [5, 6] {
+            let mut stage = stage();
+            let d = dims(m);
+            stage.prepare(d, m == 1, true, s);
+            let warmup = stage.begin(d, m != 1, true, s);
+            assert!(warmup.is_some());
+            assert_eq!(flow::eligible(warmup.as_ref(), true, true), m != 1);
+
+            // Local or peer begin_capture failed. No recording, confirmation or report.
+            if m != 1 {
+                stage.clear(); // end_verify_capture, even on failure
+                assert!(stage.begin(d, true, true, s).is_none());
+            }
+            stage.clear(); // prepare_step also clears a failed ordinary M1 preparation
+            let eager = dims(k);
+            stage.prepare(eager, false, false, s);
+            let pass = stage.begin(eager, true, true, s);
+            assert!(pass.is_some()); // reuse still admitted
+            assert!(!flow::eligible(pass.as_ref(), true, true));
+            assert!(stage.begin(eager, true, true, s).is_none());
+        }
+    }
+}
+
+#[test]
+fn unrelated_forward_consumes_pending_recording() {
+    let s = OnecatStream::null();
+    let mut stage = stage();
+    for m in [1, 5, 6] {
+        let d = dims(m);
+        let verify = m != 1;
+        let mut changed_stride = d;
+        changed_stride.max_blocks_per_seq -= 1;
+        for (other, mode, full_pp) in [
+            (dims(if m == 5 { 6 } else { 5 }), true, true),
+            (changed_stride, verify, true),
+            (d, !verify, true),
+            (d, verify, false),
+        ] {
+            stage.prepare(d, !verify, true, s);
+            assert!(stage.begin(d, verify, true, s).is_some());
+            assert!(stage.begin(other, mode, full_pp, s).is_none());
+            assert!(stage.begin(d, verify, true, s).is_none());
+        }
     }
 }
 

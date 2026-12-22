@@ -275,6 +275,30 @@ OnecatStatus onecat_moe_router_topk_sqrtsoftplus_fp32(
 OnecatStatus onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
     const OnecatMoeRouterSqrtSpDesc* desc, OnecatStream stream);
 
+// Combined text router and rank-local EXL3 projection (no TP reduction).
+// Null descriptor, negative or unequal token counts: INVALID_ARG. Two zero
+// counts: OK without inspecting buffers or handles. Otherwise a disabled build
+// returns UNSUPPORTED. For ZIP, supply the biased GEMV router (no logits),
+// matching dimensions, x_fp16 == hidden_states, out_ids == expert_ids and
+// out_weights == expert_weights. Provide writable IDs and weights [M,top_k],
+// FP32 output [M,hidden_size] and 8-byte-aligned ws_scores_fp32 [M,num_experts,2].
+// For M=num_tokens, S=M*top_k, I=intermediate_size, ZIP uses the first
+// align_up(40980*S + 4, 16) + S*(2*I + 20480 + 4) bytes of 16-byte-aligned
+// workspace. On otherwise eligible calls, any score pair overlap with this
+// prefix returns INVALID_ARG before any enqueue. Adjacent ranges are OK,
+// including scores in unused workspace capacity. Caller guarantees capacity,
+// disjoint writable ranges and no alias with live inputs, including shared_out_fp16.
+// Supply distinct non-default stream and tail, and three pairwise distinct
+// timing-disabled events, all on the same device. The call records fork and
+// done; enqueue the shared_done_event record after this call's shared producer
+// before invoking the API. Do not race event reuse; keep buffers and
+// handles live through completion and any captured graph's lifetime.
+// Only UNSUPPORTED permits fallback to the original pair (nothing enqueued).
+// Other failures may follow partial submission; do not retry.
+OnecatStatus onecat_moe_exl3_route_fp32(
+    const OnecatMoeRouterSqrtSpDesc* router, const OnecatMoeExl3ForwardDesc* desc,
+    OnecatStream stream, OnecatStream tail, OnecatEvent fork, OnecatEvent done);
+
 // ---- Wave-F1 Unified MoE WNA16 (AWQ / GPTQ / W4A16 / W8A16) ----
 typedef struct OnecatMoeWna16Desc {
   const void* hidden_states;    // [num_tokens, hidden_size] FP16

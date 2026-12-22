@@ -63,6 +63,8 @@ struct Shard {
     bases: Vec<[u64; 2]>,
     #[cfg(feature = "target12-reuse")]
     reuse: bool,
+    #[cfg(feature = "exl3-flow-zip")]
+    flow: bool,
     #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
     ll_post_ffn: Option<usize>,
 }
@@ -103,6 +105,8 @@ impl DeepseekV41Rank {
             bases,
             #[cfg(feature = "target12-reuse")]
             reuse: self.reuse_vote()?,
+            #[cfg(feature = "exl3-flow-zip")]
+            flow: self.flow_vote(),
             #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
             ll_post_ffn: self.ll_post_ffn_vote().then_some(comm.raw().addr()),
         };
@@ -156,6 +160,8 @@ impl DeepseekV41Rank {
         {
             let votes = peers.0.each_ref().map(|p| p.get().is_some_and(|s| s.reuse));
             self.bind_reuse(votes)?;
+            #[cfg(feature = "exl3-flow-zip")]
+            self.bind_flow(peers.0.each_ref().map(|p| p.get().is_some_and(|s| s.flow)));
             #[cfg(feature = "ll-post-ffn")]
             self.reuse.bind_ll_post_ffn(
                 self.pp_stage,

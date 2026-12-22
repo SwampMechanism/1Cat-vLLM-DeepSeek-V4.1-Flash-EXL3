@@ -7,7 +7,7 @@ use std::mem::{align_of, offset_of, size_of};
 use crate::{OnecatAbiLayoutEntry, OnecatError, OnecatStream, Result, ffi};
 
 const _: () = {
-    assert!(ffi::ONECAT_ABI_VERSION == 20316 && ffi::ONECAT_MLA_ROPE_STEP == -1);
+    assert!(ffi::ONECAT_ABI_VERSION == 20317 && ffi::ONECAT_MLA_ROPE_STEP == -1);
     assert!(size_of::<OnecatStream>() == 8 && size_of::<OnecatAbiLayoutEntry>() == 24);
     assert!(offset_of!(OnecatAbiLayoutEntry, struct_name) == 0);
     assert!(offset_of!(OnecatAbiLayoutEntry, field_name) == 8);

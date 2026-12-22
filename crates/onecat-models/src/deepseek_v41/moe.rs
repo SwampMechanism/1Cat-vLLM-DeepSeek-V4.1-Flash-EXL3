@@ -200,6 +200,8 @@ impl DeepseekV41Rank {
             num_tokens,
             hidden_elems,
             false,
+            #[cfg(feature = "exl3-flow-zip")]
+            None,
             #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
             None,
             stream,
@@ -218,6 +220,7 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         hidden_elems: usize,
         short_decode: bool,
+        #[cfg(feature = "exl3-flow-zip")] flow: Option<&mut [usize; 2]>,
         #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))] ll_next: Option<
             &DeepseekV41Layer,
         >,
@@ -306,32 +309,43 @@ impl DeepseekV41Rank {
         let vl_bias = moe
             .gate_bias_vl
             .filter(|_| !self.step_image_runs.is_empty());
-        if vl_bias.is_none()
+        // Only an overlapping Flow candidate can consume the router itself.
+        // Otherwise submit here, including for ordinary decode and the drafter.
+        #[cfg(feature = "exl3-flow-zip")]
+        let defer_router =
+            flow.is_some() && overlap_shared && matches!(&moe.routed, RoutedExperts::Exl3(_));
+        #[cfg(not(feature = "exl3-flow-zip"))]
+        let defer_router = false;
+        let pending = if vl_bias.is_none()
+            && !overlap_prefill
             && num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
             && is_fast_v41_router
             && (self.hidden_size & 255) == 0
             && router_pairs_bytes <= self.d_router_logits.len()
         {
-            ops_moe::moe_router_gemv_topk_sqrtsoftplus_fp32(
-                &OnecatMoeRouterSqrtSpDesc {
-                    x_fp16: self.d_block_in.as_ptr(),
-                    w_fp16: moe.gate_weight.as_ptr(),
-                    bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
-                    ws_scores_fp32: DeviceMutPtr::from_buf(&self.d_router_logits)
-                        .as_typed_mut_ptr::<f32>(),
-                    out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
-                    out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
-                        .as_typed_mut_ptr::<f32>(),
-                    num_tokens,
-                    num_experts,
-                    hidden_size: self.hidden_size,
-                    top_k,
-                    routed_scaling_factor: DSV41_ROUTED_SCALING_FACTOR,
-                    norm_topk_prob: true,
-                    ..Default::default()
-                },
-                stream,
-            )?;
+            let router = OnecatMoeRouterSqrtSpDesc {
+                x_fp16: self.d_block_in.as_ptr(),
+                w_fp16: moe.gate_weight.as_ptr(),
+                bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
+                ws_scores_fp32: DeviceMutPtr::from_buf(&self.d_router_logits)
+                    .as_typed_mut_ptr::<f32>(),
+                out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
+                out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
+                    .as_typed_mut_ptr::<f32>(),
+                num_tokens,
+                num_experts,
+                hidden_size: self.hidden_size,
+                top_k,
+                routed_scaling_factor: DSV41_ROUTED_SCALING_FACTOR,
+                norm_topk_prob: true,
+                ..Default::default()
+            };
+            if defer_router {
+                Some(router)
+            } else {
+                ops_moe::moe_router_gemv_topk_sqrtsoftplus_fp32(&router, stream)?;
+                None
+            }
         } else {
             let gate_desc = OnecatGemmFp16Desc {
                 a: self.d_block_in.as_ptr(),
@@ -401,7 +415,8 @@ impl DeepseekV41Rank {
                 };
                 ops_moe::moe_router_topk(&router_desc, stream)?;
             }
-        }
+            None
+        };
 
         if overlap_prefill {
             run_shared()?;
@@ -420,8 +435,8 @@ impl DeepseekV41Rank {
         match &moe.routed {
             // EXL3 joins the shared stream just before reduction, including for EP
             // tokens with no local routes. Do not wait here or add shared twice.
-            RoutedExperts::Exl3(ex) => ops_moe::moe_exl3_forward_fp32(
-                &OnecatMoeExl3ForwardDesc {
+            RoutedExperts::Exl3(ex) => {
+                let desc = OnecatMoeExl3ForwardDesc {
                     hidden_states: self.d_block_in.as_ptr(),
                     codes: ex.codes.as_ptr(),
                     scales: ex.scales.as_ptr(),
@@ -454,9 +469,21 @@ impl DeepseekV41Rank {
                     } else {
                         0
                     },
-                },
-                stream,
-            )?,
+                };
+                #[cfg(feature = "exl3-flow-zip")]
+                let combined = match (&pending, flow) {
+                    (Some(router), Some(counts)) => self.try_flow(router, &desc, stream, counts)?,
+                    _ => false,
+                };
+                #[cfg(not(feature = "exl3-flow-zip"))]
+                let combined = false;
+                if !combined {
+                    if let Some(router) = &pending {
+                        ops_moe::moe_router_gemv_topk_sqrtsoftplus_fp32(router, stream)?;
+                    }
+                    ops_moe::moe_exl3_forward_fp32(&desc, stream)?;
+                }
+            }
             RoutedExperts::Mxfp4(mx) => {
                 if let Some(qpn) = &mx.qpn {
                     let desc = OnecatMoeMxfp4ForwardDesc {

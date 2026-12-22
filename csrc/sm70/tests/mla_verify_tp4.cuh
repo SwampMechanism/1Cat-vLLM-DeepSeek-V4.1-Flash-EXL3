@@ -83,6 +83,44 @@ struct Rank {
     }
   }
 
+#if ONECAT_ORDINAL_VERIFY
+  void reject_ordinal_storage(int r) {
+    scores.poison(stream, 0x55);
+    top.poison(stream, 0x66);
+    auto reject = [&](const OnecatMlaIndexPartialDesc& a, const OnecatMlaTopkCausalDesc& b,
+                      const int32_t* list) {
+      const auto st = onecat_attn_mla_index_verify_candidates_fp32(comms[r], &a, &b, list, stream);
+      if (st != ONECAT_ERR_INVALID_ARG) fail("verify rank=%d bad storage returned %d", r, int(st));
+    };
+    // These aliases miss the entire public prefix but collide with the pack.
+    auto* tail = reinterpret_cast<int32_t*>(scores.d + score.num_rows * kCols);
+    reject(score, select, tail);
+    auto b = select;
+    b.out_topk_i32 = tail;
+    reject(score, b, ids);
+#if ONECAT_ORBIT_SELECT
+    // The full reservation, not just the old packet/stripe extent, must
+    // remain disjoint. The selector must not write into its input list.
+    auto* end = reinterpret_cast<int32_t*>(scores.d + size_t(score.num_rows) * score.max_comp_len);
+    reject(score, select, tail + 2 * score.num_rows * kCols);  // Inside the new directory.
+    reject(score, select, end - score.num_rows * kIds);
+    b.out_topk_i32 = end - score.num_rows * kTop;
+    reject(score, b, ids);
+    b.out_topk_i32 = ids + kIds / 2;
+    reject(score, b, ids);
+#endif
+    auto a = score;
+    a.q_idx_fp16 = static_cast<const half*>(score.q_idx_fp16) + 1;
+    reject(a, select, ids);
+    a = score;
+    b = select;
+    b.scores = a.out_scores = scores.d + 1;
+    reject(a, b, ids);
+    scores.read(r, stream, true);
+    top.read(r, stream, true);
+  }
+#endif
+
   void decline(int r, int rows, int width) {
     auto a = score;
     auto b = select;
@@ -100,6 +138,10 @@ struct Rank {
     top.read(r, stream, true);
   }
 };
+
+#if ONECAT_ORBIT_SELECT
+#include "mla_orbit_tp4.cuh"
+#endif
 
 float sample(std::minstd_rand& rng) {
   return float(int(rng() % 2049) - 1024) / 933.f;
@@ -167,6 +209,11 @@ struct Reference {
                r, gen, int(pass), t, length, j, col, got, packed[q]);
         }
       }
+#if ONECAT_ORBIT_SELECT
+      if (baseline && !decode) {
+        orbit::check_order(t, length, ids.data() + t * kIds, packed.data() + t * kCols, top + t * kTop);
+      }
+#endif
       for (int j = 0; j < kTop; ++j) {
         const int p = t * kTop + j, id = top[p];
         if (baseline) order[p] = probes && t == 0 ? key(j) : id;
@@ -245,7 +292,14 @@ void run_case(const History& keys, int rows, int width, int cap) {
     g.stream = onecat_session_compute_stream(sessions[r]);
     CHECK_OK(onecat_graph_cache_create(sessions[r], &g.graph));
     g.in = static_cast<Queries*>(alloc(r, sizeof(Queries)));
-    g.ids = static_cast<int32_t*>(alloc(r, ref.ids.size() * sizeof(int32_t)));
+#if ONECAT_ORBIT_SELECT
+    if (orbit::skew_list(r, rows, width)) {
+      g.ids = orbit::guarded_list(r, ref.ids.size(), g.stream);
+    } else
+#endif
+    {
+      g.ids = static_cast<int32_t*>(alloc(r, ref.ids.size() * sizeof(int32_t)));
+    }
     g.scores.init(r, rows == 1 ? size_t(kLimit) : count);
     g.top.init(r, rows * kTop);
     g.score = {g.in->q, keys.local[r], g.in->w[0], g.in->table, g.in->seq, g.in->pos,
@@ -330,6 +384,9 @@ void run_case(const History& keys, int rows, int width, int cap) {
         } else {
           gpu[r].decline(r, rows, 65536);
           gpu[r].decline(r, rows, 67584);
+#if ONECAT_ORDINAL_VERIFY
+          gpu[r].reject_ordinal_storage(r);
+#endif
         }
         gpu[r].decline(r, rows, kEdge - kPage);
         gpu[r].decline(r, rows, kEdge + kPage);
@@ -338,20 +395,49 @@ void run_case(const History& keys, int rows, int width, int cap) {
       });
     }
 
-    for (Pass pass : {Dense, Compact}) {
-      all_ranks([&](int r) {
-        auto& g = gpu[r];
-        g.scores.poison(g.stream, 0xff);  // NaN, including compact padding.
-        g.top.poison(g.stream, 0x55);
-        if (!gen) g.enqueue(r, pass);
-        else CHECK_OK(onecat_graph_launch(g.graph, pass, g.stream));
-        CHECK_OK(onecat_stream_sync(g.stream));
-      });
-      for (int r = 0; r < kTP; ++r) {
-        check_lists(r);
-        ref.compare(r, gpu[r], x, gen, pass);
+    auto compare_passes = [&] {
+      for (Pass pass : {Dense, Compact}) {
+        all_ranks([&](int r) {
+          auto& g = gpu[r];
+          g.scores.poison(g.stream, 0xff);  // NaN, including compact padding.
+          g.top.poison(g.stream, 0x55);
+          if (!gen) g.enqueue(r, pass);
+          else CHECK_OK(onecat_graph_launch(g.graph, pass, g.stream));
+          CHECK_OK(onecat_stream_sync(g.stream));
+        });
+        for (int r = 0; r < kTP; ++r) {
+          check_lists(r);
+          ref.compare(r, gpu[r], x, gen, pass);
+        }
+      }
+    };
+    compare_passes();
+#if ONECAT_ORDINAL_VERIFY
+    // Extra untimed replay only. Keep the original per-rank Q/W and lists,
+    // change sequence routing and invalidate both pinned physical pages.
+    if (rows > 1 && width == 131072 && gen == kRandomGen) {
+      x.seq[1] = x.seq[3] = 1;
+      x.seq[2] = x.pos[2] = -1;
+      x.table[x.pos[0] / kPage] = -1;
+      x.table[pages + x.pos[1] / kPage] = kBlocks;
+      for (auto& g : gpu) {
+        CHECK_OK(onecat_memcpy_h2d_async(g.in->seq, x.seq, sizeof(x.seq), g.stream));
+        CHECK_OK(onecat_memcpy_h2d_async(g.in->pos, x.pos, sizeof(x.pos), g.stream));
+        CHECK_OK(onecat_memcpy_h2d_async(g.in->table, x.table, sizeof(x.table), g.stream));
+      }
+      compare_passes();
+      for (int t : {0, 1}) {
+        const float first = ref.packed[(t + 1) * kCols - kLanes];
+        if (first != 0.f || std::signbit(first)) fail("verify invalid page not +0 row=%d", t);
       }
     }
+#endif
+#if ONECAT_ORBIT_SELECT
+    // Reuse the untimed 196608 capture only after all original checks.
+    if (rows > 1 && width == 196608 && gen == kRandomGen) {
+      orbit::replay(gpu, rows, live, ref.ids, check_lists);
+    }
+#endif
     // All four eager launches have drained. Capture with one bound thread per
     // rank, no sync inside capture and no launch until *all* captures finish.
     if (!gen) {
@@ -360,6 +446,9 @@ void run_case(const History& keys, int rows, int width, int cap) {
         for (Pass pass : {Dense, Compact}) {
           CHECK_OK(onecat_graph_begin_capture(g.graph, g.stream));
           g.enqueue(r, pass);
+#if ONECAT_ORBIT_SELECT && ONECAT_TARGET_FAST
+          if (pass == Compact && rows > 1) orbit::check_capture(r, g);
+#endif
           CHECK_OK(onecat_graph_end_capture(g.graph, pass, g.stream));
         }
       });
@@ -369,6 +458,12 @@ void run_case(const History& keys, int rows, int width, int cap) {
   for (int r = 0; r < kTP; ++r) {
     auto& g = gpu[r];
     onecat_graph_cache_destroy(g.graph);
+#if ONECAT_ORBIT_SELECT
+    if (orbit::skew_list(r, rows, width)) {
+      orbit::check_guarded_list(r, g, ref.ids.size());
+      --g.ids;  // Restore the allocation base for release.
+    }
+#endif
     onecat_vram_free(sessions[r], g.in);
     onecat_vram_free(sessions[r], g.ids);
     g.scores.release(r);

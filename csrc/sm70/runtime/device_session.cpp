@@ -10,12 +10,6 @@
 #include <mutex>
 #include <new>
 
-struct OnecatEventImpl {
-  cudaEvent_t event = nullptr;
-  int32_t device_id = -1;
-  bool timing_enabled = false;
-};
-
 struct OnecatSessionImpl {
   int32_t device_id = -1;
   OnecatStreamImpl compute_stream{};

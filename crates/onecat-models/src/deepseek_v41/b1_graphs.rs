@@ -15,6 +15,8 @@ pub(super) struct Paths {
     pub direct_push: usize,
     #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
     pub ll_post_ffn: usize,
+    #[cfg(feature = "exl3-flow-zip")]
+    pub flow: [usize; 2], // Successful narrow, wide local routes.
 }
 
 #[derive(Default)]
@@ -84,7 +86,7 @@ impl Recordings {
 impl DeepseekV41Rank {
     /// Call after the TP-wide successful capture vote, never for a warmup or replay.
     pub fn note_b1_graph_captured(&mut self, key: u64) {
-        if ENABLED && self.rank == 0 {
+        if ENABLED && (self.rank == 0 || cfg!(feature = "exl3-flow-zip")) {
             self.b1_graphs.confirm(key);
         }
     }
@@ -99,6 +101,18 @@ impl DeepseekV41Rank {
                 push_enabled = cfg!(feature = "target12-fused"),
                 groups = ?self.b1_graphs.groups,
                 "PP B1 graph recordings (per-graph layer counts)"
+            );
+        }
+        #[cfg(feature = "exl3-flow-zip")]
+        for group in &self.b1_graphs.groups {
+            tracing::info!(
+                stage = self.pp_stage,
+                rank = self.rank,
+                rows = group.rows,
+                narrow = group.paths.flow[0],
+                wide = group.paths.flow[1],
+                captures = group.key_horizons.len(),
+                "EXL3 route recordings"
             );
         }
         self.b1_graphs = Recordings::default();
@@ -123,6 +137,8 @@ fn count_confirmed_b1_recordings_only() {
         direct_push: 20,
         #[cfg(all(feature = "ll-post-ffn", feature = "target12-reuse"))]
         ll_post_ffn: 17,
+        #[cfg(feature = "exl3-flow-zip")]
+        flow: [10, 10],
     };
     log.prepare(d);
     log.observe(d, paths);

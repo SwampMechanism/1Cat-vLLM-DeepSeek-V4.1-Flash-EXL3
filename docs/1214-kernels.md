@@ -19,21 +19,26 @@ The [digit plan](../crates/onecat-weights/src/pack_dsv41_exl3/plan.rs#L122) uses
 
 ## Follow the 36 slots
 
-[run_target_moe_block](../crates/onecat-models/src/deepseek_v41/moe.rs#L166) takes FP16 rows from the FP32 mHC transition. The [router](../csrc/sm70/kernels/moe/moe_mxfp4_mid_prefill.cu#L787)
-selects 6 of 384 experts by `sqrt(softplus(logit)) + bias` but normalizes the **unbiased** winning scores, scaling by 1.5. Global IDs and FP32 weights enter
-[moe_exl3_forward_fp32](../crates/onecat-ops/src/moe.rs#L299). The [CUDA sequence](../csrc/sm70/kernels/moe/moe_exl3.cu#L444) per chunk is `prepare → W1/W3 → activate → W2 → reduce`.
+[run_target_moe_block](../crates/onecat-models/src/deepseek_v41/moe.rs#L213) takes FP16 rows from the FP32 mHC transition. The [router](../csrc/sm70/kernels/moe/moe_mxfp4_mid_prefill.cu#L787)
+selects 6 of 384 experts by `sqrt(softplus(logit)) + bias` but normalizes the **unbiased** winning scores, scaling by 1.5. In the standalone path, global IDs and FP32 weights enter
+[moe_exl3_forward_fp32](../crates/onecat-ops/src/moe.rs#L330). The [CUDA sequence](../csrc/sm70/kernels/moe/moe_exl3.cu#L460) per chunk is `prepare → W1/W3 → activate → W2 → reduce`.
+
+For eligible B1 text verification graphs, the [combined path](../csrc/sm70/kernels/moe/moe_exl3.cu#L676) writes the same route outputs but [prepares the inputs during selection](../csrc/sm70/kernels/moe/exl3_flow.cuh#L152).
+It splits the tile range after 11 tiles for 5 rows and after 13 for 6 rows. Each stream runs its own W1/W3, activation and W2 chain. Reduction waits for both chains and the shared expert, then consumes the slots in the original order.
+Score pairs must stay separate from the active projection workspace: several blocks still read them while others start writing the plan. The [entry point](../csrc/sm70/include/onecat/ops_moe.h#L278) rejects overlap before submission. Only `UNSUPPORTED` allows fallback.
+The [capture pass](../crates/onecat-models/src/deepseek_v41/reuse.rs#L130), not a diagnostic counter, controls admission. A failed graph preparation cannot opt an eager retry into this route.
 
 The FP8 shared expert keeps its 576-channel shard. Direct QPN8 projections can overlap routing at ≤64 rows. Above 256 rows, prefill can fork **after** routing
 if both projections fit the auxiliary workspace. This avoids concurrent cuBLAS use. Otherwise the shared branch runs on the main stream.
 
-During `prepare`, [block 0](../csrc/sm70/kernels/moe/moe_exl3.cu#L68) counts valid routes by expert, reserves tiles and records `gathered row → slot` and `slot → scale row`
+During `prepare`, [block 0](../csrc/sm70/kernels/moe/moe_exl3.cu#L77) counts valid routes by expert, reserves tiles and records `gathered row → slot` and `slot → scale row`
 in 2 int16 arrays. Other blocks independently validate and transform inputs. Invalid or unowned slots get scale row `-1`.
 Integer atomics allocate work, never sum outputs. Duplicate IDs keep distinct slots `6 × token + route`. Each tile selects its own bit-width specialization;
 excess blocks exit on the device count. The same CUDA graph can replay different routes without a host sort, per-rate launches or count readback.
 
 ### Inside a strip
 
-W1 and W3 share a grid but have different input scales `SU`. Each consumes `FP16(H128(x × SU))`. Scaling and the [butterflies](../csrc/sm70/kernels/moe/moe_exl3.cu#L132)
+W1 and W3 share a grid but have different input scales `SU`. Each consumes `FP16(H128(x × SU))`. Scaling and the [butterflies](../csrc/sm70/kernels/moe/moe_exl3.cu#L141)
 run in FP32: 4 values per lane, then 5 XOR-shuffle stages across 32 lanes. Normalization by `1/√128` makes H128 its own inverse.
 
 A weight's trellis state is a **16-bit sliding window**, not an independent code. It wraps to the end of the same tile. At 2.5 bits it advances by 2, 3, 2, 3 bits.
@@ -46,22 +51,22 @@ per active row group: FP16 operands, FP32 accumulators. Even a lane missing an i
 
 ### How the grid changes with row count
 
-[choose](../csrc/sm70/kernels/moe/moe_exl3.cu#L331) uses chunk rows `m`, not live expert counts. [exl3_mixed](../csrc/sm70/kernels/moe/exl3_strip.cuh#L223) launches 128 threads per block.
+[choose](../csrc/sm70/kernels/moe/moe_exl3.cu#L347) uses chunk rows `m`, not live expert counts. [exl3_mixed](../csrc/sm70/kernels/moe/exl3_strip.cuh#L223) launches 128 threads per block.
 Grid X covers output columns, Y bounds expert tiles (doubled for gate/up), and Z splits the dot-product dimension K across blocks.
 
 At small `m`, 4 warps cooperate on 32 columns and up to 8 routes. Each takes a contiguous K range. XORing odd rows' column indices with 4 avoids shared-memory
 bank collisions; the reader undoes it and sums warp partials in order 0→3. **Split-K** adds blocks when there are few tiles. With sufficient scratch,
 W1/W3 use 4 splits at `m ≤ 2` and also at `m = 3–6` for `I = 512`, otherwise 2 through `m = 16`, then 1. W2 uses 1 in TP4; whole-expert EP can use 4 at `m ≤ 2`.
 
-For **`m = 6`**, W1/W3 launch **`(16,72,4)`** at `I = 512` and **`(20,72,2)`** at `I = 640`: 36 possible tiles × 2 projections give Y = 72.
+For **`m = 6`** on the standalone path, W1/W3 launch **`(16,72,4)`** at `I = 512` and **`(20,72,2)`** at `I = 640`: 36 possible tiles × 2 projections give Y = 72.
 W2 launches **`(160,36,1)`** on both because it projects back to 5,120 columns.
 At `m ≥ 32` W2 switches to 4 independent 32-column strips per block. W1/W3 follow at `m > 64`, when grouping also grows to 16 routes:
 a warp can reuse decoded weights across 2 groups of 8 rows instead of combining partial sums.
 
-[Scratch planning](../csrc/sm70/kernels/moe/moe_exl3.cu#L384) reduces splits before balancing chunks to avoid a tiny tail on a different arithmetic path.
+[Scratch planning](../csrc/sm70/kernels/moe/moe_exl3.cu#L413) reduces splits before balancing chunks to avoid a tiny tail on a different arithmetic path.
 Activation overwrites dead gate/up inputs. In wide unsplit prefill W2 can reclaim W1/W3 results too, fitting 1,024 rows × 6 slots in 160 MiB at either width.
 
-[Rust](../crates/onecat-models/src/deepseek_v41/moe.rs#L398) normally selects tuning 0, including **single-row** K5/K6 verification.
+[Rust](../crates/onecat-models/src/deepseek_v41/moe.rs#L461) normally selects tuning 0, including **single-row** K5/K6 verification.
 In a [paired target pass](1214-concurrency.md#what-changed), `m = 10` or `12`. At `I = 512` tuning 3 keeps the **four** gate/up partials used at `m = 5` or `6`, rather than the two the larger shape would normally select. At `I = 640` both shapes use two.
 Eligible [ordinary B1 decode graphs](../crates/onecat-engine/src/pp_worker/decode_b1.rs)
 at horizons 512/1,024 select tuning 11: 1 token publishes 6 direct tiles without grouping. The [experimental reader](../csrc/sm70/kernels/moe/exl3_volta.cuh) (14) uses
@@ -69,10 +74,10 @@ aligned loads and warp exchange for 2/3/4 bits, scalar reads for 2.5/5 bits. The
 
 ### Where rounding and order matter
 
-[Activation](../csrc/sm70/kernels/moe/moe_exl3.cu#L212) adds FP32 splits in increasing Z order **before** H128 and output scales `SV1/SV3`. Applying SiLU to partials would change the function.
+[Activation](../csrc/sm70/kernels/moe/moe_exl3.cu#L222) adds FP32 splits in increasing Z order **before** H128 and output scales `SV1/SV3`. Applying SiLU to partials would change the function.
 It computes `SiLU(min(gate, 10)) × clamp(up, −10, 10)` in FP32, applies `SU2` and H128, then rounds to FP16 for W2. Only the up branch has a lower clamp.
 
-At `m ≤ 8`, [exl3_reduce_six](../csrc/sm70/kernels/moe/moe_exl3.cu#L280) assigns a warp per route for the W2 inverse H128. It stages `weight × value` separately from `SV2`
+At `m ≤ 8`, [exl3_reduce_six](../csrc/sm70/kernels/moe/moe_exl3.cu#L296) assigns a warp per route for the W2 inverse H128. It stages `weight × value` separately from `SV2`
 so warp 0 can multiply-add in slot order 0→5, like the serial epilogue. The stream joins the shared branch just before this epilogue and adds its FP16 result once per row.
 Rust then runs the TP AllReduce in FP32. Fixed route order does not imply bitwise equality across different K partitions.
 
@@ -94,7 +99,7 @@ A gather and remap restore logical column order. Ranks [agree before capture](..
 
 Above 16,384 **live** keys, L20 also [selects 2,047 blocks](../csrc/sm70/kernels/attention/mla_indexer_causal.cu#L779) by max score over 8 keys and pins the newest block.
 L24/28/32/36 choose their **own** top 512 from these candidates. At [verify tiers](../crates/onecat-models/src/deepseek_v41/verify.rs#L27) starting at 98,304 they can
-[score only candidates](../csrc/sm70/kernels/attention/mla_indexer_verify.cuh). By contrast, [compact prefill](../csrc/sm70/kernels/attention/mla_indexer_compact.cuh) still computes dense scores,
+[score only candidates](../csrc/sm70/kernels/attention/mla_indexer_verify.cuh). The [ordinal path](../csrc/sm70/kernels/attention/mla_indexer_ordinal.cuh) addresses the candidate list by position. Its [Top512 selector](../csrc/sm70/kernels/attention/mla_indexer_orbit.cuh) uses the full FP32 score and original ordinal to resolve ties. By contrast, [compact prefill](../csrc/sm70/kernels/attention/mla_indexer_compact.cuh) still computes dense scores,
 then gathers FP16 scores for a smaller reduction, preserving the scalar tail. [Split decode attention](../csrc/sm70/kernels/attention/mla_attn_hmma.cu#L567) consumes the window
 and selected keys in tiles of 32, with FP32 softmax statistics but FP16 partial vectors and output.
 

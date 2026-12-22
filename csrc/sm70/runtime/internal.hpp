@@ -16,6 +16,13 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 
+// Internal event metadata for preflight checks before cross-stream submission.
+struct OnecatEventImpl {
+  cudaEvent_t event = nullptr;
+  int32_t device_id = -1;
+  bool timing_enabled = false;
+};
+
 struct OnecatStreamImpl {
   cudaStream_t stream = nullptr;
   int32_t device_id = -1;

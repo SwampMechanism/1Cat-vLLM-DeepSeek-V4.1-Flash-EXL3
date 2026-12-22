@@ -53,6 +53,13 @@ impl Frame {
     }
 }
 
+// Eager and recording are both single-use, but only recording belongs to a graph.
+enum Preparation {
+    Eager,
+    Warmup,
+    Recording,
+}
+
 pub(super) struct Stage {
     candidate: bool,
     device: i32,
@@ -61,11 +68,13 @@ pub(super) struct Stage {
     // Identity only; never dereference or retain a borrow of the TP communicator.
     #[cfg(feature = "ll-post-ffn")]
     ll_post_ffn_comm: Option<usize>,
-    prepared: Option<(Frame, bool)>,
+    #[cfg(feature = "exl3-flow-zip")]
+    flow: Option<flow::Tail>,
+    prepared: Option<(Frame, Preparation)>,
 }
 
 impl Stage {
-    pub(super) fn new(plan: &SM70ExecutionPlan, sess: &Session) -> Self {
+    pub(super) fn new(plan: &SM70ExecutionPlan, sess: &Session) -> Result<Self> {
         let candidate = plan.model_family == ModelFamily::DeepseekV41
             && plan.tp_size == 4
             && plan.devices.len() == 4
@@ -82,15 +91,17 @@ impl Stage {
                 .exl3_partition
                 .as_ref()
                 .is_some_and(|p| !p.ep && p.split == 20);
-        Self {
+        Ok(Self {
             candidate,
             device: sess.device_id(),
             stream: sess.compute_stream(),
             first: None,
             #[cfg(feature = "ll-post-ffn")]
             ll_post_ffn_comm: None,
+            #[cfg(feature = "exl3-flow-zip")]
+            flow: candidate.then(|| flow::Tail::new(sess)).transpose()?,
             prepared: None,
-        }
+        })
     }
 
     pub(super) fn clear(&mut self) {
@@ -106,9 +117,14 @@ impl Stage {
         graph: bool,
         stream: OnecatStream,
     ) {
+        let phase = if graph {
+            Preparation::Warmup
+        } else {
+            Preparation::Eager
+        };
         self.prepared = Frame::new(dims, decode)
             .filter(|_| stream == self.stream)
-            .map(|f| (f, graph));
+            .map(|f| (f, phase));
     }
 
     pub(super) fn begin(
@@ -118,15 +134,17 @@ impl Stage {
         full_pp: bool,
         stream: OnecatStream,
     ) -> Option<Pass> {
-        let (frame, warmup) = self.prepared.take()?;
+        let (frame, phase) = self.prepared.take()?;
         let next = self.first?;
         if !full_pp || stream != self.stream || Frame::new(dims, !verify)? != frame {
             return None;
         }
-        if warmup {
-            self.prepared = Some((frame, false));
+        if matches!(phase, Preparation::Warmup) {
+            self.prepared = Some((frame, Preparation::Recording));
         }
         Some(Pass {
+            #[cfg(feature = "exl3-flow-zip")]
+            verify_capture: verify && matches!(phase, Preparation::Warmup | Preparation::Recording),
             frame,
             next,
             stream,
@@ -232,6 +250,9 @@ impl Binding {
         }
     }
 }
+
+#[cfg(feature = "exl3-flow-zip")]
+mod flow;
 
 fn fits(b: &DeviceBuffer, bytes: usize) -> bool {
     b.len() >= bytes && !b.as_ptr().is_null() && b.as_ptr().addr().is_multiple_of(16)
@@ -455,6 +476,8 @@ fn same_history(a: &OnecatMlaAttnDesc, b: &OnecatMlaAttnDesc) -> bool {
 }
 
 pub(super) struct Pass {
+    #[cfg(feature = "exl3-flow-zip")]
+    verify_capture: bool,
     frame: Frame,
     next: usize,
     stream: OnecatStream,

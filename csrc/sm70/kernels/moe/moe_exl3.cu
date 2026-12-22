@@ -11,6 +11,9 @@
 #if ONECAT_TARGET12_EXL3
 #include "exl3_target12.cuh"
 #endif
+#ifndef ONECAT_EXL3_FLOW_ZIP
+#define ONECAT_EXL3_FLOW_ZIP 0
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -214,9 +217,10 @@ __global__ void __launch_bounds__(Inline && !Single ? kInlineSlots : 128) exl3_p
   write4(out + off + r.slots * r.h, u);
 }
 
-template <int Width>
-__global__ void __launch_bounds__(128) exl3_activate(RoutedScales r, const float* y,
-                                                    half* out, int split, float limit) {
+// The two input layouts differ only in the final store, after the last H128.
+template <int Width, class Store>
+__device__ __forceinline__ void activate(RoutedScales r, const float* y, half* out,
+                                          int split, float limit, Store store) {
   if constexpr (Width != 0) { r.i = Width; r.h = 5120; }
   int off = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   int stride = r.slots * r.i;
@@ -245,7 +249,13 @@ __global__ void __launch_bounds__(128) exl3_activate(RoutedScales r, const float
     g[j] = (gate / (1.f + __expf(-gate))) * up * sd[j];
   }
   had(g);
-  write4(out + off, g);
+  store(out + off, g);
+}
+
+template <int Width>
+__global__ void __launch_bounds__(128) exl3_activate(RoutedScales r, const float* y,
+                                                    half* out, int split, float limit) {
+  activate<Width>(r, y, out, split, limit, [](half* dst, const float (&v)[4]) { write4(dst, v); });
 }
 
 // Deterministic route-order reduction, including the shared expert exactly
@@ -563,11 +573,7 @@ static OnecatStatus launch(const OnecatMoeExl3ForwardDesc& d, OnecatStream strea
   return ONECAT_OK;
 }
 
-}  // namespace onecat::exl3
-
-extern "C" OnecatStatus onecat_moe_exl3_forward_fp32(
-    const OnecatMoeExl3ForwardDesc* d, OnecatStream stream) {
-  if (d && !d->num_tokens) return ONECAT_OK;
+static OnecatStatus validate(const OnecatMoeExl3ForwardDesc* d) {
   if (!d || !d->hidden_states || !d->codes || !d->scales || !d->meta ||
       !d->expert_ids || !d->expert_weights || !d->output_fp32 || !d->workspace ||
       d->num_tokens < 0 || d->num_experts < 1 || d->num_experts > onecat::exl3::kMaxExperts ||
@@ -588,5 +594,205 @@ extern "C" OnecatStatus onecat_moe_exl3_forward_fp32(
     onecat::detail::set_last_error("EXL3: invalid routed descriptor, shape or alignment");
     return ONECAT_ERR_INVALID_ARG;
   }
+  return ONECAT_OK;
+}
+
+}  // namespace onecat::exl3
+
+extern "C" OnecatStatus onecat_moe_exl3_forward_fp32(
+    const OnecatMoeExl3ForwardDesc* d, OnecatStream stream) {
+  if (d && !d->num_tokens) return ONECAT_OK;
+  const auto status = onecat::exl3::validate(d);
+  if (status != ONECAT_OK) return status;
   return onecat::exl3::launch(*d, stream);
+}
+
+#if ONECAT_EXL3_FLOW_ZIP
+#include "exl3_flow.cuh"
+
+namespace onecat::exl3::zip {
+
+// Keep the entire original short layout, including the reserved plan count.
+// The waves can overlap, so neither activation nor down may reuse W13 space.
+struct WaveScratch {
+  size_t act, down, masks, end;
+  constexpr bool operator==(const WaveScratch&) const = default;
+};
+
+static constexpr WaveScratch append(Scratch base, size_t slots, int width) {
+  const size_t bytes = base.slot_bytes() * slots + sizeof(int);
+  const size_t act = (bytes + 15) & ~size_t(15);
+  const size_t down = act + slots * width * sizeof(half);
+  const size_t masks = down + slots * kHidden * sizeof(float);
+  return {act, down, masks, masks + 2 * slots * sizeof(int16_t)};
+}
+
+static constexpr bool exact_layout(int m, int i, WaveScratch expected) {
+  const auto c = next_chunk(m, kHidden, i, kTop, false, 0, expected.end);
+  return c.tokens == m && c.layout.gate == 20480 && c.layout.tiles == 40960 &&
+         append(c.layout, m * kTop, i) == expected;
+}
+static_assert(exact_layout(5, 512, {1229408, 1260128, 1874528, 1874648}));
+static_assert(exact_layout(5, 640, {1229408, 1267808, 1882208, 1882328}));
+static_assert(exact_layout(6, 512, {1475296, 1512160, 2249440, 2249584}));
+static_assert(exact_layout(6, 640, {1475296, 1521376, 2258656, 2258800}));
+
+// elect_prepare reads pairs in many CTAs while writing inputs, tiles and masks.
+// Compare distances, not pointer ends. Only the occupied prefix is reserved.
+static constexpr bool scores_overlap(uintptr_t scores, uintptr_t ws, int m, size_t used) {
+  return scores < ws ? ws - scores < size_t(m) * kExperts * sizeof(float2) : scores - ws < used;
+}
+
+static bool valid_edges(OnecatStream stream, OnecatStream tail, OnecatEvent fork,
+                        OnecatEvent done, OnecatEvent shared) {
+  if (!stream || !tail || !fork || !done) return false;
+  const int device = detail::unwrap_stream_device(stream);
+  const auto main_cu = detail::unwrap_stream(stream), tail_cu = detail::unwrap_stream(tail);
+  if (device < 0 || detail::unwrap_stream_device(tail) != device || !main_cu || !tail_cu ||
+      main_cu == tail_cu || main_cu == cudaStreamLegacy || tail_cu == cudaStreamLegacy ||
+      main_cu == cudaStreamPerThread || tail_cu == cudaStreamPerThread) return false;
+  const auto internal = [device](OnecatEvent e) {
+    return e->event && e->device_id == device && !e->timing_enabled;
+  };
+  if (!internal(fork) || !internal(done) || fork->event == done->event) return false;
+  return !shared || (internal(shared) && shared->event != fork->event && shared->event != done->event);
+}
+
+static OnecatStatus edge(OnecatStream from, OnecatStream to, OnecatEvent event) {
+  const auto status = onecat_event_record(event, from);
+  if (status != ONECAT_OK) return status;
+  return onecat_stream_wait_event(to, event);
+}
+
+template <bool Gate>
+static void wave_project(Matrix a, int first, int count, int split, cudaStream_t stream) {
+  // Shift tiles alone. All data, split planes and masks use full slot strides.
+  a.tiles += first;
+  a.span = a.k / (64 * split);
+  const dim3 grid(a.n / 32, count * (Gate ? 2 : 1), split);
+  projection<Gate><<<grid, 128, 0, stream>>>(a);
+}
+
+static OnecatStatus submit(const OnecatMoeRouterSqrtSpDesc& router,
+                           const OnecatMoeExl3ForwardDesc& d, const Chunk& c, WaveScratch extra,
+                           OnecatStream stream, OnecatStream tail, OnecatEvent fork, OnecatEvent done) {
+  detail::ScopedDevice guard(detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(guard.err);
+  const auto cu = detail::unwrap_stream(stream);
+  const int m = c.tokens, slots = m * kTop, i = d.intermediate_size;
+  const int split = c.policy.split, cut = m == 5 ? 11 : 13;
+  const auto* x = static_cast<const half*>(d.hidden_states);
+  const auto* codes = static_cast<const unsigned*>(d.codes);
+  const Routes r{reinterpret_cast<const uint4*>(d.meta), static_cast<const half*>(d.scales),
+                 d.expert_ids, d.codes_bytes / 4, kHidden, i, kExperts, kExperts, kTop, slots};
+  auto* ws = static_cast<unsigned char*>(d.workspace);
+  auto* a = static_cast<half*>(d.workspace);
+  auto* gate = reinterpret_cast<float*>(ws + slots * c.layout.gate);
+  auto* tiles = reinterpret_cast<uint4*>(ws + slots * c.layout.tiles);
+  auto* rows = reinterpret_cast<int16_t*>(tiles + slots);
+  const Plan p{tiles, rows, reinterpret_cast<int*>(rows + 2 * slots)};
+  const RoutedScales post{r.scales, p.scale_rows(slots), kHidden, i, kTop, slots};
+  auto* act = reinterpret_cast<half*>(ws + extra.act);
+  auto* down = reinterpret_cast<float*>(ws + extra.down);
+  auto* masks = reinterpret_cast<int16_t*>(ws + extra.masks);
+  auto* pairs = reinterpret_cast<float2*>(router.ws_scores_fp32);
+  direct_scores<<<kExperts / 8, 256, 0, cu>>>(x, static_cast<const half*>(router.w_fp16),
+                                             router.bias_fp32, pairs, m);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  elect_prepare<<<1 + m * (kHidden / 128), 192, 0, cu>>>(
+      r, p, x, a, pairs, router.out_ids, router.out_weights, cut, masks);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+
+  const Matrix w13{codes, tiles, rows, p.count, a, gate, kHidden, i, slots};
+  const Matrix w2{codes, tiles, rows, p.count, act, down, i, kHidden, slots};
+  auto status = edge(stream, tail, fork);
+  if (status != ONECAT_OK) return status;
+  for (int w = 0; w < 2; ++w) {
+    const auto st = w ? detail::unwrap_stream(tail) : cu;
+    const int first = w ? cut : 0, count = w ? slots - cut : cut;
+    wave_project<true>(w13, first, count, split, st);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    auto mask = post;
+    mask.rows = masks + w * slots;
+    const int blocks = slots * i / 128;
+    if (i == 512) zip_activate<512><<<blocks, 32, 0, st>>>(mask, gate, act, split, kLimit);
+    else zip_activate<640><<<blocks, 32, 0, st>>>(mask, gate, act, split, kLimit);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    wave_project<false>(w2, first, count, 1, st);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+  }
+  status = edge(tail, stream, done);
+  if (status != ONECAT_OK) return status;
+  status = onecat_stream_wait_event(stream, d.shared_done_event);
+  if (status != ONECAT_OK) return status;
+  const auto* shared = static_cast<const half*>(d.shared_out_fp16);
+  const dim3 grid(kHidden / 128, m);
+  if (m == 6)
+    exl3_reduce_six<6><<<grid, 192, 0, cu>>>(post, down, d.expert_weights, shared, d.output_fp32, 1);
+  else
+    exl3_reduce_six<0><<<grid, 192, 0, cu>>>(post, down, d.expert_weights, shared, d.output_fp32, 1);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+}  // namespace onecat::exl3::zip
+#endif
+
+extern "C" OnecatStatus onecat_moe_exl3_route_fp32(
+    const OnecatMoeRouterSqrtSpDesc* router, const OnecatMoeExl3ForwardDesc* d,
+    OnecatStream stream, OnecatStream tail, OnecatEvent fork, OnecatEvent done) {
+  if (!router || !d || d->num_tokens < 0 || router->num_tokens != d->num_tokens) {
+    onecat::detail::set_last_error("EXL3 route: null descriptor or invalid token counts");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!d->num_tokens) return ONECAT_OK;
+#if ONECAT_EXL3_FLOW_ZIP
+  using namespace onecat::exl3::zip;
+  const auto valid = onecat::exl3::validate(d);
+  if (valid != ONECAT_OK) return valid;
+  if (!router->w_fp16 || !router->ws_scores_fp32 ||
+      router->x_fp16 != d->hidden_states || router->out_ids != d->expert_ids ||
+      router->out_weights != d->expert_weights || router->num_experts != d->num_experts ||
+      router->hidden_size != d->hidden_size || router->top_k != d->top_k ||
+      !std::isfinite(router->routed_scaling_factor) ||
+      (reinterpret_cast<uintptr_t>(router->bias_fp32) & 3) ||
+      (reinterpret_cast<uintptr_t>(router->ws_scores_fp32) & 7) ||
+      (reinterpret_cast<uintptr_t>(router->w_fp16) & 1) ||
+      !valid_edges(stream, tail, fork, done, d->shared_done_event)) {
+    onecat::detail::set_last_error("EXL3 route: invalid router, descriptor pairing or stream edges");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // Bias and the asynchronous shared branch are optional for the standalone
+  // operators, but required for this schedule. Their absence is a clean miss.
+  const int m = d->num_tokens, i = d->intermediate_size;
+  if (!router->bias_fp32 || !d->shared_out_fp16 || !d->shared_done_event ||
+      (m != 5 && m != 6) || (i != 512 && i != 640) || d->hidden_size != kHidden ||
+      d->num_experts != kExperts || d->local_experts != kExperts || d->top_k != kTop ||
+      d->tuning != 0 || d->swiglu_limit != kLimit || router->logits_fp32 ||
+      !router->norm_topk_prob || router->routed_scaling_factor != kScale ||
+      ((reinterpret_cast<uintptr_t>(router->x_fp16) | reinterpret_cast<uintptr_t>(router->w_fp16) |
+        reinterpret_cast<uintptr_t>(d->codes)) & 15)) return ONECAT_ERR_UNSUPPORTED;
+
+  // All byte arithmetic is bounded by the four admitted shapes. Never use
+  // ZIP for a chunked or reduced-split call, even when a tail looks eligible.
+  const auto c = onecat::exl3::next_chunk(m, kHidden, i, kTop, false, 0, d->workspace_bytes);
+  const auto p = c.policy;
+  if (c.tokens != m || p.mt != 8 || p.wide_down || p.down_split != 1 ||
+      p.split != (i == 512 ? 4 : 2) || kHidden % (128 * p.split) || i % 128)
+    return ONECAT_ERR_UNSUPPORTED;
+  const auto extra = append(c.layout, m * kTop, i);
+  if (d->workspace_bytes < extra.end) return ONECAT_ERR_UNSUPPORTED;
+  if (scores_overlap(reinterpret_cast<uintptr_t>(router->ws_scores_fp32),
+                     reinterpret_cast<uintptr_t>(d->workspace), m, extra.end)) {
+    onecat::detail::set_last_error("EXL3 route: score pairs overlap the active workspace");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+
+  // cudaErrorNotSupported also maps to UNSUPPORTED. After admission that
+  // must be fatal, never an invitation to retry the router or either wave.
+  const auto status = submit(*router, *d, c, extra, stream, tail, fork, done);
+  return status == ONECAT_ERR_UNSUPPORTED ? ONECAT_ERR_CUDA : status;
+#else
+  return ONECAT_ERR_UNSUPPORTED;
+#endif
 }
