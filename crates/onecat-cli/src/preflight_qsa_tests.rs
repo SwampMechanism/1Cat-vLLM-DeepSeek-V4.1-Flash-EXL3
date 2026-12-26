@@ -42,7 +42,7 @@ fn sharded_qsa_index_is_admitted_from_raw_tensors() {
             tp: 2,
             pp: 1,
             pp_stage: 0,
-            strict_stage: true,
+            plan_only: false,
             overlays: &PackOverlayArgs::default(),
         })?;
         let engine = EngineConfig {

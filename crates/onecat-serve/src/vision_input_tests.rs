@@ -685,7 +685,7 @@ async fn test_audio_url_ssrf_rejection_and_oversized_wav_rejection() {
 #[test]
 fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
     let meta = VisionModelMetadata {
-        arch: onecat_vision::VisionArch::DeepSeekVl,
+        arch: VisionArch::DeepSeekVl,
         patch_size: 14,
         temporal_patch_size: 1,
         merge_size: 3,
@@ -700,17 +700,12 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         max_wh_ratio: None,
     };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
-    let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
-    let prep = expand_media_prompt_with(
-        &text,
-        vec![DecodedMedia::Image {
-            image: img_wide,
-            bounds: VisionPixelBounds::default(),
-        }],
-        &meta,
-        VisionPixelBounds::default(),
-        |seg| Ok(seg.bytes().map(i32::from).collect()),
-    )
+    let image = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
+    let bounds = VisionPixelBounds::default();
+    let media = vec![DecodedMedia::Image { image, bounds }];
+    let prep = expand_media_prompt_with(&text, media, &meta, bounds, |seg| {
+        Ok(seg.bytes().map(i32::from).collect())
+    })
     .unwrap();
     assert!(
         prep.mrope_positions.is_empty(),
@@ -719,7 +714,14 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
     assert_eq!(prep.mrope_position_delta, 0);
     assert_eq!(prep.vision_images.len(), 1);
     // 840x420 -> 60x30 ViT patches -> 20x10 LLM grid -> 10*(20+1)+2 = 212 image tokens.
-    assert_eq!(prep.vision_images[0].num_vision_tokens, 212);
+    let image = &prep.vision_images[0];
+    assert_eq!(image.num_vision_tokens, 212);
+    assert_eq!(image.grid_thw, Some([1, 10, 20]));
+    assert_eq!(image.token_offset, "Describe:".len());
+    let mut expected: Vec<_> = "Describe:".bytes().map(i32::from).collect();
+    expected.extend([129_264; 212]);
+    expected.extend("Left or right?".bytes().map(i32::from));
+    assert_eq!(prep.prompt_tokens, expected);
     assert_eq!(
         prep.prompt_tokens.iter().filter(|&&t| t == 129_264).count(),
         212

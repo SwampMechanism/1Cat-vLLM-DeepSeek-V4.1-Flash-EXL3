@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Stage Verify6 + DSpark5 hardware benchmark tests.
 
 use std::path::PathBuf;
@@ -104,7 +103,8 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                         &sess,
                         Some(&comm),
                         &[1, 2, 4, 8],
-                        Some(&barrier),
+                        &[6, 12, 24, 48],
+                        |ok| { barrier.wait(); ok },
                         stream,
                     )?;
                     assert_eq!(draft_buckets, vec![1, 2, 4, 8]);
@@ -201,13 +201,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     // Seed context ring from verify6 aux capture.
                     let ctx_slots = vec![0i32; 6];
                     let ctx_pos = vec![1024, 1025, 1026, 1027, 1028, 1029];
-                    runner.dspark_commit_context_kv(
-                        &sess,
-                        Some(&comm),
-                        &ctx_slots,
-                        &ctx_pos,
-                        stream,
-                    )?;
+                    runner.dspark_commit_context_kv(&sess, &ctx_slots, &ctx_pos, stream)?;
                     ops_mem::stream_sync(stream)?;
 
                     for &db in &[1usize, 2, 4, 8] {
@@ -268,6 +262,28 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
 }
 
 #[test]
+fn verify_qpn8_workspace_is_bounded_and_only_for_cooperative_k16() {
+    use super::types::qpn8_pack_bytes;
+    for (n, k) in [
+        (1280, 5120),
+        (8192, 1280),
+        (1024, 4096),
+        (6400, 6144),
+        (5120, 15360),
+    ] {
+        for m in [9, 10, 12, 15, 16, 18, 20, 24, 32, 40] {
+            let bytes = (m * k * 2) as usize;
+            assert_eq!(qpn8_pack_bytes(m, n, k, bytes), bytes);
+            assert_eq!(qpn8_pack_bytes(m, n, k, bytes - 1), 0);
+        }
+    }
+    for m in [1, 8, 41, 48, 64, 80] {
+        assert_eq!(qpn8_pack_bytes(m, 1280, 5120, 16 << 20), 0);
+    }
+    assert_eq!(qpn8_pack_bytes(24, 5120, 576, 16 << 20), 0);
+}
+
+#[test]
 fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
     use super::engram_io::{EngramPreadPool, engram_paths, open_engram_rows};
     use super::types::DSV41_ENGRAM_ROW_BYTES as WIDTH;
@@ -296,7 +312,6 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
         br#"{"layer":1,"rows":32,"row_bytes":264,"row_bias":11}"#,
     )?;
     let (file, bias) = open_engram_rows(&path, 1, 32)?;
-    let file = file.ok_or_else(|| anyhow::anyhow!("expected local engram file"))?;
     assert_eq!(bias, 11);
     assert!(open_engram_rows(&path, 14, 32).is_err());
     let pool = EngramPreadPool::new(4)?;

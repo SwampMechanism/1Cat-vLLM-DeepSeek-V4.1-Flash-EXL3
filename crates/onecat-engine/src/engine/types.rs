@@ -30,6 +30,7 @@ use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsS
 
 pub(super) use super::host_kv_slab::SchedulerRebuildConfig;
 
+use super::rolling::{PublishedStats, RollingThroughput};
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -64,6 +65,7 @@ pub struct EngineStats {
     pub total_completion_tokens: u64,
     pub last_prefill_tps: f64,
     pub last_decode_tps: f64,
+    pub rolling: RollingThroughput,
     pub last_queue_wait_ms: f64,
     pub avg_queue_wait_ms: f64,
     pub mtp_steps: usize,
@@ -462,7 +464,7 @@ pub(crate) struct SharedState {
     pub(crate) next_req_id: AtomicU64,
     pub(crate) pd_held_prefills: AtomicUsize,
     pub(crate) pd_reserved_decodes: AtomicUsize,
-    pub(super) stats: RwLock<EngineStats>,
+    pub(super) stats: RwLock<PublishedStats>,
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
@@ -498,7 +500,7 @@ impl SharedState {
             next_req_id: AtomicU64::new(1),
             pd_held_prefills: AtomicUsize::new(0),
             pd_reserved_decodes: AtomicUsize::new(0),
-            stats: RwLock::new(stats),
+            stats: RwLock::new(PublishedStats::new(stats)),
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
             spec_round_samples: Mutex::new(Vec::new()),
@@ -601,7 +603,7 @@ impl SharedState {
 
     pub(crate) fn snapshot_stats(&self) -> EngineStats {
         self.reap_cancelled_incoming();
-        let mut st = self.stats.read().clone();
+        let mut st = self.stats.read().snapshot();
         st.waiting_reqs = st
             .waiting_reqs
             .saturating_add(self.incoming_reqs.load(Ordering::Acquire));
@@ -740,14 +742,13 @@ pub(super) fn update_stats(
     shared
         .pd_reserved_decodes
         .store(scheduler.pd_reserved_count(), Ordering::Release);
-    let mut st = shared.stats.write();
+    let mut published = shared.stats.write();
+    let st = published.update_counters(total_prompt_tokens, total_completion_tokens, spec);
     st.running_reqs = scheduler.running_count().saturating_add(lane_active);
     st.waiting_reqs = scheduler.waiting_count();
     st.kv_blocks_free = scheduler.kv_blocks_free();
     st.kv_blocks_total = scheduler.kv_blocks_total();
     st.kv_util = scheduler.kv_utilization();
-    st.total_prompt_tokens = total_prompt_tokens;
-    st.total_completion_tokens = total_completion_tokens;
     st.last_prefill_tps = last_prefill_tps;
     st.last_decode_tps = last_decode_tps;
     st.last_queue_wait_ms = scheduler.last_queue_wait_ms();
@@ -765,7 +766,6 @@ pub(super) fn update_stats(
     } else {
         0.0
     };
-    st.spec = spec.clone();
     st.prefix_cache_hit_tokens = scheduler.prefix_cache_hit_tokens();
     st.prefix_cache_total_prompt_tokens = scheduler.prefix_cache_total_prompt_tokens();
     st.prefix_cache_hits = scheduler.prefix_cache_hits();
@@ -791,7 +791,7 @@ pub(super) fn update_stats(
     let busy = st.running_reqs > 0
         || st.waiting_reqs > 0
         || shared.active_embeds.load(Ordering::Acquire) > 0;
-    drop(st);
+    drop(published);
     shared.update_busy_state(busy);
     if refresh_digest {
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(512);

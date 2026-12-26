@@ -219,10 +219,15 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
 
     let doc = Cli::try_parse_from(["onecat", "doctor", "--json"]).unwrap();
     assert!(matches!(doc.command, Commands::Doctor { json: true, .. }));
-    let pl = Cli::try_parse_from(["onecat", "plan", "--model", "/models/qwen", "--json"]).unwrap();
+    let pl = Cli::try_parse_from(
+        "onecat plan --model stage1 --pp 2 --pp-stage 1 --json".split_whitespace(),
+    )
+    .unwrap();
     assert!(matches!(
         pl.command,
         Commands::Plan {
+            pp: 2,
+            pp_stage: 1,
             json: true,
             max_context: None,
             max_concurrency: None,
@@ -540,6 +545,105 @@ fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
     assert_eq!(prefill, vec!["http://127.0.0.1:18001".to_string()]);
     assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
     assert_eq!(port, 18000);
+}
+
+#[test]
+fn ep_top6_is_an_atomic_pack_only_opt_in() {
+    let base = ["onecat", "pack", "--model=m", "--out=p"];
+    let flags = [
+        "--exl3-ep-top6=hits.json",
+        "--exl3-ep-bank-bytes=13,17,19,23",
+        "--exl3-ep-slots=96",
+    ];
+    for mask in 0..8 {
+        let subset = flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &flag)| (mask & (1 << i) != 0).then_some(flag));
+        let pack = base.into_iter();
+        let tp = Cli::try_parse_from(pack.clone().chain(subset.clone()));
+        assert_eq!(tp.is_ok(), mask == 0);
+        let ep = Cli::try_parse_from(pack.chain(["--exl3-ep"]).chain(subset));
+        assert_eq!(ep.is_ok(), matches!(mask, 0 | 7));
+    }
+    for flag in [
+        "--qpn2",
+        "--refresh-tokenizer",
+        "--dflash2-dir=d",
+        "--mmproj=m",
+        "--embed-from=e",
+    ] {
+        let args = base.into_iter().chain(["--exl3-ep", flag]).chain(flags);
+        assert!(Cli::try_parse_from(args).is_err(), "{flag}");
+    }
+    for cmd in ["plan", "bench", "serve"] {
+        let args = ["onecat", cmd, "--model=m"].into_iter().chain(flags);
+        assert!(Cli::try_parse_from(args).is_err(), "{cmd}");
+    }
+}
+
+#[test]
+fn ep_top6_validates_and_preserves_rank_order_and_wide_budgets() {
+    let base = ["onecat", "pack", "--model=m", "--out=p", "--exl3-ep"];
+    let parse = |bytes: &str, slots: &str| {
+        Cli::try_parse_from(base.into_iter().chain([
+            "--exl3-ep-top6=hits.json",
+            "--tp=2",
+            "--pp=2",
+            "--pp-stage=1",
+            "--dspark-dir=d",
+            "--exl3-ep-bank-bytes",
+            bytes,
+            "--exl3-ep-slots",
+            slots,
+        ]))
+    };
+    let Commands::Pack {
+        ep_top6,
+        exl3_ep,
+        tp,
+        ..
+    } = parse("9007199254740993,17", "192").unwrap().command
+    else {
+        panic!("expected pack");
+    };
+    let (path, limits, slots) = ep_top6.resolve(exl3_ep, tp).unwrap().unwrap();
+    assert_eq!(path, std::path::Path::new("hits.json"));
+    assert_eq!(limits, [9_007_199_254_740_993, 17]);
+    assert_eq!(slots, 192);
+    assert!(ep_top6.resolve(false, tp).is_err());
+    for wrong_tp in [1, 3, 4, 8] {
+        assert!(ep_top6.resolve(true, wrong_tp).is_err());
+    }
+    for bytes in [
+        "0,1",
+        "1,,2",
+        "1,",
+        "1,-2",
+        "1,1.5",
+        "1,18446744073709551616",
+    ] {
+        assert!(parse(bytes, "192").is_err(), "{bytes}");
+    }
+    assert!(parse("1,2", "0").is_err());
+    let Commands::Pack { ep_top6, .. } = Cli::try_parse_from(base).unwrap().command else {
+        panic!("expected pack");
+    };
+    assert!(ep_top6.resolve(true, 4).unwrap().is_none());
+}
+
+#[test]
+fn exl3_stage_and_overlay_gates() {
+    let args = ["onecat", "plan", "--model=m", "--pp=2", "--pp-stage=1"];
+    assert!(matches!(
+        Cli::try_parse_from(args).unwrap().command,
+        Commands::Plan { pp_stage: 1, .. }
+    ));
+    let pack = ["onecat", "pack", "--model", "m", "--out", "p", "--exl3-ep"];
+    assert!(Cli::try_parse_from(pack).is_ok());
+    for option in ["--mmproj", "--dflash2-dir", "--embed-from"] {
+        assert!(Cli::try_parse_from(pack.into_iter().chain([option, "other"])).is_err());
+    }
 }
 
 #[test]

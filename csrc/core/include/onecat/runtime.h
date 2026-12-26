@@ -14,6 +14,8 @@ extern "C" {
 // ---- Hardware Probe ----
 OnecatStatus onecat_device_count(int32_t* out_count);
 OnecatStatus onecat_device_query(int32_t device_id, OnecatDeviceInfo* out_info);
+// Stable physical identity for PP admission across different visibility masks.
+OnecatStatus onecat_device_uuid(int32_t device_id, uint8_t* out_uuid_16);
 
 // ---- Device Session (owns cuBLAS/cuBLASLt handles & primary streams) ----
 OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess);

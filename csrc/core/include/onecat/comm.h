@@ -59,10 +59,14 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
 
-// Broadcast raw bytes from `root_rank` across peers (used by .1cw weight loader
-// for 100+ GB/s NVLink shared-weight replication).
+// Broadcast raw bytes from `root_rank` across peers. Graph-capturable on device P2P.
 OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                                    int32_t root_rank, OnecatStream stream);
+
+// Loader only, not graph-capturable. All local ranks join, even with zero bytes.
+// Local P2P replicates from rank zero with coordinated size and CUDA error checks.
+OnecatStatus onecat_comm_broadcast_weights(OnecatComm comm, void* buf, size_t nbytes,
+                                           OnecatStream stream);
 
 // AllGather along leading dimension (`send_count` elements per rank).
 OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,

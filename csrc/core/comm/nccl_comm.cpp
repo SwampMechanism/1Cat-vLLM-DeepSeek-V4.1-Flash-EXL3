@@ -414,6 +414,16 @@ OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                     "ncclBroadcast");
 }
 
+OnecatStatus onecat_comm_broadcast_weights(OnecatComm comm, void* buf, size_t nbytes,
+                                           OnecatStream stream) {
+  // The loader joins all ranks before calling; do not return early on
+  // rank-local errors or a zero length while a peer can still be waiting.
+  if (comm && comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
+    return onecat::comm::p2p_broadcast(comm, buf, nbytes, 0, stream, true);
+  }
+  return onecat_comm_broadcast(comm, buf, nbytes, 0, stream);
+}
+
 OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream) {
@@ -435,6 +445,10 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
         "onecat_comm_all_gather: unsupported dtype %d",
         static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (comm->world_size <= 0 || send_count > SIZE_MAX / elem_bytes / comm->world_size) {
+    onecat::detail::set_last_error("onecat_comm_all_gather: byte extent overflow");
+    return ONECAT_ERR_INVALID_ARG;
   }
 
   if (comm->backend == onecat::comm::CommBackend::SINGLE_GPU) {
@@ -486,6 +500,10 @@ OnecatStatus onecat_comm_all_to_all(OnecatComm comm, const void* send_buf,
         "onecat_comm_all_to_all: unsupported dtype %d",
         static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (comm->world_size <= 0 || slice_count > SIZE_MAX / elem_bytes / comm->world_size) {
+    onecat::detail::set_last_error("onecat_comm_all_to_all: byte extent overflow");
+    return ONECAT_ERR_INVALID_ARG;
   }
   const size_t slice_bytes = slice_count * elem_bytes;
 

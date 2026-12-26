@@ -15,6 +15,9 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "dense_tiled_hmma.cuh"
+#if defined(ONECAT_TARGET12_FP8) && ONECAT_TARGET12_FP8
+#include "fp8_qpn8_target12.cuh"
+#endif
 
 namespace {
 
@@ -1009,6 +1012,19 @@ OnecatStatus launch_fp8_qpn8_small_m(
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel(dp)");
     }
 
+#if defined(ONECAT_TARGET12_FP8) && ONECAT_TARGET12_FP8
+    // Only the plain FP16-input, single-weight projection. Do not treat a
+    // packed activation, a BA tail or a multi-output request as a plain GEMM.
+    if (push_world == 0 && n_ba == 0 && !ba_fp16_weight && !out_ba &&
+        !a_k16 && !out_k16 && mw.num_weights == 1 && mo.num_outs == 1 &&
+        mw.w_n[0] == n_out && mo.out_n[0] == n_out) {
+      const auto st = target12_fp8::try_project(
+          a_fp16, mw.codes[0], mw.scales[0], mo.outs[0], m, n_out, k,
+          mw.block_n, mw.block_k, cu_stream);
+      if (st != ONECAT_ERR_UNSUPPORTED) return st;
+    }
+#endif
+
     // Standard / Multi-Output M <= 8
     auto launch_std = [&]<int FixedKVal, int TileVal, int SplitVal>() {
       const dim3 grid(static_cast<unsigned>(n_out / TileVal), 1u);
@@ -1085,7 +1101,12 @@ OnecatStatus launch_fp8_qpn8_small_m(
       launch_std.template operator()<0, 32, 16>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
-    if (n_tiles > 160 && (groups_k16 % 8) == 0) {
+    bool wide = n_tiles > 160;
+#if defined(ONECAT_ATLAS_ENGRAM)
+    // Keep split-12 for TP4 WKV: split-8 can change the last FP16 bit.
+    wide &= multi_out || n_out != 6400 || k != 6144 || mw.block_n != 32 || mw.block_k != 32;
+#endif
+    if (wide && (groups_k16 % 8) == 0) {
       launch_std.template operator()<0, 32, 8>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }

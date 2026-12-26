@@ -32,6 +32,26 @@ pub(super) fn check_verbatim_loop(tokens: &[i32]) -> Option<(usize, usize)> {
     detect_verbatim_loop(tokens)
 }
 
+/// PP may prelaunch the next verify before staging these tokens. Check the same
+/// stride boundaries as commit, including a stop *inside* the accepted suffix.
+pub(super) fn stops_in_suffix(generated: &[i32], accepted: &[i32]) -> bool {
+    let first = (generated.len() + 1)
+        .max(MIN_GENERATED_TOKENS)
+        .next_multiple_of(CHECK_STRIDE);
+    let end = generated.len() + accepted.len();
+    if first > end || !loop_guard_enabled() {
+        return false;
+    }
+    // Only the minimum number of full cycles matters for the yes/no decision.
+    let span = (MAX_PERIOD * MIN_CYCLE_REPEATS).max(MIN_REPEATED_SPAN + MAX_PERIOD);
+    let start = generated.len().saturating_sub(span);
+    let mut tail = generated[start..].to_vec();
+    tail.extend_from_slice(accepted);
+    (first..=end)
+        .step_by(CHECK_STRIDE)
+        .any(|n| detect_verbatim_loop(&tail[..n - start]).is_some())
+}
+
 /// Detects an exact consecutive repeating cycle at the tail of `tokens`, returning
 /// `Some((period_tokens, consecutive_repeats))` ONLY when:
 /// - `period in 1..=256`,
@@ -93,6 +113,14 @@ mod tests {
         // Single token repeated 512 times -> detected cleanly.
         let single = vec![42; 512];
         assert_eq!(detect_verbatim_loop(&single), Some((1, 512)));
+    }
+
+    #[test]
+    fn prelaunch_checks_the_commit_stride_even_when_the_bonus_breaks_the_cycle() {
+        let history = vec![7; 510];
+        assert!(!stops_in_suffix(&history, &[7]));
+        assert_eq!(stops_in_suffix(&history, &[7, 7, 8]), loop_guard_enabled());
+        assert!(!stops_in_suffix(&history, &[7, 8, 7]));
     }
 
     #[test]

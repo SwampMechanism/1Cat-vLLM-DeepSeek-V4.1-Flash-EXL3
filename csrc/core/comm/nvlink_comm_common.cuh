@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -122,6 +123,28 @@ struct CpuBarrier {
   int32_t arrived = 0;
   uint64_t generation = 0;
   bool aborted = false;
+  // A waiter may read this result after the next generation has begun.
+  cudaError_t errors[2] = {cudaSuccess, cudaSuccess};
+  int32_t readers = 0;
+
+  // An external abort may race the ready rendezvous. Pin every reader
+  // before submission; even a producer woken by abort must outlive those reads.
+  bool begin_reads(int32_t world_size, cudaError_t& status) {
+    const bool ready = arrive_and_wait(world_size, nullptr, &status);
+    std::unique_lock<std::mutex> lk(mu);
+    if (!ready || aborted) {
+      cv.wait(lk, [&] { return readers == 0; });
+      return false;
+    }
+    if (status == cudaSuccess) ++readers;
+    return true;
+  }
+
+  void end_reads(bool failed) {
+    std::unique_lock<std::mutex> lk(mu);
+    if (--readers == 0) cv.notify_all();
+    if (failed) cv.wait(lk, [&] { return readers == 0; });
+  }
 
   void abort() {
     std::lock_guard<std::mutex> lk(mu);
@@ -129,10 +152,14 @@ struct CpuBarrier {
     cv.notify_all();
   }
 
-  bool arrive_and_wait(int32_t world_size, uint64_t* out_gen = nullptr) {
+  bool arrive_and_wait(int32_t world_size, uint64_t* out_gen = nullptr,
+                       cudaError_t* status = nullptr) {
     std::unique_lock<std::mutex> lk(mu);
     if (aborted) return false;
     const uint64_t my_gen = generation;
+    auto& first = errors[my_gen & 1u];
+    if (!arrived) first = cudaSuccess;
+    if (status && first == cudaSuccess) first = *status;
     if (++arrived == world_size) {
       arrived = 0;
       ++generation;
@@ -142,6 +169,7 @@ struct CpuBarrier {
     }
     if (aborted) return false;
     if (out_gen) *out_gen = my_gen;
+    if (status) *status = first;
     return true;
   }
 };
@@ -264,7 +292,28 @@ struct CopyPath {
   }
 };
 
+// Host-only TP4 preflight. Publish the width and stable per-rank outputs once
+// for the lifetime of this group and all graphs captured against it.
+struct OrderedPushAdmission {
+  // 0: cold, -1: group veto, -2: abort, >0: admitted width.
+  std::atomic<int> result{0};
+  std::mutex mu;
+  std::condition_variable cv;
+  unsigned votes = 0;
+  int width = 0;
+  void* outputs[4] = {};
+};
+
+struct Tp4LlGroup;
+
 struct P2PGroup {
+  // Rendezvous belongs to this communicator, never a recycled host address.
+  // The mutex protects LL init and pins only; no CUDA work under this lock.
+  std::mutex ll_mu;
+  std::condition_variable ll_cv;
+  std::shared_ptr<Tp4LlGroup> ll_group;
+  bool ll_aborted = false;
+
   int32_t world_size = 0;
   bool all_p2p = false;
   bool dual_island_p2p = false;
@@ -309,6 +358,7 @@ struct P2PGroup {
 
   // Broadcast coordination (parallel P2P cudaMemcpyPeerAsync over NVLink).
   CpuBarrier bcast_barrier;
+  int bcast_slot = 0;
   void* bcast_root_buf = nullptr;
   int32_t bcast_root_dev = -1;
   size_t bcast_nbytes = 0;
@@ -333,6 +383,7 @@ struct P2PGroup {
   int32_t ptr_cache_next[kMaxP2PRanks] = {};
   CpuBarrier gather_barrier;
   const void* gather_send_ptrs[kMaxP2PRanks] = {};
+  size_t gather_bytes[kMaxP2PRanks] = {};
   const void* xchg_p0[kMaxP2PRanks] = {};
   void* xchg_p1[kMaxP2PRanks] = {};
   void* xchg_p2[kMaxP2PRanks] = {};
@@ -341,6 +392,7 @@ struct P2PGroup {
 
   // Point-to-point Send/Recv mailboxes.
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
+  OrderedPushAdmission ordered_push;
 
   ~P2PGroup() {
     if (abort_word) (void)cudaFreeHost(abort_word);
@@ -398,6 +450,50 @@ struct P2PGroup {
     }
   }
 };
+
+// Host fallback only. No early return between publication and the final
+// agreement: failed copies or event records must not strand the other ranks.
+inline OnecatStatus host_gather(OnecatComm comm, const void* send, void* recv,
+                                size_t bytes, cudaStream_t stream, cudaError_t status,
+                                bool all_to_all) {
+  auto& g = *comm->p2p_group;
+  auto& barrier = g.gather_barrier;
+  const int W = g.world_size, self = comm->rank;
+  uint64_t gen = 0;
+  if (!barrier.arrive_and_wait(W, &gen)) return ONECAT_ERR_COMM;
+  const int slot = static_cast<int>((gen >> 2) & 1u);
+  g.gather_send_ptrs[self] = send;
+  g.gather_bytes[self] = bytes;
+  if (status == cudaSuccess) status = cudaEventRecord(g.gather_ready_ev[slot][self], stream);
+  if (!barrier.begin_reads(W, status)) return ONECAT_ERR_COMM;
+  if (status != cudaSuccess) return detail::check_cuda(status, "host gather(ready)");
+  for (int p = 0; p < W; ++p) {
+    if (g.gather_bytes[p] != bytes) status = cudaErrorInvalidValue;
+  }
+  for (int p = 0; p < W && status == cudaSuccess; ++p) {
+    auto* dst = static_cast<uint8_t*>(recv) + p * bytes;
+    const auto* src = static_cast<const uint8_t*>(g.gather_send_ptrs[p]) +
+                      (all_to_all ? self * bytes : 0);
+    if (p == self) {
+      if (dst != src) status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+    } else {
+      status = cudaStreamWaitEvent(stream, g.gather_ready_ev[slot][p], 0);
+      if (status == cudaSuccess)
+        status = cudaMemcpyPeerAsync(dst, comm->device_id, src, g.device_ids[p], bytes, stream);
+    }
+  }
+  if (status == cudaSuccess) status = cudaEventRecord(g.gather_done_ev[slot][self], stream);
+  const bool copied = barrier.arrive_and_wait(W, nullptr, &status);
+  for (int p = 0; copied && p < W && status == cudaSuccess; ++p) {
+    if (p != self) status = cudaStreamWaitEvent(stream, g.gather_done_ev[slot][p], 0);
+  }
+  const bool joined = copied && barrier.arrive_and_wait(W, nullptr, &status);
+  const bool failed = !joined || status != cudaSuccess;
+  if (failed) (void)cudaStreamSynchronize(stream);
+  barrier.end_reads(failed);
+  if (!joined) return ONECAT_ERR_COMM;
+  return detail::check_cuda(status, "host gather(copy or done)");
+}
 
 // ---- SM70 PTX system-scope atomic/cache-bypass helpers (zero lmem) ----
 
@@ -1303,7 +1399,18 @@ static __device__ __forceinline__ void p2p_commit_push_gen_post_barrier(
   }
 }
 
-inline constexpr size_t kBcastLlMaxU4 = 131072u;  // 1 MiB payload (8B/u4)
+inline constexpr size_t kBcastLlMaxU4 = 4u * kAgLlChanU4;  // 1 MiB payload (8B/u4)
+inline constexpr size_t kAgLlStride = static_cast<size_t>(kAgLlBlocks) * kAgLlThreads;
+static_assert(kAgLlChanU4 % kAgLlStride == 0);
+static_assert((kBcastLlMaxU4 + 4u * kAgLlStride) * sizeof(uint4) <= kAgLlBytes);
+static_assert(kAgLlOff + kAgLlBytes <= kPairSlotBytes);
+static_assert(64 + kAgLlBlocks <= kMaxBarrierBlocks);
+
+// Match the idle AllGather/AllToAll channel, including the owning CTA.
+static __device__ __forceinline__ size_t ag_ll_signal(int rank) {
+  return kBcastLlMaxU4 + static_cast<size_t>(rank) * kAgLlStride +
+         static_cast<size_t>(blockIdx.x) * kAgLlThreads;
+}
 
 // 1-RTT Zero-Barrier NVLink P2P LL Broadcast (TP2/TP4, <= 1 MiB, 8B-aligned).
 // Shares `pair_flags[1][self][64 + blockIdx.x]` and double-buffered
@@ -1335,32 +1442,33 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_broadcast_ll_kernel(
         st_volatile_v4_u32(pb + i, pkt);
       }
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-#pragma unroll
-      for (int step = 1; step < W; ++step) {
-        const int p = (self + step < W) ? (self + step) : (self + step - W);
-        (void)p2p_ll_poll(
-            tbl, my_ag + kBcastLlMaxU4 + static_cast<size_t>(p) * kAgLlBlocks +
-                     blockIdx.x,
-            gen);
-      }
-    }
   } else {
     for (size_t i = tid; i < n8; i += stride) {
       p2p_st_u2(buf, i, p2p_ll_poll(tbl, my_ag + i, gen), a8);
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      uint4* root_ag = reinterpret_cast<uint4*>(
-          static_cast<uint8_t*>(tbl->pair_buf[slot][root_rank]) + kAgLlOff);
-      st_volatile_v4_u32(
-          root_ag + kBcastLlMaxU4 + static_cast<size_t>(self) * kAgLlBlocks +
-              blockIdx.x,
-          make_uint4(0u, gen, 0u, gen));
-    }
   }
-  if (threadIdx.x == 0) *ag_ptr = gen;
+  // A root-only ACK lets a fast non-root enter N+1 and overwrite a slow
+  // peer's N-1 AllGather slot. Exchange completion with *every* peer. Root
+  // data is its arrival signal; idle CTAs need an explicit signal even there.
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const bool idle = tid >= n8;
+    if (self != root_rank || idle) {
+#pragma unroll
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        auto* peer = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
+        st_volatile_v4_u32(peer + ag_ll_signal(self), make_uint4(0u, gen, 0u, gen));
+      }
+    }
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      if (p != root_rank || idle) (void)p2p_ll_poll(tbl, my_ag + ag_ll_signal(p), gen);
+    }
+    *ag_ptr = gen;
+  }
 }
 
 }  // namespace onecat::comm

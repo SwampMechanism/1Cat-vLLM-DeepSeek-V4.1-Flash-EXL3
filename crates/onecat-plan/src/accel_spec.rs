@@ -373,6 +373,16 @@ pub(crate) fn resolve_drafter_presence(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
 ) -> DrafterPresence {
+    // The admitted EXL3 PP contract overrides stale pack_meta or a sibling draft.
+    // PP1 validates its own DSpark sidecar; PP0 only schedules and verifies.
+    if model_cfg.family == ModelFamily::DeepseekV41
+        && model_cfg.quant_scheme == crate::QuantScheme::Exl3Mul1
+    {
+        return DrafterPresence {
+            has_dspark: config.mtp_steps == crate::exl3::DRAFT_STEPS,
+            ..Default::default()
+        };
+    }
     let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
         config.pack_dir.as_path()
     } else {
@@ -600,9 +610,9 @@ pub(crate) fn resolve_spec(
                 (
                     AccelDecision::active(
                         SpecAccelPolicy::DSparkMarkov,
-                        format!(
-                            "DSpark-{dk} ({mode}) + persistent 5-step BF16 Markov drafter ({n_layers}L)"
-                        ),
+                        // The backend can run a persistent grid or a chain of
+                        // stream-ordered kernels; the plan cannot infer which.
+                        format!("DSpark-{dk} ({mode}) + 5-step Markov drafter ({n_layers}L)"),
                     ),
                     dk,
                 )

@@ -13,6 +13,8 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "comm/nvlink_sharded_ll.cuh"
+#include "onecat/ops_gemm.h"
+#include "onecat/runtime.h"
 #include "../common/sm70_weight_loaders.cuh"
 
 namespace {
@@ -1147,14 +1149,15 @@ __global__ __launch_bounds__(256, 4) void fp16_compressor_tp4_m16_kernel(
 
 }  // namespace
 
-extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
+static OnecatStatus qkv_sharded(
     OnecatSession sess, OnecatComm comm, const void* x_fp16,
     const void* wqa_codes, const float* wqa_scales, const void* wkv_codes,
     const float* wkv_scales, const void* q_norm_w_fp16, const void* wqb_codes,
     const float* wqb_scales, const void* idx_codes, const float* idx_scales,
     void* q_lat_fp16, void* kv_lat_fp16, void* q_out_fp16, void* idx_out_fp16,
     float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t block_n,
-    int32_t block_k, float norm_eps, OnecatStream stream) {
+    int32_t block_k, float norm_eps, OnecatStream stream,
+    OnecatEvent ready, OnecatStream side) {
   const int dev_id = onecat::sm70::resolve_device(sess, stream);
   onecat::detail::ScopedDevice dev_guard(dev_id);
   if (dev_guard.err != cudaSuccess) {
@@ -1184,6 +1187,11 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
         "onecat_dense_fp8_qpn8_qkv_chain_sharded_m8: requires TP4/TP8 NVLink "
         "P2P comm");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (side && (peers.world_size != 4 || onecat::detail::unwrap_stream_device(side) != dev_id ||
+               onecat::detail::unwrap_stream_device(stream) != dev_id)) {
+    onecat::detail::set_last_error("sharded QKV fork requires TP4 and same-device streams");
+    return ONECAT_ERR_INVALID_ARG;
   }
   if (!x_fp16 || !wqa_codes || !wqa_scales || !wkv_codes || !wkv_scales ||
       !q_norm_w_fp16 || !wqb_codes || !wqb_scales || !q_lat_fp16 ||
@@ -1234,7 +1242,16 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
         OnecatStatus st =
             check_kernel_launch("fp8_qpn8_qkv_p1_tp4_m16_kernel");
         if (st != ONECAT_OK) return st;
-        fp8_qpn8_qkv_p2_tp4_m16_kernel<false><<<p2_ctas, 128, 0, cu_stream>>>(
+        // Only P1 is collective. One chunk, no reuse of its RMS scratch
+        // until the caller has rejoined P2. No LL work ever moves to side.
+        if (side) {
+          st = onecat_event_record(ready, stream);
+          if (st != ONECAT_OK) return st;
+          st = onecat_stream_wait_event(side, ready);
+          if (st != ONECAT_OK) return st;
+        }
+        const auto p2 = side ? onecat::detail::unwrap_stream(side) : cu_stream;
+        fp8_qpn8_qkv_p2_tp4_m16_kernel<false><<<p2_ctas, 128, 0, p2>>>(
             q_norm_ws, wqb_codes, wqb_scales, idx_codes, idx_scales,
             qo_base + static_cast<size_t>(m0) * 8192, io_cur, mc, block_n,
             block_k);
@@ -1284,6 +1301,32 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
       static_cast<half*>(q_out_fp16), static_cast<half*>(idx_out_fp16), m,
       block_n, block_k);
   return check_kernel_launch("fp8_qpn8_qkv_p2_tp8_m8_kernel");
+}
+
+extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
+    OnecatSession sess, OnecatComm comm, const void* x, const void* qa,
+    const float* qas, const void* kv, const float* kvs, const void* norm,
+    const void* qb, const float* qbs, const void* idx, const float* idxs,
+    void* ql, void* kl, void* qo, void* io, float* ws, size_t bytes,
+    int32_t m, int32_t bn, int32_t bk, float eps, OnecatStream stream) {
+  return qkv_sharded(sess, comm, x, qa, qas, kv, kvs, norm, qb, qbs, idx, idxs,
+                     ql, kl, qo, io, ws, bytes, m, bn, bk, eps, stream, nullptr, nullptr);
+}
+
+extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_fork(
+    OnecatSession sess, OnecatComm comm, const void* x, const void* qa,
+    const float* qas, const void* kv, const float* kvs, const void* norm,
+    const void* qb, const float* qbs, const void* idx, const float* idxs,
+    void* ql, void* kl, void* qo, void* io, float* ws, size_t bytes,
+    int32_t m, int32_t bn, int32_t bk, float eps, OnecatStream stream,
+    OnecatEvent ready, OnecatStream side) {
+  if (!sess || !comm || !side || !ready || !stream || side == stream || m < 1 || m > 8 ||
+      (idx || idxs || io) != (idx && idxs && io)) {
+    onecat::detail::set_last_error("invalid sharded QKV fork, index or width");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return qkv_sharded(sess, comm, x, qa, qas, kv, kvs, norm, qb, qbs, idx, idxs,
+                     ql, kl, qo, io, ws, bytes, m, bn, bk, eps, stream, ready, side);
 }
 
 extern "C" OnecatStatus onecat_dense_fp8_qpn8_sharded_ag_m8(

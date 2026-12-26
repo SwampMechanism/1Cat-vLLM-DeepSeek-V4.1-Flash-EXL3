@@ -188,6 +188,10 @@ impl OnecwTensorMeta {
             "int8" | "i8" => Ok(OnecatDtype::ONECAT_DTYPE_INT8),
             "uint8" | "u8" => Ok(OnecatDtype::ONECAT_DTYPE_UINT8),
             "int32" | "i32" => Ok(OnecatDtype::ONECAT_DTYPE_INT32),
+            // ABI v2 has no unsigned 32-bit tag. Preserve the raw LE u32 words.
+            "uint32" if self.layout == crate::EXL3_MUL1_LAYOUT => {
+                Ok(OnecatDtype::ONECAT_DTYPE_INT32)
+            }
             "int64" | "i64" => Ok(OnecatDtype::ONECAT_DTYPE_INT64),
             "nvfp4" | "nvfp4_e2m1" => Ok(OnecatDtype::ONECAT_DTYPE_NVFP4_E2M1),
             "mxfp4" | "mxfp4_e2m1" => Ok(OnecatDtype::ONECAT_DTYPE_MXFP4_E2M1),
@@ -226,7 +230,11 @@ impl OnecwTensorMeta {
 
     pub fn parse_layout(&self) -> Result<OnecatQuantLayout> {
         match self.layout.to_ascii_lowercase().as_str() {
-            "row_major" | "" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR),
+            // Validated EXL3 blobs are opaque to the generic arena/repacker. The
+            // manifest retains their exact layout for the routed-expert consumer.
+            "row_major" | "" | crate::EXL3_MUL1_LAYOUT => {
+                Ok(OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR)
+            }
             "nvfp4_raw" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW),
             "nvfp4_qpn2" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2),
             "nvfp4_turbomind" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_TURBOMIND),
@@ -302,6 +310,28 @@ mod tests {
             fnv64: 0,
             global_scale: 1.0,
         }
+    }
+
+    #[test]
+    fn atlas_v1_routed_metadata_is_opaque_and_chunk_hashes_are_unchanged() -> Result<()> {
+        assert_eq!((ONECW_VERSION, ONECW_HEADER_BYTES), (1, 80));
+        // A K2.5 expert at code word zero, first scale row, reserved word zero.
+        // Use literal v1 storage tags and bytes, not values produced by the writer.
+        let meta = dummy_meta("uint32", "exl3_mul1_v1");
+        assert_eq!(meta.parse_dtype()?, OnecatDtype::ONECAT_DTYPE_INT32);
+        assert_eq!(
+            meta.parse_layout()?,
+            OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR
+        );
+        assert!(dummy_meta("uint32", "row_major").parse_dtype().is_err());
+        let row = [0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0];
+        let owned = crate::validate_exl3_mul1_v1(&row, 3_072_000, 34_560, 1, 5120, 640)?;
+        assert_eq!(owned, 1);
+        for split in 0..=row.len() {
+            let state = fnv1a_64_update(FNV1A_64_BASIS, &row[..split]);
+            assert_eq!(fnv1a_64_update(state, &row[split..]), 0xed3a_3c8c_2a52_f1c0);
+        }
+        Ok(())
     }
 
     #[test]

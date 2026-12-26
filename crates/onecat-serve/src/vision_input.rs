@@ -14,7 +14,7 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
+    RgbImage, VisionAdapterConfig, VisionArch, VisionModelMetadata, build_mrope_3d_positions,
     decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
@@ -28,6 +28,8 @@ use crate::media_policy::{
 
 #[path = "audio_input.rs"]
 mod audio_input;
+#[path = "vision_admission.rs"]
+mod vision_admission;
 #[path = "vision_bounds.rs"]
 mod vision_bounds;
 #[cfg(test)]
@@ -46,6 +48,7 @@ pub use audio_input::{
     parse_audio_part, parse_audio_url, unsupported_audio_encoder_error,
 };
 pub use onecat_vision::{AudioFeatures, AudioMelConfig, MAX_AUDIO_BYTES};
+pub(crate) use vision_admission::resolve_vision_admission;
 pub use vision_cache::{PictureCache, PreparedPicture};
 
 /// Safety cap on fetched/decoded single media frame payloads & max concurrent CPU decode tasks.
@@ -572,7 +575,7 @@ pub fn expand_media_prompt_with<F>(
     decoded_media: Vec<DecodedMedia>,
     meta: &VisionModelMetadata,
     request_bounds: VisionPixelBounds,
-    mut encode_segment: F,
+    mut encode: F,
 ) -> Result<PreparedMultimodalPrompt>
 where
     F: FnMut(&str) -> Result<Vec<i32>>,
@@ -581,12 +584,25 @@ where
     let mut vision_images = Vec::with_capacity(decoded_media.len());
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
 
-    if decoded_media.is_empty() {
+    let deepseek = meta.arch == VisionArch::DeepSeekVl;
+    let mut encode_segment = |segment: &str| {
+        let ids = encode(segment)?;
+        if deepseek && ids.contains(&meta.image_token_id) {
+            bail!("reserved DeepSeek-V4.1 image token outside an image block");
+        }
+        Ok(ids)
+    };
+    if decoded_media.is_empty() && !deepseek {
         prompt_tokens.extend(encode_segment(
             &vision_expand::unescape_literal_media_placeholders(rendered_text),
         )?);
     } else {
-        let segments = vision_expand::split_media_placeholders(rendered_text);
+        let segments = if deepseek {
+            vision_admission::check_image_placeholders(rendered_text)?;
+            rendered_text.split(VISION_PLACEHOLDER).collect()
+        } else {
+            vision_expand::split_media_placeholders(rendered_text)
+        };
         let placeholder_count = segments.len().saturating_sub(1);
         if placeholder_count != decoded_media.len() {
             bail!(
@@ -726,6 +742,15 @@ pub async fn prepare_media_prompt_async(
         state.engine.has_vision_tower(),
         &state.served_name,
     )?;
+    state.vision_admission.map_err(anyhow::Error::msg)?;
+    if state.vision_meta.arch == VisionArch::DeepSeekVl {
+        vision_admission::validate_images(
+            &state.vision_meta,
+            media_parts,
+            rendered_text,
+            request_bounds,
+        )?;
+    }
     let policy = &state.ops.config.media_policy;
     let desk = PictureDesk {
         cache: &state.pictures,

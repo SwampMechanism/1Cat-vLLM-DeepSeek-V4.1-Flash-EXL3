@@ -3,10 +3,13 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: DeepSeek-V4.1 Cooperative & HMMA884 MLA
 // Attention (Prefill, Split-K Decode, Inv-RoPE, Attn Prep). Zero getenv, lmem == 0.
 
+#include "mla_attn_cache.cuh"
 #include "mla_attn_generic.cuh"
 #include "mla_common.cuh"
 
 namespace {
+
+namespace cache = onecat::mla_cache;
 
 // ----------------------------------------------------------------------------
 // 5. Multi-Head Cooperative MLA Sparse + Window-128 + Attn-Sink Attention
@@ -14,21 +17,18 @@ namespace {
 //    conflicts, K==V single read, explicit scalar accumulators -> lmem == 0!).
 // ----------------------------------------------------------------------------
 
+// Keep the by-value descriptor in parameter space when the inlined row
+// planner takes references to its window and history (including peer bases).
 template <bool UseSplitK>
 __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
-    const __half* __restrict__ q_fp16,
-    const __half* __restrict__ win_cache_fp16,
-    const __half* __restrict__ comp_cache_fp16,
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ topk_indices,
-    const float* __restrict__ attn_sink_fp32, __half* __restrict__ out_fp16,
+    const __grid_constant__ OnecatMlaAttnDesc args,
     float* __restrict__ partial_m, float* __restrict__ partial_l,
-    float* __restrict__ partial_o, int32_t num_tokens, int32_t num_q_heads,
-    int32_t max_blocks_per_seq, int32_t block_size, int32_t ratio,
-    int32_t window_size, int32_t topk, float softmax_scale,
-    int32_t num_splits) {
+    float* __restrict__ partial_o, int32_t num_splits) {
+  const auto* q_fp16 = static_cast<const half*>(args.q_fp16);
+  auto* out_fp16 = static_cast<half*>(args.out_fp16);
+  const int num_tokens = args.num_tokens, num_q_heads = args.num_q_heads;
+  const float* attn_sink_fp32 = args.attn_sink_fp32;
+  const float softmax_scale = args.softmax_scale;
   __shared__ alignas(16) __half s_k[4][512];
   __shared__ const __half* s_ptrs[4];
   __shared__ uint8_t s_valid[4];
@@ -70,32 +70,11 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
   float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
   float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
 
-  const int32_t seq = __ldg(token_to_seq + tok);
-  const int32_t pos = __ldg(positions + tok);
-  const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
-  const int32_t win_count = (seq >= 0 && pos >= 0) ? (pos - win_start + 1) : 0;
-  const int32_t comp_limit =
-      (seq >= 0 && pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
-  const int32_t comp_count =
-      (ratio > 0 && comp_cache_fp16 != nullptr && topk_indices != nullptr &&
-       comp_limit > 0)
-          ? topk
-          : 0;
-  const int32_t total_keys = win_count + comp_count;
-  const int32_t comp_bs =
-      (ratio > 0) ? max(1, block_size / ratio) : max(1, block_size);
-
-  const int32_t k_begin =
-      UseSplitK ? ((total_keys * split_id) / num_splits) : 0;
-  const int32_t k_end =
-      UseSplitK ? ((total_keys * (split_id + 1)) / num_splits) : total_keys;
-
-  const int32_t* seq_bt =
-      (seq >= 0) ? (block_table + static_cast<int64_t>(seq) * max_blocks_per_seq)
-                 : nullptr;
-  const int32_t* tok_topk =
-      (comp_count > 0) ? (topk_indices + static_cast<int64_t>(tok) * topk)
-                       : nullptr;
+  const auto keys =
+      cache::query_keys<true>(args, tok, __ldg(args.positions + tok));
+  const int32_t k_begin = UseSplitK ? (keys.total * split_id) / num_splits : 0;
+  const int32_t k_end = UseSplitK ? (keys.total * (split_id + 1)) / num_splits
+                                  : keys.total;
 
   const int32_t load_ki = tid >> 6;     // 0..3
   const int32_t load_u4 = tid & 63;     // 0..63 (64 * 8 = 512 halfs)
@@ -103,46 +82,16 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
   for (int32_t kb = k_begin; kb < k_end; kb += 4) {
     if (tid < 4) {
       const int32_t k_idx = kb + tid;
-      const __half* ptr = nullptr;
-      uint8_t valid = 0u;
-      if (k_idx < k_end && seq_bt != nullptr) {
-        if (k_idx < win_count) {
-          const int32_t wp = win_start + k_idx;
-          const int32_t lb = wp / block_size;
-          const int32_t off = wp - lb * block_size;
-          if (lb >= 0 && lb < max_blocks_per_seq) {
-            const int32_t pb = __ldg(seq_bt + lb);
-            if (pb >= 0) {
-              ptr = win_cache_fp16 +
-                    (static_cast<int64_t>(pb) * block_size + off) * 512;
-              valid = 1u;
-            }
-          }
-        } else {
-          const int32_t tk = __ldg(tok_topk + (k_idx - win_count));
-          if (tk >= 0 && tk < comp_limit) {
-            const int32_t lb = tk / comp_bs;
-            const int32_t off = tk - lb * comp_bs;
-            if (lb >= 0 && lb < max_blocks_per_seq) {
-              const int32_t pb = __ldg(seq_bt + lb);
-              if (pb >= 0) {
-                ptr = comp_cache_fp16 +
-                      (static_cast<int64_t>(pb) * comp_bs + off) * 512;
-                valid = 1u;
-              }
-            }
-          }
-        }
-      }
+      const half* ptr =
+          k_idx < k_end ? cache::key_ptr(args, keys, k_idx) : nullptr;
       s_ptrs[tid] = ptr;
-      s_valid[tid] = valid;
+      s_valid[tid] = ptr != nullptr;
     }
     __syncthreads();
 
-    uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-    if (s_valid[load_ki]) {
-      kv = __ldg(reinterpret_cast<const uint4*>(s_ptrs[load_ki]) + load_u4);
-    }
+    const uint4 kv = cache::load_key<false>(
+        s_ptrs[load_ki], load_u4 * 8, kb + load_ki >= keys.win_count,
+        args.history.packed != 0);
     *reinterpret_cast<uint4*>(&s_k[load_ki][load_u4 * 8]) = kv;
     __syncthreads();
 
@@ -335,73 +284,27 @@ __global__ __launch_bounds__(256, 4) void v41_mla_attn_combine_kernel(
 
 // ----------------------------------------------------------------------------
 // 5B. Volta SM70 TensorCore HMMA884 (WMMA 16x16x16) MLA Attention Suite
-//     - Prefill: 1 CTA/token, KC=16 double-buffered, register oacc[4],
+//     - Prefill: 1 CTA/token, KC=32 double-buffered plans, register oacc[4],
 //       optional fused inverse tail-64 RoPE -> 2 CTAs/SM, lmem == 0!
 //     - Decode (T <= 16): split-K KC=32 WMMA + combine w/ fused inv-RoPE!
-//     - Fused Attn Prep: Q RoPE + KV RMSNorm + KV RoPE + paged win write!
+//     - Fused Attn Prep: Q RoPE + KV RMSNorm + KV RoPE + paged/ring win write!
 //     - DSpark5: aux_capture, ctx_prep_ring, draft_prep, draft_attn_hmma,
 //       Markov BF16 shard step argmax, C2 verify rollback, KV block copy!
 // ----------------------------------------------------------------------------
-
-
-__device__ __forceinline__ const __half* v41_mla_key_ptr(
-    const __half* __restrict__ win_cache_fp16,
-    const __half* __restrict__ comp_cache_fp16,
-    const int32_t* __restrict__ seq_bt, const int32_t* __restrict__ tok_topk,
-    int32_t k_idx, int32_t win_start, int32_t win_count, int32_t comp_limit,
-    int32_t comp_count, int32_t max_blocks_per_seq, int32_t block_size,
-    int32_t comp_bs) {
-  if (seq_bt == nullptr || k_idx < 0 || k_idx >= win_count + comp_count) {
-    return nullptr;
-  }
-  if (k_idx < win_count) {
-    const int32_t wp = win_start + k_idx;
-    const int32_t lb = (block_size == 16) ? (wp >> 4) : (wp / block_size);
-    const int32_t off = (block_size == 16) ? (wp & 15) : (wp - lb * block_size);
-    if (lb >= 0 && lb < max_blocks_per_seq) {
-      const int32_t pb = __ldg(seq_bt + lb);
-      if (pb >= 0) {
-        return win_cache_fp16 +
-               (static_cast<int64_t>(pb) * block_size + off) * 512;
-      }
-    }
-    return nullptr;
-  }
-  const int32_t tk = __ldg(tok_topk + (k_idx - win_count));
-  if (tk >= 0 && tk < comp_limit) {
-    const int32_t lb =
-        (comp_bs == 8) ? (tk >> 3) : ((comp_bs == 16) ? (tk >> 4) : (tk / comp_bs));
-    const int32_t off =
-        (comp_bs == 8) ? (tk & 7) : ((comp_bs == 16) ? (tk & 15) : (tk - lb * comp_bs));
-    if (lb >= 0 && lb < max_blocks_per_seq) {
-      const int32_t pb = __ldg(seq_bt + lb);
-      if (pb >= 0) {
-        return comp_cache_fp16 +
-               (static_cast<int64_t>(pb) * comp_bs + off) * 512;
-      }
-    }
-  }
-  return nullptr;
-}
 
 // Prefill Volta WMMA MLA Attention (H=16, D=512, KC=32, 256 threads, 2 CTA/SM
 // with 96 KB SMEM carveout). Q is preloaded ONCE into per-warp register
 // fragments `qa[4]`, freeing SMEM completely for KC=32 keys (2x fewer softmax
 // passes, 0 Q SMEM traffic in the main loop, lmem == 0, regs <= 128).
 __global__ __launch_bounds__(256, 2) void v41_mla_attn_hmma_prefill_kernel(
-    const __half* __restrict__ q_fp16,
-    const __half* __restrict__ win_cache_fp16,
-    const __half* __restrict__ comp_cache_fp16,
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ topk_indices,
-    const float* __restrict__ attn_sink_fp32,
-    const float* __restrict__ cos_sin_cache, __half* __restrict__ out_fp16,
-    int32_t num_tokens, int32_t max_blocks_per_seq, int32_t block_size,
-    int32_t ratio, int32_t window_size, int32_t topk, int32_t max_position,
-    float softmax_scale) {
+    const __grid_constant__ OnecatMlaAttnDesc args,
+    const float* __restrict__ cos_sin_cache) {
   using namespace nvcuda;
+  const auto* q_fp16 = static_cast<const half*>(args.q_fp16);
+  auto* out_fp16 = static_cast<half*>(args.out_fp16);
+  const int num_tokens = args.num_tokens, max_position = args.max_position;
+  const float* attn_sink_fp32 = args.attn_sink_fp32;
+  const float softmax_scale = args.softmax_scale;
   constexpr int H = 16;
   constexpr int D = 512;
   constexpr int KLD = D + 8;
@@ -466,34 +369,12 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_hmma_prefill_kernel(
 #pragma unroll
   for (int ti = 0; ti < 4; ++ti) wmma::fill_fragment(oacc[ti], 0.0f);
 
-  const int32_t seq = __ldg(token_to_seq + tok);
-  const int32_t pos = __ldg(positions + tok);
-  const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
-  const int32_t win_count = (seq >= 0 && pos >= 0) ? (pos - win_start + 1) : 0;
-  const int32_t comp_limit =
-      (seq >= 0 && pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
-  const int32_t comp_count =
-      (ratio > 0 && comp_cache_fp16 != nullptr && topk_indices != nullptr &&
-       comp_limit > 0)
-          ? min(topk, comp_limit)
-          : 0;
-  const int32_t total_keys = win_count + comp_count;
-  const int32_t comp_bs =
-      (ratio > 0) ? max(1, block_size / ratio) : max(1, block_size);
-  const int32_t* seq_bt =
-      (seq >= 0)
-          ? (block_table + static_cast<int64_t>(seq) * max_blocks_per_seq)
-          : nullptr;
-  const int32_t* tok_topk =
-      (comp_count > 0) ? (topk_indices + static_cast<int64_t>(tok) * topk)
-                       : nullptr;
-  const int32_t nchunk = (total_keys + KC - 1) / KC;
+  const int32_t pos = __ldg(args.positions + tok);
+  const auto keys = cache::query_keys(args, tok, pos);
+  const int32_t nchunk = (keys.total + KC - 1) / KC;
 
   auto plan = [&](int32_t ch, int slot) {
-    const half* src = v41_mla_key_ptr(
-        win_cache_fp16, comp_cache_fp16, seq_bt, tok_topk, ch * KC + lane,
-        win_start, win_count, comp_limit, comp_count, max_blocks_per_seq,
-        block_size, comp_bs);
+    const half* src = cache::key_ptr(args, keys, ch * KC + lane);
     srcs[slot][lane] = src;
     const unsigned m = __ballot_sync(0xFFFFFFFFu, src != nullptr);
     if (lane == 0) live_mask[slot] = m;
@@ -511,26 +392,8 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_hmma_prefill_kernel(
       continue;
     }
 
-    // Load 32 key rows into ks[32][520] in 2 coalesced passes of 4 uint4s.
-    for (int half_k = 0; half_k < 2; ++half_k) {
-      uint4 v[4];
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int i = tid + u * NT;
-        const int j = half_k * 16 + (i / (D / 8));
-        const int c = (i % (D / 8)) * 8;
-        v[u] = ((lm >> j) & 1u)
-                   ? __ldg(reinterpret_cast<const uint4*>(srcs[slot][j] + c))
-                   : make_uint4(0, 0, 0, 0);
-      }
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int i = tid + u * NT;
-        const int j = half_k * 16 + (i / (D / 8));
-        const int c = (i % (D / 8)) * 8;
-        *reinterpret_cast<uint4*>(ks + j * KLD + c) = v[u];
-      }
-    }
+    cache::stage_tile<false>(ks, srcs[slot], keys.win_count - chunk * KC,
+                             args.history.packed != 0);
     __syncthreads();
 
     // 2. Q * K^T: ALL 8 warps write sc8[8][16][20] simultaneously (ONLY 3 barriers!).
@@ -665,9 +528,8 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_hmma_prefill_kernel(
   half* o_g1 = out_fp16 + (static_cast<size_t>(num_tokens) + tok) * 8 * D;
   const float* cs_row = nullptr;
   if (cos_sin_cache != nullptr) {
-    int32_t rp = pos;
-    if (rp < 0) rp = 0;
-    if (rp >= max_position) rp = max_position - 1;
+    const int32_t rp = max_position == ONECAT_MLA_ROPE_STEP
+                           ? tok : max(0, min(pos, max_position - 1));
     cs_row = cos_sin_cache + static_cast<int64_t>(rp) * 64;
   }
 #pragma unroll
@@ -704,17 +566,12 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_hmma_prefill_kernel(
 
 // Decode Volta WMMA Split-K MLA Attention (H=16, D=512, KC=32, 8 warps = 256).
 __global__ __launch_bounds__(256) void v41_mla_attn_hmma_dec_split_kernel(
-    const __half* __restrict__ q_fp16,
-    const __half* __restrict__ win_cache_fp16,
-    const __half* __restrict__ comp_cache_fp16,
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ topk_indices, __half* __restrict__ opart,
-    float* __restrict__ mpart, float* __restrict__ lpart, int32_t num_tokens,
-    int32_t max_blocks_per_seq, int32_t block_size, int32_t ratio,
-    int32_t window_size, int32_t topk, float softmax_scale) {
+    const __grid_constant__ OnecatMlaAttnDesc args, __half* __restrict__ opart,
+    float* __restrict__ mpart, float* __restrict__ lpart) {
   using namespace nvcuda;
+  const auto* q_fp16 = static_cast<const half*>(args.q_fp16);
+  const int num_tokens = args.num_tokens;
+  const float softmax_scale = args.softmax_scale;
   constexpr int H = 16;
   constexpr int D = 512;
   constexpr int KC = 32;
@@ -736,6 +593,7 @@ __global__ __launch_bounds__(256) void v41_mla_attn_hmma_dec_split_kernel(
   half* ps = reinterpret_cast<half*>(dsm + P_OFF);
   float* stage = reinterpret_cast<float*>(dsm + T_OFF);
   __shared__ unsigned live_mask;
+  __shared__ int window_left;
   __shared__ const half* srcs[KC];
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
@@ -746,44 +604,18 @@ __global__ __launch_bounds__(256) void v41_mla_attn_hmma_dec_split_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const int32_t seq = __ldg(token_to_seq + tok);
-  const int32_t pos = __ldg(positions + tok);
-  const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
-  const int32_t win_count = (seq >= 0 && pos >= 0) ? (pos - win_start + 1) : 0;
-  const int32_t comp_limit =
-      (seq >= 0 && pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
-  const int32_t comp_count =
-      (ratio > 0 && comp_cache_fp16 != nullptr && topk_indices != nullptr &&
-       comp_limit > 0)
-          ? min(topk, comp_limit)
-          : 0;
-  const int32_t total_keys = win_count + comp_count;
-  const int32_t k0 = chunk * KC;
-  if (k0 >= total_keys) {
-    if (tid < H) {
-      mpart[(static_cast<size_t>(tok) * nchunk + chunk) * H + tid] = -1e30f;
-      lpart[(static_cast<size_t>(tok) * nchunk + chunk) * H + tid] = 0.0f;
-    }
-    return;
-  }
-
+  // Only the planning warp needs the slot lookup and ring modulo. Empty
+  // splits (including graph padding) produce the same mask as an invalid page.
   if (warp == 0) {
-    const int32_t comp_bs =
-      (ratio > 0) ? max(1, block_size / ratio) : max(1, block_size);
-    const int32_t* seq_bt =
-        (seq >= 0)
-            ? (block_table + static_cast<int64_t>(seq) * max_blocks_per_seq)
-            : nullptr;
-    const int32_t* tok_topk =
-        (comp_count > 0) ? (topk_indices + static_cast<int64_t>(tok) * topk)
-                         : nullptr;
-    const half* src =
-        v41_mla_key_ptr(win_cache_fp16, comp_cache_fp16, seq_bt, tok_topk,
-                        k0 + lane, win_start, win_count, comp_limit, comp_count,
-                        max_blocks_per_seq, block_size, comp_bs);
+    const auto keys = cache::query_keys(args, tok, __ldg(args.positions + tok));
+    const int k0 = chunk * KC;
+    const half* src = cache::key_ptr(args, keys, k0 + lane);
     srcs[lane] = src;
     const unsigned m = __ballot_sync(0xFFFFFFFFu, src != nullptr);
-    if (lane == 0) live_mask = m;
+    if (lane == 0) {
+      live_mask = m;
+      window_left = keys.win_count - k0;
+    }
   }
   __syncthreads();
   const unsigned lm = live_mask;
@@ -802,26 +634,7 @@ __global__ __launch_bounds__(256) void v41_mla_attn_hmma_dec_split_kernel(
     *reinterpret_cast<uint4*>(qs + h * QLD + c) =
         __ldg(reinterpret_cast<const uint4*>(qt + h * D + c));
   }
-  // Load 32 key rows in 2 passes of 4 uint4s/thread (low register pressure).
-  for (int half_k = 0; half_k < 2; ++half_k) {
-    uint4 v[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int i = tid + u * 256;
-      const int j = half_k * 16 + (i / (D / 8));
-      const int c = (i % (D / 8)) * 8;
-      v[u] = ((lm >> j) & 1u)
-                 ? __ldcg(reinterpret_cast<const uint4*>(srcs[j] + c))
-                 : make_uint4(0, 0, 0, 0);
-    }
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int i = tid + u * 256;
-      const int j = half_k * 16 + (i / (D / 8));
-      const int c = (i % (D / 8)) * 8;
-      *reinterpret_cast<uint4*>(ks + j * KLD + c) = v[u];
-    }
-  }
+  cache::stage_tile<true>(ks, srcs, window_left, args.history.packed != 0);
   __syncthreads();
 
   if (warp < 4) {
@@ -961,9 +774,8 @@ __global__ __launch_bounds__(128) void v41_mla_attn_hmma_dec_combine_kernel(
     v1 = __half2float(__float2half_rn(v1));
     v2 = __half2float(__float2half_rn(v2));
     v3 = __half2float(__float2half_rn(v3));
-    int32_t rp = __ldg(positions + tok);
-    if (rp < 0) rp = 0;
-    if (rp >= max_position) rp = max_position - 1;
+    const int32_t rp = max_position == ONECAT_MLA_ROPE_STEP
+                           ? tok : max(0, min(__ldg(positions + tok), max_position - 1));
     const float* cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
     const int p0 = (d - (D - 64)) >> 1;
     const int p1 = p0 + 1;
@@ -987,8 +799,8 @@ __global__ __launch_bounds__(128) void v41_mla_attn_hmma_dec_combine_kernel(
   output[1] = __floats2half2_rn(v2, v3);
 }
 
-// Fused Attention Prep: Q tail-64 RoPE + KV RMSNorm(512) + KV RoPE + paged
-// window KV cache write (replaces 4 launches with 1 launch!).
+// Fused Attention Prep: Q tail-64 RoPE + KV RMSNorm(512) + KV RoPE +
+// paged or slot-owned window KV write.
 __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
     __half* __restrict__ q_inout, const __half* __restrict__ kv_raw_fp16,
     const __half* __restrict__ kv_norm_w_fp16,
@@ -998,7 +810,8 @@ __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
     const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ positions, int32_t num_tokens,
     int32_t num_q_heads, int32_t max_blocks_per_seq, int32_t block_size,
-    int32_t max_position, float norm_eps) {
+    int32_t max_position, float norm_eps,
+    const __grid_constant__ OnecatMlaWindow window) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t y_blk = static_cast<int32_t>(blockIdx.y);
@@ -1007,9 +820,8 @@ __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
   const int lane = tid & 31;
 
   const int32_t pos = __ldg(positions + tok);
-  int32_t rp = pos;
-  if (rp < 0) rp = 0;
-  if (rp >= max_position) rp = max_position - 1;
+  const int32_t rp = max_position == ONECAT_MLA_ROPE_STEP
+                         ? tok : max(0, min(pos, max_position - 1));
   const float* cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
 
   if (y_blk > 0) {
@@ -1028,7 +840,7 @@ __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
     return;
   }
 
-  // y_blk == 0: KV RMSNorm(512) + tail-64 RoPE + paged win_cache write.
+  // y_blk == 0: KV RMSNorm(512) + tail-64 RoPE + window write.
   __shared__ alignas(16) __half s_kv[512];
   __shared__ float s_red[4];
 
@@ -1064,21 +876,19 @@ __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
   __syncthreads();
 
   const int32_t seq = __ldg(token_to_seq + tok);
-  if (seq >= 0 && pos >= 0 && tid < 64) {
-    const int32_t lb = pos / block_size;
-    const int32_t off = pos - lb * block_size;
-    if (lb >= 0 && lb < max_blocks_per_seq) {
-      const int32_t pb =
-          __ldg(block_table + static_cast<int64_t>(seq) * max_blocks_per_seq +
-                lb);
-      if (pb >= 0) {
-        __half* dst =
-            win_cache_fp16 + (static_cast<int64_t>(pb) * block_size + off) * 512;
-        reinterpret_cast<uint4*>(dst)[tid] =
-            reinterpret_cast<const uint4*>(s_kv)[tid];
-      }
-    }
+  if (seq < 0 || pos < 0 || tid >= 64) return;
+  half* dst;
+  if (window.stride) {
+    half* base = cache::ring_base(win_cache_fp16, window, seq);
+    if (!base) return;
+    dst = base + int64_t(pos % window.stride) * 512;
+  } else {
+    const auto* pages = block_table + int64_t(seq) * max_blocks_per_seq;
+    dst = cache::paged_row(win_cache_fp16, pages, max_blocks_per_seq,
+                           block_size, pos);
+    if (!dst) return;
   }
+  reinterpret_cast<uint4*>(dst)[tid] = reinterpret_cast<const uint4*>(s_kv)[tid];
 }
 
 
@@ -1103,13 +913,28 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
   if (num_tokens <= 0) {
     return ONECAT_OK;
   }
-  if (!desc->q_fp16 || !desc->win_cache_fp16 || !desc->block_table ||
-      !desc->token_to_seq || !desc->positions || !desc->attn_sink_fp32 ||
-      !desc->out_fp16 || num_q_heads <= 0 || head_dim <= 0 ||
-      max_blocks_per_seq <= 0 || block_size <= 0 || window_size <= 0 ||
+  const bool needs_pages = !desc->window.stride || (ratio > 0 && topk > 0);
+  // SIMT can split the key range up to 16 ways; HMMA rounds it up to 32.
+  const int64_t width = int64_t(window_size) + (ratio > 0 ? topk : 0);
+  const int width_limit =
+      head_dim == 512 && num_q_heads != 16 ? INT_MAX / 16 : INT_MAX - 31;
+  if (!desc->q_fp16 || !desc->win_cache_fp16 || !desc->token_to_seq ||
+      !desc->positions || !desc->attn_sink_fp32 || !desc->out_fp16 ||
+      num_q_heads <= 0 || window_size <= 0 || topk < 0 || width > width_limit ||
+      (needs_pages && (!desc->block_table || max_blocks_per_seq <= 0 ||
+                       block_size <= 0)) ||
       (ratio != 0 && ratio != 1 && ratio != 2) ||
-      (use_invrope && desc->max_position <= 0)) {
+      (use_invrope && max_position <= 0 &&
+       !(max_position == ONECAT_MLA_ROPE_STEP && head_dim == 512 && cos_sin_cache))) {
     onecat::detail::set_last_error("onecat_attn_mla_fp16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!cache::valid_window(desc->window, desc->win_cache_fp16, head_dim,
+                           num_tokens, window_size) ||
+      !cache::valid_history(*desc, head_dim)) {
+    onecat::detail::set_last_error(head_dim == 512
+        ? "onecat_attn_mla_fp16: invalid window or compressed history"
+        : "onecat_attn_mla_fp16: generic attention requires legacy paged FP16");
     return ONECAT_ERR_INVALID_ARG;
   }
   const int target_dev = (sess != nullptr)
@@ -1142,8 +967,7 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
 
   // Fast Volta TensorCore WMMA path for standard TP4 geometry (H == 16, D == 512).
   if (num_q_heads == 16) {
-    const int32_t max_width = window_size + ((ratio > 0) ? topk : 0);
-    const int32_t nchunk = (max_width + 31) / 32;
+    const int32_t nchunk = static_cast<int32_t>((width + 31) / 32);
     const size_t m_bytes =
         ((static_cast<size_t>(num_tokens) * nchunk * 16u * sizeof(float) +
           255u) &
@@ -1180,12 +1004,7 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
       const dim3 grid(static_cast<unsigned int>(num_tokens),
                       static_cast<unsigned int>(nchunk));
       v41_mla_attn_hmma_dec_split_kernel<<<grid, 256, kDecSmem, cu_stream>>>(
-          static_cast<const __half*>(desc->q_fp16),
-          static_cast<const __half*>(desc->win_cache_fp16),
-          static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
-          desc->token_to_seq, desc->positions, desc->topk_indices, po, pm, pl,
-          num_tokens, max_blocks_per_seq, block_size, ratio, window_size, topk,
-          softmax_scale);
+          *desc, po, pm, pl);
       OnecatStatus st = onecat::detail::check_cuda(
           cudaGetLastError(), "v41_mla_attn_hmma_dec_split_kernel");
       if (st != ONECAT_OK) return st;
@@ -1220,13 +1039,7 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
     }
     v41_mla_attn_hmma_prefill_kernel<<<static_cast<unsigned int>(num_tokens),
                                        256, kPfSmem, cu_stream>>>(
-        static_cast<const __half*>(desc->q_fp16),
-        static_cast<const __half*>(desc->win_cache_fp16),
-        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
-        desc->token_to_seq, desc->positions, desc->topk_indices,
-        desc->attn_sink_fp32, cos_sin_cache,
-        static_cast<__half*>(desc->out_fp16), num_tokens, max_blocks_per_seq,
-        block_size, ratio, window_size, topk, max_position, softmax_scale);
+        *desc, cos_sin_cache);
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "v41_mla_attn_hmma_prefill_kernel");
   }
@@ -1261,13 +1074,7 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
                     static_cast<unsigned int>(head_groups),
                     static_cast<unsigned int>(num_splits));
     v41_mla_attn_kernel<true><<<grid, 256, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->q_fp16),
-        static_cast<const __half*>(desc->win_cache_fp16),
-        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
-        desc->token_to_seq, desc->positions, desc->topk_indices,
-        desc->attn_sink_fp32, static_cast<__half*>(desc->out_fp16), pm, pl, po,
-        num_tokens, num_q_heads, max_blocks_per_seq, block_size, ratio,
-        window_size, topk, softmax_scale, num_splits);
+        *desc, pm, pl, po, num_splits);
     st = onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_fp16(splitk)");
     if (st != ONECAT_OK) return st;
@@ -1282,13 +1089,7 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
     const dim3 grid(static_cast<unsigned int>(num_tokens),
                     static_cast<unsigned int>(head_groups));
     v41_mla_attn_kernel<false><<<grid, 256, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->q_fp16),
-        static_cast<const __half*>(desc->win_cache_fp16),
-        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
-        desc->token_to_seq, desc->positions, desc->topk_indices,
-        desc->attn_sink_fp32, static_cast<__half*>(desc->out_fp16), nullptr,
-        nullptr, nullptr, num_tokens, num_q_heads, max_blocks_per_seq,
-        block_size, ratio, window_size, topk, softmax_scale, 1);
+        *desc, nullptr, nullptr, nullptr, 1);
     st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_fp16");
   }
   if (st != ONECAT_OK) return st;
@@ -1336,12 +1137,25 @@ OnecatStatus onecat_attn_mla_prep_fp16(const OnecatMlaPrepDesc* desc,
   }
   const int32_t head_dim = (desc->head_dim > 0) ? desc->head_dim : 512;
   if (desc->num_tokens <= 0) return ONECAT_OK;
-  if (!desc->q_inout || !desc->kv_raw_fp16 || !desc->kv_norm_w_fp16 ||
-      !desc->win_cache_fp16 || !desc->cos_sin_cache || !desc->block_table ||
-      !desc->token_to_seq || !desc->positions || desc->num_q_heads <= 0 ||
-      head_dim <= 0 || desc->max_blocks_per_seq <= 0 || desc->block_size <= 0 ||
-      desc->max_position <= 0) {
+  // For a prompt-only final layer just launch y=0. This is exactly the
+  // existing window writer; only y>0 computes or dereferences a Q address.
+  const bool kv_only = head_dim == 512 && !desc->q_inout && desc->num_q_heads == 0;
+  if ((!kv_only && (!desc->q_inout || desc->num_q_heads <= 0)) ||
+      !desc->kv_raw_fp16 || !desc->kv_norm_w_fp16 || !desc->win_cache_fp16 ||
+      !desc->cos_sin_cache || !desc->token_to_seq || !desc->positions ||
+      (!desc->window.stride &&
+       (!desc->block_table || desc->max_blocks_per_seq <= 0 ||
+        desc->block_size <= 0)) ||
+      (desc->max_position <= 0 &&
+       !(desc->max_position == ONECAT_MLA_ROPE_STEP && head_dim == 512))) {
     onecat::detail::set_last_error("onecat_attn_mla_prep_fp16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!cache::valid_window(desc->window, desc->win_cache_fp16, head_dim,
+                           desc->num_tokens)) {
+    onecat::detail::set_last_error(head_dim == 512
+        ? "onecat_attn_mla_prep_fp16: invalid ring or insufficient step capacity"
+        : "onecat_attn_mla_prep_fp16: generic prep requires a paged window");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dev_guard(
@@ -1374,7 +1188,7 @@ OnecatStatus onecat_attn_mla_prep_fp16(const OnecatMlaPrepDesc* desc,
       static_cast<__half*>(desc->win_cache_fp16), desc->cos_sin_cache,
       desc->block_table, desc->token_to_seq, desc->positions, desc->num_tokens,
       desc->num_q_heads, desc->max_blocks_per_seq, desc->block_size,
-      desc->max_position, desc->norm_eps);
+      desc->max_position, desc->norm_eps, desc->window);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_prep_fp16");
 }

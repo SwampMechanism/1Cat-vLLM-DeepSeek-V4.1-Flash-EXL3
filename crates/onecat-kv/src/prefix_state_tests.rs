@@ -49,6 +49,118 @@ fn gdn_snapshot_slot_alloc_reuse_pin_and_lru_eviction() {
 }
 
 #[test]
+fn duplicate_save_cannot_recycle_a_pinned_restore_or_change_its_boundary() {
+    let mut cache = HybridPrefixCache::new_gdn(0, 2);
+    let src = cache.alloc_checkpoint_slot().unwrap();
+    cache.insert_checkpoint_with_tier(
+        7,
+        8192,
+        HybridStateKind::GdnSlot(src),
+        CheckpointTier::Periodic,
+    );
+    assert!(cache.pin(7) && cache.pin(7));
+    let other = cache.alloc_checkpoint_slot().unwrap();
+    for slot in [other, src] {
+        let evicted = cache.insert_checkpoint(7, 4096, HybridStateKind::GdnSlot(slot));
+        assert!(evicted.is_empty());
+        let e = cache.get(7).unwrap();
+        assert_eq!(e.state, HybridStateKind::GdnSlot(src));
+        assert_eq!(
+            (e.token_count, e.rebuild_tokens, e.ref_count, e.tier),
+            (8192, 8192, 2, CheckpointTier::Endpoint)
+        );
+    }
+    assert_eq!(cache.alloc_checkpoint_slot(), Some(other));
+    assert!(cache.unpin(7));
+    assert_eq!(cache.alloc_checkpoint_slot(), None);
+    assert!(cache.unpin(7));
+    assert_eq!(cache.alloc_checkpoint_slot(), Some(src));
+}
+
+#[test]
+fn physical_eviction_can_cancel_only_the_save_not_a_live_restore() {
+    let mut cache = HybridPrefixCache::new_gdn(0, 1);
+    let slot = cache.alloc_checkpoint_slot().unwrap();
+    cache.insert_checkpoint(7, 16, HybridStateKind::GdnSlot(slot));
+    assert!(cache.pin_for_save(7));
+    assert!(cache.pin(7));
+    assert!(cache.invalidate_hash(7).is_none());
+    assert!(cache.alloc_checkpoint_slot().is_none());
+    assert!(cache.unpin(7));
+    let removed = cache.invalidate_hash(7).unwrap();
+    assert_eq!((removed.readers(), removed.save_pins), (0, 1));
+    assert_eq!(cache.alloc_checkpoint_slot(), Some(slot));
+}
+
+#[test]
+fn agent_reclaims_orphan_suffix_before_older_window_then_falls_back_to_lru() {
+    let mut pool = PagedKvPool::new(3, 16, true);
+    pool.enable_state_unit_eviction();
+    pool.prefer_unanchored_tails();
+    let mut cache = HybridPrefixCache::new_gdn(0, 2);
+    for (id, n) in [(1, 16), (2, 32)] {
+        let tokens = vec![id as i32; n];
+        pool.register_sequence(id, &tokens, true).unwrap();
+        pool.append_slots(id, n).unwrap();
+        pool.commit_prefix_blocks(id, &tokens);
+        let hash = pool.compute_block_hashes(&tokens)[0];
+        let slot = cache.alloc_checkpoint_slot().unwrap();
+        cache.insert_checkpoint(hash, 16, HybridStateKind::GdnSlot(slot));
+        assert!(pool.attach_state_anchor(hash));
+        pool.free_sequence(id);
+    }
+    let old = pool.compute_block_hashes(&[1; 16])[0];
+    let newer = pool.compute_block_hashes(&[2; 32]);
+    pool.register_sequence(3, &[3; 32], true).unwrap();
+    pool.append_slots(3, 16).unwrap();
+    assert_eq!(pool.take_evicted_hashes(), [newer[1]]);
+    assert_eq!(pool.orphan_kv_blocks_reclaimed(), 1);
+    pool.append_slots(3, 16).unwrap();
+    assert_eq!(pool.last_evicted_hashes(), [old]);
+    assert_eq!(cache.sync_evictions(&mut pool), 1);
+    assert!(!cache.contains(old) && cache.contains(newer[0]));
+    assert_eq!(pool.radix.state_anchor_count(), 1);
+    assert!(pool.radix.has_state_anchor(newer[0]));
+    pool.free_sequence(3);
+    assert_eq!(pool.free_blocks(), 3);
+}
+
+#[test]
+fn concurrent_restores_keep_their_source_through_duplicate_save_and_abort() {
+    let mut hc = HybridPrefixCache::new_gdn(0, 2);
+    let src = hc.alloc_checkpoint_slot().unwrap();
+    hc.insert_checkpoint_with_tier(
+        7,
+        256,
+        HybridStateKind::GdnSlot(src),
+        CheckpointTier::Periodic,
+    );
+    assert!(hc.pin(7) && hc.pin(7));
+    let other = hc.alloc_checkpoint_slot().unwrap();
+    for slot in [other, src] {
+        assert!(
+            hc.insert_checkpoint(7, 512, HybridStateKind::GdnSlot(slot))
+                .is_empty()
+        );
+        let entry = hc.get(7).unwrap();
+        assert_eq!(
+            (entry.token_count, entry.rebuild_tokens, entry.ref_count),
+            (256, 256, 2)
+        );
+        assert_eq!(entry.tier, CheckpointTier::Endpoint);
+    }
+    hc.recycle_state_slot(src);
+    assert_eq!(hc.get(7).unwrap().state, HybridStateKind::GdnSlot(src));
+    assert_eq!(hc.alloc_checkpoint_slot(), Some(other));
+    assert!(hc.unpin(7));
+    assert!(hc.invalidate_hash(7).is_none());
+    assert_eq!(hc.alloc_checkpoint_slot(), None);
+    assert!(hc.unpin(7));
+    assert!(hc.invalidate_hash(7).is_some());
+    assert_eq!(hc.alloc_checkpoint_slot(), Some(src));
+}
+
+#[test]
 fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoints() {
     let mut cache = HybridPrefixCache::new_gdn(10, 3);
     let s0 = cache

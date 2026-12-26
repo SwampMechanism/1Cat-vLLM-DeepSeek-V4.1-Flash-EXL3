@@ -8,9 +8,10 @@ use anyhow::Result;
 use onecat_ops::DeviceInfo;
 use tracing::info;
 
-use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
+use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::{VramBudget, extra_mtp_kv_layers};
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::exl3::StageBudget;
 use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
@@ -51,6 +52,7 @@ use crate::prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 
 /// Resolves exact per-rank VRAM budget, Prefill Lane plan, `prefill_chunk`, and (when
 /// `config.max_concurrency == 0`) a VRAM-aware default `max_concurrency`.
+/// EXL3 PP2 uses the common C=4 reference on both stages instead of local auto-sizing.
 ///
 /// Explicit `config.max_concurrency > 0` is always honored verbatim; KV precision (`kv_codec`),
 /// TP size, model context ceiling, and speculative draft mechanism are never silently altered.
@@ -65,16 +67,11 @@ pub(crate) fn resolve_budget_and_concurrency(
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
+    pack_probe: Option<OnecwPackProbe>,
+    stage: Option<StageBudget>,
 ) -> Result<BudgetResolution> {
-    let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-        config.pack_dir.as_path()
-    } else {
-        model_cfg.sources.pack_dir.as_path()
-    };
-    let pack_probe = probe_onecw_pack(pack_dir);
-
-    if config.max_concurrency > 0 {
-        let eval = evaluate_for_concurrency(
+    let evaluate = |concurrency| {
+        evaluate_for_concurrency(
             config,
             model_cfg,
             first_gpu,
@@ -85,33 +82,32 @@ pub(crate) fn resolve_budget_and_concurrency(
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
-            config.max_concurrency,
-        );
+            stage,
+            concurrency,
+        )
+    };
+    if config.max_concurrency > 0 || stage.is_some() {
+        // PP0 and PP1 must agree on state slots before rendezvous. Independent
+        // VRAM searches on unequal stages cannot pick the EXL3 batch size.
+        let auto_concurrency = config.max_concurrency == 0;
+        let eval = evaluate(if auto_concurrency {
+            4
+        } else {
+            config.max_concurrency
+        });
         return Ok(BudgetResolution {
             max_concurrency: eval.max_concurrency,
             prefill_chunk: eval.prefill_chunk,
             vram: eval.vram,
             prefill_lane: eval.prefill_lane,
             prefix_gdn_slots_est: eval.prefix_gdn_slots,
-            auto_concurrency: false,
+            auto_concurrency,
         });
     }
 
     // Auto concurrency (`config.max_concurrency == 0`): probe reference `C=4` first to establish
     // the achievable context, GDN prefix snapshot, and Mini-PD tier on this host + kv_codec.
-    let ref4 = evaluate_for_concurrency(
-        config,
-        model_cfg,
-        first_gpu,
-        lane_policy,
-        spec_budget,
-        cache_policy,
-        dcp_size,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-        4,
-    );
+    let ref4 = evaluate(4);
     let native_ctx = if config.max_context > 0 {
         config.max_context
     } else if model_cfg.max_position_embeddings > 0 {
@@ -136,19 +132,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         let eval = if cand == 4 {
             ref4.clone()
         } else {
-            evaluate_for_concurrency(
-                config,
-                model_cfg,
-                first_gpu,
-                lane_policy,
-                spec_budget,
-                cache_policy,
-                dcp_size,
-                total_vram_bytes,
-                free_vram_bytes,
-                pack_probe,
-                cand,
-            )
+            evaluate(cand)
         };
         if eval.vram.num_kv_blocks >= 16
             && (best_fallback.vram.num_kv_blocks < 16
@@ -216,32 +200,14 @@ fn evaluate_for_concurrency(
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
+    stage: Option<StageBudget>,
     max_concurrency: usize,
 ) -> CandidateEval {
     let mut cfg = config.clone();
     cfg.max_concurrency = max_concurrency.max(1);
-    let min_kv_blocks = if cfg.max_context > 0 {
-        cfg.max_context.div_ceil(cfg.block_size).saturating_add(1)
-    } else {
-        512
-    };
-    let mut resolved_chunk = cfg.prefill_chunk.max(1);
-    let mut cur = evaluate_single(
-        &cfg,
-        model_cfg,
-        first_gpu,
-        lane_policy,
-        spec_budget,
-        cache_policy,
-        dcp_size,
-        resolved_chunk,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-    );
-    while cur.vram.num_kv_blocks < min_kv_blocks && resolved_chunk > 512 {
-        let next_chunk = (resolved_chunk / 2).max(512);
-        let cand = evaluate_single(
+    let min_kv_blocks = crate::exl3::min_blocks(&cfg, stage, spec_budget.1);
+    let evaluate = |chunk| {
+        evaluate_single(
             &cfg,
             model_cfg,
             first_gpu,
@@ -249,13 +215,22 @@ fn evaluate_for_concurrency(
             spec_budget,
             cache_policy,
             dcp_size,
-            next_chunk,
+            chunk,
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
-        );
-        if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks {
-            resolved_chunk = next_chunk;
+            stage,
+        )
+    };
+    let mut cur = evaluate(cfg.prefill_chunk.max(1));
+    // PP0 schedules the step. PP1 must retain the requested receive capacity,
+    // including layer-20 candidates. Only PP0 can retry through zero-page fits.
+    let can_shrink = stage.is_none() || cfg.pp_stage == 0;
+    while can_shrink && cur.vram.num_kv_blocks < min_kv_blocks && cur.prefill_chunk > 512 {
+        let cand = evaluate((cur.prefill_chunk / 2).max(512));
+        if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks
+            || (stage.is_some() && cur.vram.num_kv_blocks == 0)
+        {
             cur = cand;
         } else {
             break;
@@ -277,6 +252,7 @@ fn evaluate_single(
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
+    stage: Option<StageBudget>,
 ) -> CandidateEval {
     if model_cfg.family == ModelFamily::Qwen4Moe {
         return evaluate_qwen4_single(
@@ -309,6 +285,7 @@ fn evaluate_single(
         free_vram_bytes,
         pack_probe,
         prefix_ratio,
+        stage,
     );
     let prefill_lane = lane_policy.resolve(
         config,
@@ -440,28 +417,18 @@ pub(crate) fn bytes_per_linear_param(model_cfg: &ModelConfig) -> f64 {
             bits_or(0.5625_f64)
         }
         QuantScheme::W8A16 => bits_or(1.03125_f64),
-        QuantScheme::Fp8Block => 1.02_f64,
+        // EXL3 changes only routed weights; those are never formula-estimated.
+        QuantScheme::Fp8Block | QuantScheme::Exl3Mul1 => 1.02_f64,
         QuantScheme::Fp16 => 2.0_f64,
     }
 }
 
-/// Preserved deterministic VRAM budget for non-Qwen4 model families (`Qwen35Dense`,
-/// `DeepseekV41`, `Inkling2`, `Gemma4`, `Llama/Qwen2/Qwen3`).
-#[allow(clippy::too_many_arguments)]
-fn compute_generic_vram_budget(
+fn estimate_native_weights(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    spec_budget: (SpecAccelPolicy, usize),
-    dcp_size: usize,
-    prefill_chunk: usize,
-    total_vram_bytes: u64,
-    free_vram_bytes: u64,
+    mtp_steps: usize,
     pack_probe: Option<OnecwPackProbe>,
-    prefix_ratio: f32,
-) -> (VramBudget, usize) {
-    let (_spec_policy, mtp_steps) = spec_budget;
-    let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
-    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
+) -> u64 {
     let bpe = bytes_per_linear_param(model_cfg);
 
     let tp = config.tp_size as f64;
@@ -534,7 +501,7 @@ fn compute_generic_vram_budget(
         ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + aux_vision_ple_bytes)
             * 1.03)
             .ceil() as u64;
-    let estimated_weights_bytes = match pack_probe.filter(|p| p.matches_pp_stage(config)) {
+    match pack_probe.filter(|p| p.matches_pp_stage(config)) {
         Some(p) => {
             let base = p.arena_bytes.saturating_add(p.vision_sidecar_bytes);
             if p.needs_pp_external_mtp(config, mtp_steps) {
@@ -544,8 +511,25 @@ fn compute_generic_vram_budget(
             }
         }
         None => formula_weights_bytes,
-    };
+    }
+}
 
+/// Shared activation workspace, then the admitted stage or generic rank budget.
+#[allow(clippy::too_many_arguments)]
+fn compute_generic_vram_budget(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    (_, mtp_steps): (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    total_vram_bytes: u64,
+    free_vram_bytes: u64,
+    pack_probe: Option<OnecwPackProbe>,
+    prefix_ratio: f32,
+    stage: Option<StageBudget>,
+) -> (VramBudget, usize) {
+    let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
+    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
     let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
     let h_u64 = model_cfg.hidden_size as u64;
@@ -598,8 +582,19 @@ fn compute_generic_vram_budget(
     let ctx_est0 = 4096usize;
     let base_act_bytes =
         act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+    if let Some(stage) = stage {
+        let vram = stage.budget(
+            config,
+            (total_vram_bytes, free_vram_bytes, usable_vram_bytes),
+            base_act_bytes,
+            max_tokens,
+            mtp_steps,
+        );
+        // Local MLA checkpoints are already budgeted in the stage window arena.
+        return (vram, 0);
+    }
     let activation_workspace_bytes = base_act_bytes.saturating_add(family_aux_bytes(ctx_est0));
-
+    let estimated_weights_bytes = estimate_native_weights(config, model_cfg, mtp_steps, pack_probe);
     let gdn_replay = mtp_steps > 0
         && mtp_steps < 8
         && model_cfg.linear_key_head_dim == 128

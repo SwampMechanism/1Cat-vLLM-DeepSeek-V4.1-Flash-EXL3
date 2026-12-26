@@ -132,6 +132,10 @@ where
     Ok(())
 }
 
+pub(crate) fn needs_ordinary_encoding(text: &str) -> bool {
+    text.contains(CTRL_ESC_PREFIX) || find_first(text, MEDIA_SPECIAL_TOKENS).is_some()
+}
+
 /// Tokenizes rendered chat text while keeping literal multimodal placeholder tokens and
 /// escaped user/tool control tokens strictly as ordinary text (never raw special IDs).
 pub(crate) fn encode_rendered_text_safe_with<FN, FO>(
@@ -143,7 +147,7 @@ where
     FN: FnMut(&str) -> Result<Vec<i32>>,
     FO: FnMut(&str) -> Result<Vec<i32>>,
 {
-    if !text.contains(CTRL_ESC_PREFIX) && find_first(text, MEDIA_SPECIAL_TOKENS).is_none() {
+    if !needs_ordinary_encoding(text) {
         return encode_normal(text);
     }
     let mut out = Vec::new();
@@ -512,19 +516,30 @@ fn expand_single_media_item(
         return Ok((v, gthw));
     }
     if !is_video && eff.arch == VisionArch::DeepSeekVl {
+        let img = frames.remove(0);
+        let img = RgbImage::new(img.width, img.height, img.data)?;
         let dg = plan_deepseek_v41_grid(
-            first.width,
-            first.height,
+            img.width,
+            img.height,
             eff.patch_size,
             eff.merge_size,
             eff.min_pixels,
             eff.max_image_tokens,
             eff.max_wh_ratio,
         )?;
+        // Even a valid source can upscale past the CPU resizer's limits on a thin strip.
+        anyhow::ensure!(
+            dg.num_tokens <= eff.max_image_tokens
+                && dg.best_width <= onecat_vision::MAX_IMAGE_DIM as usize
+                && dg.best_height <= onecat_vision::MAX_IMAGE_DIM as usize
+                && dg.best_width.saturating_mul(dg.best_height)
+                    <= onecat_vision::MAX_IMAGE_PIXELS as usize,
+            "DeepSeek-V4.1 image exceeds native resize or token limits"
+        );
         let gthw = [1i32, dg.n_llm_h as i32, dg.n_llm_w as i32];
         let chash = salt_content_hash(base_hash, dg.best_width, dg.best_height, gthw);
         let toff = push_vision_span(prompt_tokens, eff, dg.num_tokens);
-        let mut v = VisionImageInput::new(frames.remove(0), chash, toff, dg.num_tokens);
+        let mut v = VisionImageInput::new(img, chash, toff, dg.num_tokens);
         v.grid_thw = Some(gthw);
         return Ok((v, gthw));
     }

@@ -5,7 +5,12 @@
 pub mod compiled;
 pub mod ffi;
 pub(crate) mod loader;
+#[cfg(feature = "mla-reuse11")]
+mod mla_layout;
 pub mod os;
+
+#[cfg(feature = "mla-reuse11")]
+pub use mla_layout::verify_mla_reuse_abi;
 
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
@@ -64,6 +69,9 @@ pub use ffi::{
     OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
     OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
     OnecatVramPoolStats, OnecatWideResDesc,
+};
+pub use ffi::{
+    OnecatKvBlockTransferDesc, OnecatMlaHistory, OnecatMlaWindow, OnecatMoeExl3ForwardDesc,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +182,13 @@ pub fn device_count() -> Result<i32> {
     Ok(count)
 }
 
+pub fn device_uuid(device_id: i32) -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    // SAFETY: the runtime writes exactly one CUDA UUID to this host array.
+    check(unsafe { ffi::onecat_device_uuid(device_id, bytes.as_mut_ptr()) })?;
+    Ok(bytes)
+}
+
 pub fn device_query(device_id: i32) -> Result<DeviceInfo> {
     let mut raw = OnecatDeviceInfo::default();
     check(unsafe { ffi::onecat_device_query(device_id, &mut raw) })?;
@@ -228,6 +243,12 @@ impl From<OnecatBackendInfo> for BackendInfo {
 pub fn query_backend_info() -> Result<BackendInfo> {
     let mut raw = OnecatBackendInfo::default();
     check(unsafe { ffi::onecat_query_backend_info(&mut raw) })?;
+    if raw.abi_version != ONECAT_ABI_VERSION {
+        return Err(OnecatError::AbiVersionMismatch {
+            expected: ONECAT_ABI_VERSION,
+            actual: raw.abi_version,
+        });
+    }
     Ok(BackendInfo::from(raw))
 }
 
@@ -406,6 +427,13 @@ impl DeviceBuffer {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.nbytes == 0
+    }
+
+    /// Check the owning session's compute handle without querying CUDA during capture.
+    #[cfg(feature = "mla-reuse11")]
+    #[inline]
+    pub fn owns_compute_stream(&self, stream: OnecatStream) -> bool {
+        !stream.is_null() && unsafe { ffi::onecat_session_compute_stream(self.sess_raw) == stream }
     }
 
     #[inline]

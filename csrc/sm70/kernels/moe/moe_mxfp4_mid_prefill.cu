@@ -1262,9 +1262,7 @@ static OnecatStatus moe_mxfp4_qpn_forward_impl(
         "onecat_moe_mxfp4_qpn_forward_fp32: invalid dimensions");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (num_tokens == 0) {
-    return ONECAT_OK;
-  }
+  if (num_tokens == 0) return ONECAT_OK;
   if (hidden_states == nullptr || w13_qcodes == nullptr ||
       w13_qscales == nullptr || w13_gscales == nullptr ||
       w2_qcodes == nullptr || w2_qscales == nullptr || w2_gscales == nullptr ||
@@ -1291,8 +1289,7 @@ static OnecatStatus moe_mxfp4_qpn_forward_impl(
   const auto* w2s = static_cast<const uint8_t*>(w2_qscales);
   auto* ws = static_cast<uint8_t*>(workspace);
 
-  // Compute max tokens per chunk that fits workspace_bytes (avoiding OOM for
-  // any prompt length).
+  // Bound the maximum chunk by the available workspace.
   const size_t fixed_meta =
       align_up_size(static_cast<size_t>(num_experts) * 4u, 256u) * 6u + 4096u;
   const size_t per_tok_bytes =
@@ -1443,8 +1440,12 @@ extern "C" OnecatStatus onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
   auto* pairs = reinterpret_cast<float2*>(desc->ws_scores_fp32);
 
   OnecatStatus st = ONECAT_OK;
-  if (num_tokens <= 24 && hidden_size == 5120 &&
-      ((num_experts == 384 && top_k == 6) || (num_experts == 128 && top_k == 3)) &&
+  // Preserve standalone E384's five planes even with the Atlas drafter.
+  bool split5 = num_experts == 384 && top_k == 6;
+#if !defined(ONECAT_ATLAS_MOE)
+  split5 |= num_experts == 128 && top_k == 3;
+#endif
+  if (split5 && num_tokens <= 24 && hidden_size == 5120 &&
       ((reinterpret_cast<uintptr_t>(xh) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(wh) & 15u) == 0u)) {
     return onecat::sm70::moe_detail::launch_v41_router_gemv_topk_sk5(

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified: keep histogram shuffle sources defined for empty samples and fully masked rows.
 // Local Top-K (K <= 64) of FP16 logit rows, exact local logsumexp and draft probe, one block of
 // 512 threads per row. The result is defined by the ranking, not by the method: the k_eff = min(K,
 // number of finite values) largest values of the row, ties by ascending index, NaN and -inf never
@@ -67,8 +68,9 @@ __device__ __forceinline__ HistScan hist_scan(const uint32_t* s_hist, int lane) 
   return s;
 }
 
-// Requires 0 < target <= scan.total.
+// The sample or even the entire row may be masked; total is warp-uniform.
 __device__ __forceinline__ HistCut hist_find(const HistScan& s, uint32_t target, int lane) {
+  if (target == 0 || target > s.total) return {0u, 0u, 0u};
   const uint32_t reached = __ballot_sync(kFullWarp, s.lanes_from >= target);
   const int cut_lane = 31 - __clz(reached);
   uint32_t running = s.lanes_from - s.lane_sum;

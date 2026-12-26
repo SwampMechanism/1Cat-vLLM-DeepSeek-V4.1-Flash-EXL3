@@ -470,22 +470,22 @@ pub fn render_prometheus_with_serve(
          # HELP onecat_generation_tokens_total Cumulative post-first-token decode-phase tokens executed in engine decode/MTP steps (excludes the prefill-emitted first token per choice; matches decode TPS numerator and counts committed GPU decode steps before cancel or timeout).\n\
          # TYPE onecat_generation_tokens_total counter\n\
          onecat_generation_tokens_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_prefill_tokens_per_second Last measured prefill throughput.\n\
+         # HELP onecat_prefill_tokens_per_second Uncached engine tokens/s during the last nonempty prefill step or lane chunk; held while idle, not a rolling wall rate.\n\
          # TYPE onecat_prefill_tokens_per_second gauge\n\
          onecat_prefill_tokens_per_second{{model=\"{escaped}\"}} {:.2}\n\
-         # HELP onecat_decode_tokens_per_second Last measured decode throughput.\n\
+         # HELP onecat_decode_tokens_per_second Engine tokens/s during the last nonempty decode or speculative step; excludes prefill first tokens, held while idle, not a rolling wall rate.\n\
          # TYPE onecat_decode_tokens_per_second gauge\n\
          onecat_decode_tokens_per_second{{model=\"{escaped}\"}} {:.2}\n\
          # HELP onecat_spec_decode_mtp_steps Configured speculative draft steps.\n\
          # TYPE onecat_spec_decode_mtp_steps gauge\n\
          onecat_spec_decode_mtp_steps{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_spec_decode_rounds_total Cumulative speculative verification rounds.\n\
+         # HELP onecat_spec_decode_rounds_total Cumulative speculative sequence-rounds, not physical batch rounds.\n\
          # TYPE onecat_spec_decode_rounds_total counter\n\
          onecat_spec_decode_rounds_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_spec_decode_accepted_tokens_total Cumulative accepted speculative tokens.\n\
+         # HELP onecat_spec_decode_accepted_tokens_total Cumulative speculative output tokens delivered after trimming, including bonus or correction tokens.\n\
          # TYPE onecat_spec_decode_accepted_tokens_total counter\n\
          onecat_spec_decode_accepted_tokens_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_spec_decode_avg_accept_length Mean accepted tokens per speculative round.\n\
+         # HELP onecat_spec_decode_avg_accept_length Lifetime mean delivered tokens per speculative sequence-round.\n\
          # TYPE onecat_spec_decode_avg_accept_length gauge\n\
          onecat_spec_decode_avg_accept_length{{model=\"{escaped}\"}} {:.4}\n\
          # HELP onecat_prefix_cache_hit_ratio Engine KV+GDN prefix cache token hit ratio [0..1].\n\
@@ -556,6 +556,8 @@ pub fn render_prometheus_with_serve(
             tiers.superseded_count,
         );
     }
+
+    crate::metrics_spec::append_rolling_telemetry(&mut out, &escaped, &stats.rolling);
 
     let (serve_l2_hits, serve_l2_evicts, hicache_l2_bytes) = serve.map_or((0, 0, 0), |m| {
         (

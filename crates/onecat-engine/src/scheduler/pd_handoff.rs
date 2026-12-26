@@ -126,7 +126,9 @@ impl ContinuousScheduler {
         if !self.allow_prefix_reuse {
             return 0;
         }
-        self.match_req_prefix_blocks(prompt_tokens, vision_images, lora_hash)
+        // Remote Prefill also sends the terminal state. Match the delta reservation,
+        // not the shorter KV + window boundary required by local prompt replay.
+        self.raw_prompt_prefix_blocks(prompt_tokens, vision_images, lora_hash)
     }
 
     /// Enqueues a Prefill-only request whose `state_slot` and KV block table are held upon
@@ -368,13 +370,16 @@ impl ContinuousScheduler {
             PrefixKey::default()
         };
 
-        let res = match self.kv_pool.reserve_remote_sequence_with_key(
+        let reservation = self.kv_pool.reserve_remote_sequence_with_key(
             spec.seq_id,
             prompt_len,
             &prefix_key,
             &spec.src_parities,
             spec.lora_hash,
-        ) {
+        );
+        // Even a failed exact-parity reservation can evict physical pages.
+        self.sync_hybrid_evictions();
+        let res = match reservation {
             Ok(r) => r,
             Err(e) => {
                 self.free_gdn_slots.push_back(state_slot);

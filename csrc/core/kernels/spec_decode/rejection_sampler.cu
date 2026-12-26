@@ -39,15 +39,15 @@ using namespace onecat::sm70::topk;
 
 
 
-// Philox-4x32-10 producing two independent uniform floats strictly in (0, 1).
-__device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
-                                                     uint64_t step_offset,
-                                                     uint32_t row_idx) {
+// Keep the full x/y words for bounded integer draws. Existing samplers use
+// domain zero and exactly the same 23-bit midpoints as before.
+__device__ __forceinline__ uint2 philox4x32_10_words(
+    uint64_t seed, uint64_t step_offset, uint32_t row_idx, uint32_t domain) {
   constexpr uint32_t kM0 = 0xD2511F53u, kM1 = 0xCD9E8D57u;
   constexpr uint32_t kW0 = 0x9E3779B9u, kW1 = 0xBB67AE85u;
   uint32_t c0 = static_cast<uint32_t>(step_offset & 0xFFFFFFFFULL);
   uint32_t c1 = static_cast<uint32_t>(step_offset >> 32);
-  uint32_t c2 = row_idx, c3 = 0u;
+  uint32_t c2 = row_idx, c3 = domain;
   uint32_t k0 = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
   uint32_t k1 = static_cast<uint32_t>(seed >> 32);
 #pragma unroll
@@ -61,13 +61,22 @@ __device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
     k0 += kW0;
     k1 += kW1;
   }
+  return make_uint2(c0, c1);
+}
+
+__device__ __forceinline__ float2 philox_midpoints(uint2 words) {
   return make_float2(
-      fminf((static_cast<float>(c0 >> 9) + 0.5f) * (1.0f / 8388608.0f),
+      fminf((static_cast<float>(words.x >> 9) + 0.5f) * (1.0f / 8388608.0f),
             0x1.fffffep-1f),
-      fminf((static_cast<float>(c1 >> 9) + 0.5f) * (1.0f / 8388608.0f),
+      fminf((static_cast<float>(words.y >> 9) + 0.5f) * (1.0f / 8388608.0f),
             0x1.fffffep-1f));
 }
 
+__device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
+                                                     uint64_t step_offset,
+                                                     uint32_t row_idx) {
+  return philox_midpoints(philox4x32_10_words(seed, step_offset, row_idx, 0u));
+}
 
 template <bool kFp32>
 __device__ __forceinline__ float load_logit_row(const void* row_ptr,
@@ -918,6 +927,8 @@ __global__ __launch_bounds__(128, 4) void spec_rejection_sample_topk_kernel(
   }
 }
 
+#include "rejection_sparse.cuh"
+
 }  // namespace
 
 // ============================================================================
@@ -1073,6 +1084,18 @@ OnecatStatus onecat_spec_rejection_sample_topk(
                                       128, 0, cu_stream>>>(d);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_rejection_sample_topk");
+}
+
+OnecatStatus onecat_spec_rejection_sample_sparse(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream) {
+  return launch_sparse_proposal<16>(desc, proposal_u32, stream);
+}
+
+OnecatStatus onecat_spec_rejection_sample_sparse_wide(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream) {
+  return launch_sparse_proposal<32>(desc, proposal_u32, stream);
 }
 
 }  // extern "C"

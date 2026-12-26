@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Unit tests for PP4xTP4 Micro-Batch Pipelining & Distributed RadixCache Sync.
 
 use onecat_models::StepInput;
@@ -8,9 +7,8 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::{
-    AdaptiveVerifyController, DSPARK_MAX_CONCURRENCY, STAGING_BLOCKS_PER_SLOT, SpecSlotState,
-    resolve_dspark_draft_width, resolve_dspark_verify_k, resolve_step_graph_and_xfer,
-    verify_capture_shapes, verify_graph_key,
+    DSPARK_MAX_CONCURRENCY, STAGING_BLOCKS_PER_SLOT, SpecSlotState, resolve_dspark_draft_width,
+    resolve_dspark_verify_k, resolve_step_graph_and_xfer, verify_capture_shapes, verify_graph_key,
 };
 use super::ib_ring::PpRingSlotTracker;
 use super::radix_sync::{
@@ -21,6 +19,12 @@ use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
     StageReadyReport, StageStepReply, pack_verify_accepts,
 };
+
+#[path = "window_wire_tests.rs"]
+mod window_wire_tests;
+
+#[path = "pipeline_b1_tests.rs"]
+pub(super) mod pipeline_b1_tests;
 
 #[allow(clippy::too_many_arguments)]
 fn make_test_step(
@@ -38,6 +42,8 @@ fn make_test_step(
     let num_tokens = positions.len() as i32;
     let max_kv_len = seq_lens.iter().copied().max().unwrap_or(0);
     PpStepWire {
+        restore_gdn_copies: Vec::new(),
+        save_gdn_copies: Vec::new(),
         input: StepInput {
             lora_adapter_ids: Vec::new(),
             token_ids: vec![42; num_tokens as usize],
@@ -75,13 +81,11 @@ fn make_test_step(
         repetition_penalties: Vec::new(),
         presence_penalties: Vec::new(),
         frequency_penalties: Vec::new(),
+        penalty_csr: None,
         logit_bias: Vec::new(),
         token_mask_bitmasks: Vec::new(),
         want_logprobs: Vec::new(),
         top_logprobs: Vec::new(),
-        restore_state_copies: Vec::new(),
-        save_state_copies: Vec::new(),
-        penalty_history_seeds: Vec::new(),
         all_greedy: true,
         seeds: (0..num_seqs as u64).map(|i| i + 7).collect(),
         step_offset: 1,
@@ -94,11 +98,11 @@ fn micro_batch_partitioning_matches_formula_and_stays_balanced() {
 
     assert_eq!(plan_micro_batches(&[0, 1, 2, 3], 4).len(), 4);
 
-    for pp_size in [1usize, 2, 3, 4, 8] {
+    for pp_size in [1usize, 2, 4, 8] {
         for c in 1..=16usize {
             let indices: Vec<usize> = (0..c).collect();
             let slices = plan_micro_batches(&indices, pp_size);
-            let expected_mbs = if pp_size > 1 && c >= 2 {
+            let expected_mbs = if pp_size > 1 && c >= 4 {
                 c.min(pp_size.min(4))
             } else {
                 1
@@ -209,6 +213,7 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         Vec::new(),
     );
     let frame = PpWireFrame {
+        proposal_q: Vec::new(),
         step,
         mode: STEP_MODE_VERIFY6_DSPARK,
         micro_batch_id: 3,
@@ -222,6 +227,8 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
     assert_eq!(decoded.mode, STEP_MODE_VERIFY6_DSPARK);
     assert_eq!(decoded.micro_batch_id, 3);
     assert_eq!(decoded.prefix_deltas, deltas);
+    assert!(decoded.step.restore_gdn_copies.is_empty());
+    assert!(decoded.step.save_gdn_copies.is_empty());
 
     // Tagged StageStepReply round-trips for Standard, PrefillDspark, and Verify6Dspark.
     let replies = [
@@ -243,6 +250,8 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         (
             3u32,
             StageStepReply::Verify6Dspark {
+                groups: Vec::new(),
+                paired_horizon: false,
                 accepted_counts: vec![3, 1],
                 accepted_tokens: vec![11, 12, 13, 21],
                 new_drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
@@ -271,6 +280,7 @@ fn four_stage_cluster_multi_turn_prefix_hit_and_eviction_consistency() {
      -> Vec<PrefixControlDelta> {
         let deltas = tracker.observe_step(&step);
         let frame = PpWireFrame {
+            proposal_q: Vec::new(),
             step,
             mode: STEP_MODE_STANDARD,
             micro_batch_id: mb_id,
@@ -453,43 +463,42 @@ fn staging_ring_prelaunches_across_16_token_kv_block_boundaries_without_abort() 
     const BLOCK_SIZE: usize = 16;
     const STAGING_BASE: i32 = 1000;
     const SLOT: i32 = 3;
-    const DCP_SIZE: usize = 4;
     let cap = STAGING_BLOCKS_PER_SLOT;
-    assert_eq!(cap, 8);
+    assert_eq!(cap, 4);
 
     let mut st = SpecSlotState::default();
     let mut known_blocks = vec![10]; // Only logical block 0 [0..15] allocated so far.
 
-    // Round 1: pos=13, draft_k=5 touches [13..18] -> crosses into logical block 1 (DCP shard 1).
+    // Round 1: pos=13, draft_k=5 touches [13..18] -> crosses into logical block 1.
     assert!(st.can_prelaunch_blocks(13, 5, BLOCK_SIZE, cap, &known_blocks));
     let s1 = st
-        .allocate_staging_block(STAGING_BASE, SLOT, cap, 1, DCP_SIZE)
+        .allocate_staging_block(STAGING_BASE, SLOT, cap, 1)
         .unwrap();
-    assert_eq!((s1 as usize) % DCP_SIZE, 1);
+    assert_eq!(s1, STAGING_BASE + SLOT * 4);
 
     // Round 2 (in-flight prelaunch BEFORE scheduler allocates block 1):
     // pos=19, draft_k=5 touches [19..24] inside logical block 1 (reuses s1, needed=0).
     assert!(st.can_prelaunch_blocks(19, 5, BLOCK_SIZE, cap, &known_blocks));
     assert_eq!(
-        st.allocate_staging_block(STAGING_BASE, SLOT, cap, 1, DCP_SIZE),
+        st.allocate_staging_block(STAGING_BASE, SLOT, cap, 1),
         Some(s1)
     );
 
     // Round 3 (still BEFORE scheduler catches up):
-    // pos=29, draft_k=5 touches [29..34] -> crosses into logical block 2 (DCP shard 2).
+    // pos=29, draft_k=5 touches [29..34] -> crosses into logical block 2 while block 1 is STILL live!
     assert!(st.can_prelaunch_blocks(29, 5, BLOCK_SIZE, cap, &known_blocks));
     let s2 = st
-        .allocate_staging_block(STAGING_BASE, SLOT, cap, 2, DCP_SIZE)
+        .allocate_staging_block(STAGING_BASE, SLOT, cap, 2)
         .unwrap();
-    assert_eq!((s2 as usize) % DCP_SIZE, 2);
+    assert_eq!(s2, STAGING_BASE + SLOT * 4 + 1);
     assert_ne!(s2, s1);
 
-    // Round 4: crosses into logical block 3 (DCP shard 3) while blocks 1 and 2 are STILL live!
+    // Round 4: crosses into logical block 3 while blocks 1 and 2 are STILL live!
     assert!(st.can_prelaunch_blocks(45, 5, BLOCK_SIZE, cap, &known_blocks));
     let s3 = st
-        .allocate_staging_block(STAGING_BASE, SLOT, cap, 3, DCP_SIZE)
+        .allocate_staging_block(STAGING_BASE, SLOT, cap, 3)
         .unwrap();
-    assert_eq!((s3 as usize) % DCP_SIZE, 3);
+    assert_eq!(s3, STAGING_BASE + SLOT * 4 + 2);
 
     // Prune unreached logical block 3 if round 4 rejected before pos=48.
     st.prune_unreached(46, BLOCK_SIZE);
@@ -497,10 +506,14 @@ fn staging_ring_prelaunches_across_16_token_kv_block_boundaries_without_abort() 
     assert_eq!(st.staged_block_for(1), Some(s1));
     assert_eq!(st.staged_block_for(2), Some(s2));
 
-    // Scheduler catches up and allocates real physical blocks 13 (mod 4 == 1) and 14 (mod 4 == 2).
-    known_blocks.push(13);
-    known_blocks.push(14);
-    assert_eq!(st.drain_ready_copies(&known_blocks), [(s1, 13), (s2, 14)]);
+    // Scheduler catches up and allocates real physical blocks 11 and 12 for logical blocks 1 and 2.
+    known_blocks.push(11);
+    known_blocks.push(12);
+    let mut src = Vec::new();
+    let mut dst = Vec::new();
+    st.drain_ready_copies(&known_blocks, &mut src, &mut dst);
+    assert_eq!(src, vec![s1, s2]);
+    assert_eq!(dst, vec![11, 12]);
     assert_eq!(st.free_staging_blocks(cap), cap);
 }
 
@@ -533,6 +546,30 @@ fn pp_ring_slot_tracker_rotates_double_buffered_slots_independently() {
     assert_eq!(tracker.active_recv_slots(), [Some(2), Some(1)]);
     tracker.complete_recv_slot(1);
     assert_eq!(tracker.active_recv_slots(), [Some(2), None]);
+}
+
+#[test]
+fn pp2_verification_covers_the_split_and_all_partial_batches() {
+    for dynamic in [false, true] {
+        for cap in 1..=16 {
+            let shapes = super::adaptive_verify::stage_verify_shapes(2, cap, dynamic);
+            assert!(shapes.iter().all(|&(b, k)| b <= cap && b * k <= 48));
+            for c in 1..=cap {
+                let k = resolve_dspark_verify_k(c, dynamic);
+                for eligible in 1..=c {
+                    let indices = (0..eligible).collect::<Vec<_>>();
+                    for mb in plan_micro_batches(&indices, 2) {
+                        let needed = mb.seq_indices.len();
+                        assert!(shapes.iter().any(|&(b, vk)| vk == k && b >= needed));
+                    }
+                }
+            }
+        }
+    }
+    let shapes = super::adaptive_verify::stage_verify_shapes(2, 16, true);
+    for shape in [(1, 6), (2, 5), (3, 5), (4, 5), (8, 4), (8, 3)] {
+        assert!(shapes.contains(&shape));
+    }
 }
 
 #[test]
@@ -597,6 +634,7 @@ fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
                 step.input.max_q_len = vk as i32;
                 step.graph_bucket = Some(cap_vb);
                 let frame = PpWireFrame {
+                    proposal_q: Vec::new(),
                     step,
                     mode: STEP_MODE_VERIFY6_DSPARK,
                     micro_batch_id: s.micro_batch_id,
@@ -624,11 +662,11 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
     let rep = StageReadyReport {
         usable_kv_blocks: 4096,
         usable_gdn_slots: 64,
-        num_prefix_slots: 64,
         graph_max_kv_len: 16384,
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
         captured_verify_shapes: verify_capture_shapes(true),
+        c4_ready: true,
         has_dspark: true,
         boot_s: 1.5,
         pread_h2d_s: 2.0,
@@ -638,10 +676,16 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         total_file_bytes: 12_345_678,
     };
     let dec = StageReadyReport::decode(&rep.encode()).unwrap();
+    assert!(dec.c4_ready);
+    let legacy = StageReadyReport {
+        c4_ready: false,
+        ..rep.clone()
+    }
+    .encode();
+    assert!(!StageReadyReport::decode(&legacy).unwrap().c4_ready);
     assert_eq!(dec.captured_verify_shapes, rep.captured_verify_shapes);
     assert_eq!(dec.captured_verify_buckets, rep.captured_verify_buckets);
     assert_eq!(dec.usable_kv_blocks, rep.usable_kv_blocks);
-    assert_eq!(dec.num_prefix_slots, 64);
 
     // Variable verify_k=3 (C=16 Track B) accept packing with b=2 sequences.
     let mut step = make_test_step(
@@ -731,57 +775,4 @@ fn micro_batch_reassembly_preserves_logprobs_and_empty_fast_path() {
     let mut bad = lp_replies;
     bad[0].2.push(None);
     assert!(reassemble_standard_with_logprobs(6, &slices, &bad).is_err());
-}
-
-#[test]
-fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_graph() {
-    let mut ctrl = AdaptiveVerifyController::default();
-    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
-    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 4);
-    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
-
-    // High acceptance at PP2 C=8 (4*5=20 <= 24) promotes K=3 -> K=4 (vk=5), while PP4 C=8
-    // stays at M=8 (2*4=8) instead of crossing the M=8 Volta HMMA/W13 cliff to M=10.
-    for _ in 0..10 {
-        ctrl.observe(8, 2, 4, &[4; 4]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 5);
-    assert_eq!(ctrl.resolve_verify_k(8, 4, true), 4);
-    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
-    // PP4 C=4 (1*5=5 -> 1*6=6 <= 8) still promotes within the M<=8 HMMA tile.
-    for _ in 0..10 {
-        ctrl.observe(4, 4, 5, &[5]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(4, 4, true), 6);
-
-    // C=16 stays guarded at M=24 (vk=3, 8*3=24) under high acceptance so it never crosses the
-    // M>24 MoE fusion cliff, while low acceptance cleanly demotes to K=1 (vk=2, M=16).
-    for _ in 0..10 {
-        ctrl.observe(16, 2, 3, &[3; 8]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
-    for _ in 0..24 {
-        let vk = ctrl.resolve_verify_k(16, 2, true);
-        ctrl.observe(16, 2, vk, &[1; 8]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 2);
-
-    // Every PP=2 concurrency C=1..=16 across base/promoted/demoted widths hits an exact or
-    // tight CUDA Graph bucket (zero padding at C=6, C=10, C=12!).
-    let shapes = verify_capture_shapes(true);
-    for c in [6usize, 10, 12, 16] {
-        let vb = c / 2;
-        let base_d = resolve_dspark_draft_width(c, true);
-        for d in [
-            base_d.saturating_sub(1).max(1),
-            base_d,
-            (base_d + 1).min(DSPARK_BLOCK_SIZE),
-        ] {
-            let vk = d + 1;
-            assert!(
-                shapes.contains(&(vb, vk)),
-                "missing exact PP2 graph shape (vb={vb}, vk={vk}) for C={c}"
-            );
-        }
-    }
 }

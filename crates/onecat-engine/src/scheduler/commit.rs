@@ -362,12 +362,7 @@ impl ContinuousScheduler {
             if cand.cancel.is_cancelled() || cand.tx.is_closed() {
                 return;
             }
-            let cand_len = cand.prompt_tokens.len();
-            let max_cand_reuse = if bs > 0 && cand_len > bs {
-                ((cand_len - 1) / bs) * bs
-            } else {
-                0
-            };
+            let max_cand_reuse = self.reusable_prompt_blocks(cand.prompt_tokens.len()) * bs;
             let matched = targets
                 .iter()
                 .any(|&(idx, start, committed_end, planned_cp)| {
@@ -424,12 +419,21 @@ impl ContinuousScheduler {
     pub(super) fn free_finished_seqs(&mut self, finished_ids: &[u64]) {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
-                let seq = self.running.remove(pos);
+                let seq = self.remove_running(pos);
                 let Some(mut seq) = self.try_hold_finished_prefill(seq) else {
                     continue;
                 };
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
+                }
+                #[cfg(feature = "pp-tail-reuse")]
+                if self.owns_private_tail(fid, seq.gdn_slot) {
+                    // Exactly one completed request can park its table + active ring.
+                    // All draft state still retires in the ordinary coordinator loop.
+                    self.release_mtp_slot(seq.mtp_slot);
+                    self.adaptive_spec.remove_seq(fid);
+                    self.promote_prefix_leader_followers(fid);
+                    continue;
                 }
                 self.plan_tail_snapshot(&seq);
                 let gdn_held_for_decode_save = self.commit_decode_frontier_on_finish(&mut seq);
@@ -705,6 +709,42 @@ impl ContinuousScheduler {
         verify_len_per_seq: &[usize],
         tokenizer: &T,
     ) -> StepCommitStats {
+        self.commit_pp_rows(
+            scheduled,
+            accepted_per_seq,
+            |i| verify_len_per_seq.get(i)?.checked_sub(1),
+            logprobs,
+            tokenizer,
+        )
+    }
+
+    /// PP2 can combine rows produced by different verify widths, including ordinary
+    /// single-token rows (width zero). Widths exclude the correction/bonus token.
+    pub(crate) fn commit_pp_spec_step_with_widths<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        scheduled: &ScheduledStep,
+        accepted_per_seq: &[Vec<i32>],
+        draft_widths: &[usize],
+        logprobs: Option<&[Option<TokenLogprobInfo>]>,
+        tokenizer: &T,
+    ) -> StepCommitStats {
+        self.commit_pp_rows(
+            scheduled,
+            accepted_per_seq,
+            |i| draft_widths.get(i).copied().filter(|&k| k != 0),
+            logprobs,
+            tokenizer,
+        )
+    }
+
+    fn commit_pp_rows<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        scheduled: &ScheduledStep,
+        accepted_per_seq: &[Vec<i32>],
+        draft_width: impl Fn(usize) -> Option<usize>,
+        logprobs: Option<&[Option<TokenLogprobInfo>]>,
+        tokenizer: &T,
+    ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
         let mut finished_ids = Vec::new();
         let max_ctx = self.max_context;
@@ -731,11 +771,9 @@ impl ContinuousScheduler {
             }
             self.running[idx].last_token_at = Some(now);
 
-            let verify_len = verify_len_per_seq.get(i).copied().unwrap_or(0);
-            let is_dspark_round = verify_len > 0;
-            let k_pp = verify_len.saturating_sub(1);
-            let j_pp = toks.len().saturating_sub(1).min(k_pp);
-            if is_dspark_round {
+            let width = draft_width(i);
+            let j_pp = toks.len().saturating_sub(1).min(width.unwrap_or(0));
+            if let Some(k_pp) = width {
                 stats.mtp_rounds += 1;
                 stats.mtp_draft_proposed += k_pp;
                 stats.mtp_draft_accepted += j_pp;
@@ -744,30 +782,35 @@ impl ContinuousScheduler {
 
             let (mut emitted, mut finished) = (0usize, false);
             if let Some(detok) = self.detok_states.get_mut(&meta.seq_id) {
-                if is_dspark_round {
+                if let Some(k_pp) = width {
                     detok.record_spec_round(k_pp, j_pp);
                 }
                 let seq = &mut self.running[idx];
-                for (tj, &tok) in toks.iter().enumerate() {
+                let mut lp = logprobs.and_then(|rows| rows.get(i)).cloned().flatten();
+                for &tok in toks {
                     emitted += 1;
                     stats.decode_tokens += 1;
-                    let lp = (tj == 0)
-                        .then(|| logprobs.and_then(|v| v.get(i)).cloned().flatten())
-                        .flatten();
-                    let item =
-                        Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
+                    let item = Self::stage_token_for_seq(
+                        seq,
+                        tok,
+                        lp.take(),
+                        &self.eos_token_ids,
+                        max_ctx,
+                    );
                     if emit_deferred_token(detok, &item, tokenizer) {
                         finished = true;
                         break;
                     }
                 }
             }
-            if is_dspark_round {
+            if width.is_some() {
                 stats.mtp_accepted_tokens += emitted;
                 stats.mtp_draft_delivered += emitted.min(j_pp);
             }
 
             if finished {
+                #[cfg(feature = "pp-tail-shadow")]
+                self.observe_finished_tail(idx, emitted);
                 super::vision_prefix::commit_decode_kv_prefix(
                     &mut self.kv_pool,
                     &self.prompt_keys,
@@ -780,6 +823,8 @@ impl ContinuousScheduler {
             } else {
                 let seq_id = meta.seq_id;
                 if emitted > 1 {
+                    // The decode step owns one real slot. Only the delivered suffix
+                    // graduates from worker staging, never rejected verify positions.
                     let base_pos = self.running[idx].kv_len;
                     let extra = emitted - 1;
                     let alloc_ok = if self.ensure_kv_slots(seq_id, base_pos, extra).is_ok() {

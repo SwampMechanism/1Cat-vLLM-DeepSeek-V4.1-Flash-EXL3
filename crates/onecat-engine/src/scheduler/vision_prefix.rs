@@ -61,7 +61,7 @@ pub(super) fn common_multimodal_prefix_len(
 fn image_hash_at(images: &[VisionImageInput], pos: usize) -> Option<(u64, usize)> {
     images
         .iter()
-        .find(|img| pos >= img.token_offset && pos < img.token_offset + img.num_vision_tokens)
+        .find(|img| overlaps_chunk(img, pos, pos.saturating_add(1)))
         .map(|img| (img.effective_prefix_hash(), pos - img.token_offset))
 }
 
@@ -96,6 +96,16 @@ pub fn slice_chunk_mrope_positions(
     Some(out)
 }
 
+/// Shared by PP reservation and actual step construction. No image payload is
+/// cloned just to decide whether the next scheduled chunk needs the tower.
+#[inline]
+pub(super) fn overlaps_chunk(img: &VisionImageInput, start: usize, end: usize) -> bool {
+    start < end
+        && img.num_vision_tokens != 0
+        && img.token_offset < end
+        && img.token_offset.saturating_add(img.num_vision_tokens) > start
+}
+
 /// Collects uncached images whose `<|image_pad|>` span overlaps `[start..end)` of a prefill
 /// chunk and computes each merged vision token's destination row inside the flattened step batch.
 pub(super) fn collect_chunk_vision_inputs(
@@ -109,14 +119,12 @@ pub(super) fn collect_chunk_vision_inputs(
         return;
     }
     for img in images {
-        let img_start = img.token_offset;
-        let img_end = img_start.saturating_add(img.num_vision_tokens);
-        if img.num_vision_tokens == 0 || img_end <= start || img_start >= end {
+        if !overlaps_chunk(img, start, end) {
             continue;
         }
         let mut step_token_positions = Vec::with_capacity(img.num_vision_tokens);
         for local_idx in 0..img.num_vision_tokens {
-            let prompt_pos = img_start + local_idx;
+            let prompt_pos = img.token_offset.saturating_add(local_idx);
             if prompt_pos >= start && prompt_pos < end {
                 step_token_positions.push((seq_step_base + (prompt_pos - start)) as i32);
             } else {
@@ -201,10 +209,17 @@ impl ContinuousScheduler {
         tenant: u64,
     ) -> Vec<u64> {
         let read = |keys: &[u64]| keys[..self.kv_pool.match_prefix_len(keys)].to_vec();
-        self.look_up(prompt_tokens, images, tenant, read, Vec::len)
+        let tokens = &prompt_tokens[..self.prefix_search_len(prompt_tokens.len())];
+        let mut resident = self.look_up(tokens, images, tenant, read, Vec::len);
+        if self.pp_mla_windows {
+            resident.truncate(self.peek_matched_prefix_blocks(&resident));
+        }
+        resident
     }
 
-    pub(super) fn match_req_prefix_blocks(
+    /// PD transfers terminal state separately. The PP lookahead ACK must also
+    /// see every canonical page, not just those with restorable MLA windows.
+    pub(super) fn raw_prompt_prefix_blocks(
         &self,
         prompt_tokens: &[i32],
         images: &[VisionImageInput],
@@ -222,7 +237,7 @@ impl ContinuousScheduler {
     ) -> PrefixL2Match {
         let read = |keys: &[u64]| self.kv_pool.peek_prefix_keys_with_l2(keys);
         self.look_up(
-            prompt_tokens,
+            &prompt_tokens[..self.prefix_search_len(prompt_tokens.len())],
             images,
             tenant,
             read,
@@ -236,7 +251,8 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Vec<usize> {
-        self.with_admission_keys(prompt_tokens, images, tenant, |keys| {
+        let tokens = &prompt_tokens[..self.prefix_search_len(prompt_tokens.len())];
+        self.with_admission_keys(tokens, images, tenant, |keys| {
             self.kv_pool.detect_split_boundaries_for_keys(keys)
         })
     }
@@ -249,6 +265,7 @@ impl ContinuousScheduler {
         tenant: u64,
         max_blocks: usize,
     ) -> PrefixKey {
+        let max_blocks = max_blocks.min(self.reusable_prompt_blocks(prompt_tokens.len()));
         if max_blocks == 0 {
             return PrefixKey::default();
         }

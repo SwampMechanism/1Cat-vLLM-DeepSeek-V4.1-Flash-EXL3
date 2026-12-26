@@ -8,6 +8,8 @@
 #include "fp16_gemm_common.cuh"
 #include "fp8_gemm_common.cuh"
 
+#include <iterator>
+
 namespace {
 
 using onecat::sm70::align_up_size;
@@ -362,7 +364,98 @@ __global__ void fp8_add_bias_slice_kernel(half* __restrict__ out,
   }
 }
 
+// Both entry points use the same [K,cur] image and the same NN product.
+// The cached entry always passes (n0,cur)=(0,N), bypassing the dispatcher.
+OnecatStatus qpn8_kn_slice(OnecatSession sess, const OnecatGemmFp8Desc& d,
+                           int dev, cudaStream_t stream, int n0, int cur,
+                           int block_n, int block_k, int num_kb, bool reuse) {
+  auto* weights = static_cast<half*>(d.workspace);
+  if (!reuse) {
+    const dim3 grid(static_cast<unsigned>(ceil_div(cur >> 5, 4)),
+                    static_cast<unsigned>(ceil_div(d.k >> 4, 2)), 1u);
+    fp8_qpn8_dequant_kn_slice_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const uint4*>(d.weight_codes),
+        static_cast<const float*>(d.weight_scales), weights, n0, cur, cur, d.k,
+        block_n, block_k, num_kb);
+    const auto st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel");
+    if (st != ONECAT_OK) return st;
+  }
+  // Column-major: out^T[cur,m] = weights^T[cur,k] * input^T[k,m].
+  return cublaslt_nn_f16_f32acc(
+      sess, dev, cur, d.m, d.k, 1.0f, weights, cur,
+      static_cast<const half*>(d.input), d.k, static_cast<half*>(d.output) + n0,
+      d.n, stream);
+}
+
+// Called only after checking the two exact shapes. The owner supplies the
+// allocations and tracks their lifetimes; reject even partial aliases here.
+bool valid_cached_buffers(const OnecatGemmFp8Desc& d) {
+  const size_t nk = static_cast<size_t>(d.n) * d.k;
+  if (d.workspace_bytes != nk * sizeof(half)) return false;
+  struct Span {
+    const void* ptr;
+    size_t bytes;
+  };
+  const Span buffers[] = {
+      {d.workspace, d.workspace_bytes},
+      {d.output, sizeof(half) * d.m * d.n},
+      {d.input, sizeof(half) * d.m * d.k},
+      {d.weight_codes, nk},
+      {d.weight_scales, sizeof(float) * (nk / (32 * 32))},
+  };
+  for (size_t i = 0; i < std::size(buffers); ++i) {
+    const auto p = reinterpret_cast<uintptr_t>(buffers[i].ptr);
+    if (!p || (p & 15u) || p > UINTPTR_MAX - buffers[i].bytes) return false;
+    for (size_t j = 0; j < i; ++j) {
+      const auto q = reinterpret_cast<uintptr_t>(buffers[j].ptr);
+      if (p < q + buffers[j].bytes && q < p + buffers[i].bytes) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+extern "C" OnecatStatus onecat_gemm_fp8_cached(
+    OnecatSession sess, const OnecatGemmFp8Desc* desc, int32_t reuse,
+    OnecatStream stream) {
+  if (!sess || !desc || !stream || (reuse != 0 && reuse != 1)) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_cached: session, descriptor, stream and reuse=0/1 required");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const auto& d = *desc;
+  if (d.layout != ONECAT_LAYOUT_FP8_QPN8 || d.block_n != 32 || d.block_k != 32 ||
+      d.bias || d.m != 1024 || !((d.n == 8192 && d.k == 1280) ||
+                                (d.n == 5120 && d.k == 2048))) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_cached: expected bias-free QPN8 32x32, M=1024, "
+        "(N,K)=(8192,1280) or (5120,2048)");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!valid_cached_buffers(d)) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_cached: need disjoint 16-byte aligned buffers and "
+        "exactly 2*N*K workspace bytes");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int dev = onecat::detail::unwrap_device(sess);
+  const auto cu_stream = onecat::detail::unwrap_stream(stream);
+  if (dev < 0 || !cu_stream || onecat::detail::unwrap_stream_device(stream) != dev) {
+    onecat::detail::set_last_error("onecat_gemm_fp8_cached: invalid stream for session device");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice guard(dev);
+  ONECAT_CUDA_CHECK(guard.err);
+  cudaStreamCaptureStatus capture{};
+  ONECAT_CUDA_CHECK(cudaStreamIsCapturing(cu_stream, &capture));
+  if (capture != cudaStreamCaptureStatusNone) {
+    onecat::detail::set_last_error("onecat_gemm_fp8_cached: graph capture forbidden");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return qpn8_kn_slice(sess, d, dev, cu_stream, 0, d.n, 32, 32, d.k / 32,
+                       reuse == 1);
+}
 
 extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
                                         const OnecatGemmFp8Desc* desc,
@@ -513,21 +606,8 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     const int cur = std::min<int>(static_cast<int>(chunk_n), n - n0);
     const int threads = 256;
     if (use_lt_nn) {
-      const int groups_k16 = k >> 4;
-      const dim3 grid(static_cast<unsigned>(ceil_div(cur >> 5, 4)),
-                      static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
-      fp8_qpn8_dequant_kn_slice_kernel<<<grid, 128, 0, cu_stream>>>(
-          reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, cur, k,
-          block_n, block_k, num_kb);
-      st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel");
-      if (st != ONECAT_OK) {
-        return st;
-      }
-      // Row-major out[:, n0:n0+cur] = input[m, k] @ w_buf[k, cur].
-      // Col-major: out^T[cur, m] = w_buf^T[cur, k] * input^T[k, m] (OP_N, OP_N).
-      st = cublaslt_nn_f16_f32acc(
-          sess, dev_id, cur, m, k, 1.0f, w_buf, cur,
-          static_cast<const half*>(desc->input), k, out_ptr + n0, n, cu_stream);
+      st = qpn8_kn_slice(sess, *desc, dev_id, cu_stream, n0, cur, block_n,
+                         block_k, num_kb, false);
       if (st != ONECAT_OK) {
         return st;
       }

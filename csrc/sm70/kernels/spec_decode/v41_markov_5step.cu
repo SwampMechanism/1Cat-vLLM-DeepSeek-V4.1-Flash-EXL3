@@ -1,7 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — L2 Speculative Decoding: Zero-Barrier Split-Step
-// 5-Step Markov Rank-256 Transition + 1-CTA Inline NVLink P2P-LL TP4 Argmax.
+// SPDX-License-Identifier: Apache-2.0
+// Rank-256 Markov + NVLink P2P-LL TP4: split steps or fused proposals.
 // SILICON HYGIENE: Zero libtorch, zero getenv(), lmem == 0, <= 128 regs, AOT sm_70.
 
 #include "comm/comm_internal.hpp"
@@ -9,10 +7,13 @@
 #include "onecat/ops_spec_decode.h"
 #include "runtime/internal.hpp"
 
+#if defined(ONECAT_PROPOSAL_TILE4)
+#include "v41_markov_tile4.cuh"
+#endif
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -20,32 +21,42 @@
 
 namespace {
 
+// Split scratch (120 CTAs) overlaps the packets at 12/13 KiB. Proposal builds
+// always use 80 logical CTAs: local scratch size must not select the protocol.
+#if defined(ONECAT_PROPOSAL_GROUPS) || defined(ONECAT_PROPOSAL_SHADOW) || \
+    defined(ONECAT_PROPOSAL_TILE4)
+#define ONECAT_MARKOV_PROPOSAL 1
+constexpr int32_t kMkMaxCtas = 80;
+#else
 constexpr int32_t kMkMaxCtas = 120;
-constexpr int32_t kMkMaxR = 16;
-constexpr int32_t kMaxLlRanks = 8;
-constexpr int32_t kTop1MaxRows = 512;
+#endif
+constexpr int32_t kMkMaxR = 16, kTop1MaxRows = 512;
+// The shared LL transport reserves a fifth bridge lane even for TP4.
 constexpr size_t kTop1SlotStrideU4 = 5u * static_cast<size_t>(kTop1MaxRows);
 constexpr size_t kMkStateMinBytes =
-    (32u + 2u * static_cast<size_t>(kMkMaxR) * static_cast<size_t>(kMkMaxCtas)) *
-    sizeof(uint32_t);
+    (32u + 2u * kMkMaxR * kMkMaxCtas) * sizeof(uint32_t);
 
 struct Tp4Top1BufsPod {
-  int32_t rank;
-  int32_t device_id;
-  int32_t world_size;
-  uint4* top1[kMaxLlRanks];
+  int32_t rank, device_id, world_size;
+  uint4* top1[8];
   uint32_t* top1_seq;
 };
 
 struct MkTop1Peers {
+#if defined(ONECAT_PROPOSAL_SHADOW)
+  uint2* observation;
+#endif
   uint4* buf_self;
   uint4* buf_p0;
   uint4* buf_p1;
   uint4* buf_p2;
-  uint4* buf_br;
   uint32_t* seq_ptr;
-  int32_t rank;
-  int32_t has_p2p;
+  int32_t rank, has_p2p;
+#if defined(ONECAT_PROPOSAL_GROUPS)
+  uint2* group_observation;
+  const uint32_t* group_control;  // Optional, read-only on every TP4 rank.
+  uint32_t group_magic;           // Expected magic for this exact capacity.
+#endif
 };
 
 __device__ __forceinline__ int32_t mk_ld_vol_i32(const int32_t* p) {
@@ -143,6 +154,9 @@ __device__ __forceinline__ float mk_dot8_h16(float w0, float w1, float w2,
   return mk_warp_sum(dot);
 }
 
+#if defined(ONECAT_MARKOV_PROPOSAL)
+#include "v41_markov_persistent.cuh"
+#else
 #define MK_MMA_8N8K4(C, A0, A1, B0, B1)                              \
   asm volatile(                                                      \
       "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "             \
@@ -152,22 +166,23 @@ __device__ __forceinline__ float mk_dot8_h16(float w0, float w1, float w2,
         "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                           \
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
-__device__ uint32_t g_v41_mk_step_done = 0u;
-
 // Zero-grid-barrier per-step vocab scan (full sm_count CTAs x 512 thr = 16
-// warps/CTA) with last-CTA fused reduction + 1-hop NVLink P2P-LL top-1.
-// 79/80 CTAs write local top-1 to (ws_val, ws_idx) and exit immediately (100%
-// deadlock-free against concurrent PP IB NCCL streams); the last CTA runs the
-// 16-warp reduction + NVLink top-1 exchange in-kernel (5 launches instead of 10).
+// warps/CTA). Each CTA independently scans its vocab slice and writes local
+// top-1 to (ws_val, ws_idx), then exits — completely eliminating non-cooperative
+// software inter-CTA grid barriers that can priority-invert against concurrent
+// high-priority PP IB NCCL recv streams on Stage-3 Rank 0:
+//   - R_FIXED == 1: bandwidth-optimal scalar FP32 dot (16 warps/CTA).
+//   - R_FIXED in {2, 4, 8}: Volta HMMA884 (8 seqs x 8 vocab rows / warp)
+//     loading BF16 weights ONCE across all R seqs with coalesced half2 logits!
+//   - R_FIXED == 0: generic 9..16 seqs via compact FP16 SMEM.
 template <int R_FIXED>
 __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
     const __half* __restrict__ base_logits_fp16,
     const __half* __restrict__ markov_embed_fp16,
     const uint16_t* __restrict__ markov_head_bf16,
     const int32_t* __restrict__ anchor_tokens,
-    int32_t* __restrict__ prev_tok, float* __restrict__ ws_val,
-    int32_t* __restrict__ ws_idx, int32_t* __restrict__ draft_out,
-    MkTop1Peers peers, int32_t num_seqs, int32_t block_size,
+    const int32_t* __restrict__ prev_tok, float* __restrict__ ws_val,
+    int32_t* __restrict__ ws_idx, int32_t num_seqs, int32_t block_size,
     int32_t step, int32_t local_vocab, int32_t full_vocab, int32_t vocab_start,
     int32_t num_ctas) {
   constexpr int kWarps = 16;
@@ -178,7 +193,6 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
   __shared__ int32_t s_tok[kMkMaxR];
   __shared__ float s_wval[kWarps][(R_FIXED > 0) ? R_FIXED : kMkMaxR];
   __shared__ int32_t s_wid[kWarps][(R_FIXED > 0) ? R_FIXED : kMkMaxR];
-  __shared__ int s_is_last;
 
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -248,41 +262,28 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
     if constexpr (R_FIXED == 1) {
       float bv0 = -INFINITY;
       int32_t bi0 = INT_MAX;
-      int32_t v = v0 + warp;
-      if (v < v1) {
-        uint4 w_cur = __ldcs(
+      for (int32_t v = v0 + warp; v < v1; v += kWarps) {
+        const uint4 wraw = __ldcs(
             reinterpret_cast<const uint4*>(
                 markov_head_bf16 + static_cast<int64_t>(v) * 256) +
             lane);
-#pragma unroll 1
-        for (; v < v1; v += kWarps) {
-          uint4 w_nxt{};
-          if (v + kWarps < v1) {
-            w_nxt = __ldcs(
-                reinterpret_cast<const uint4*>(
-                    markov_head_bf16 +
-                    static_cast<int64_t>(v + kWarps) * 256) +
-                lane);
+        const float w0 = __uint_as_float((wraw.x & 0xFFFFu) << 16);
+        const float w1 = __uint_as_float(wraw.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float((wraw.y & 0xFFFFu) << 16);
+        const float w3 = __uint_as_float(wraw.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float((wraw.z & 0xFFFFu) << 16);
+        const float w5 = __uint_as_float(wraw.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float((wraw.w & 0xFFFFu) << 16);
+        const float w7 = __uint_as_float(wraw.w & 0xFFFF0000u);
+        const float dot =
+            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
+        if (lane == 0) {
+          const int32_t gid = vocab_start + v;
+          const float sc = __half2float(__ldg(step_logits + v)) + dot;
+          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
+            bv0 = sc;
+            bi0 = gid;
           }
-          const float w0 = __uint_as_float((w_cur.x & 0xFFFFu) << 16);
-          const float w1 = __uint_as_float(w_cur.x & 0xFFFF0000u);
-          const float w2 = __uint_as_float((w_cur.y & 0xFFFFu) << 16);
-          const float w3 = __uint_as_float(w_cur.y & 0xFFFF0000u);
-          const float w4 = __uint_as_float((w_cur.z & 0xFFFFu) << 16);
-          const float w5 = __uint_as_float(w_cur.z & 0xFFFF0000u);
-          const float w6 = __uint_as_float((w_cur.w & 0xFFFFu) << 16);
-          const float w7 = __uint_as_float(w_cur.w & 0xFFFF0000u);
-          const float dot = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
-                                        &s_emb.f[0][emb_base]);
-          if (lane == 0) {
-            const int32_t gid = vocab_start + v;
-            const float sc = __half2float(__ldg(step_logits + v)) + dot;
-            if (sc > bv0 || (sc == bv0 && gid < bi0)) {
-              bv0 = sc;
-              bi0 = gid;
-            }
-          }
-          w_cur = w_nxt;
         }
       }
       if (lane == 0) {
@@ -346,15 +347,11 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
         const uint16_t* const w_row =
             markov_head_bf16 + static_cast<int64_t>(vr) * 256;
         float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        uint4 wraw = __ldcs(reinterpret_cast<const uint4*>(w_row + qp * 8));
 #pragma unroll 1
         for (int ks = 0; ks < 8; ++ks) {
           const int k_off = ks * 32 + qp * 8;
-          uint4 wraw_n{};
-          if (ks + 1 < 8) {
-            wraw_n = __ldcs(
-                reinterpret_cast<const uint4*>(w_row + k_off + 32));
-          }
+          const uint4 wraw =
+              __ldcs(reinterpret_cast<const uint4*>(w_row + k_off));
           const half2 bh0 = __floats2half2_rn(
               __uint_as_float((wraw.x & 0xFFFFu) << 16),
               __uint_as_float(wraw.x & 0xFFFF0000u));
@@ -377,7 +374,6 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
           MK_MMA_8N8K4(c, a01.z, a01.w,
                        *reinterpret_cast<const uint32_t*>(&bh2),
                        *reinterpret_cast<const uint32_t*>(&bh3));
-          wraw = wraw_n;
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -475,136 +471,129 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
       ws_val[r * kMkMaxCtas + cta] = mv;
       ws_idx[r * kMkMaxCtas + cta] = mid;
     }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-      const uint32_t done = atomicAdd(&g_v41_mk_step_done, 1u);
-      if (done == static_cast<uint32_t>(num_ctas - 1)) {
-        g_v41_mk_step_done = 0u;
-        s_is_last = 1;
-      } else {
-        s_is_last = 0;
+  }
+}
+
+// Single-CTA (1 x 512 thr = 16 warps) step reducer + 1-hop NVLink P2P-LL TP4
+// top-1 exchange. Runs immediately after `v41_markov_scan_step_kernel` on the
+// same stream (zero inter-CTA grid barrier, 100% CUDA Graph safe).
+__global__ __launch_bounds__(512, 1) void v41_markov_reduce_step_kernel(
+    const float* __restrict__ ws_val, const int32_t* __restrict__ ws_idx,
+    int32_t* __restrict__ draft_out, int32_t* __restrict__ prev_tok,
+    MkTop1Peers peers, int32_t num_seqs, int32_t block_size, int32_t step,
+    int32_t full_vocab, int32_t num_ctas) {
+  constexpr int kWarps = 16;
+  __shared__ float s_own_v[kMkMaxR];
+  __shared__ int32_t s_own_i[kMkMaxR];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const uint32_t tag =
+      (peers.has_p2p != 0) ? (mk_ld_vol_u32(peers.seq_ptr) + 1u) : 0u;
+  const size_t slot_off = static_cast<size_t>(tag & 3u) * kTop1SlotStrideU4;
+
+  for (int r = warp; r < num_seqs; r += kWarps) {
+    float bv = -INFINITY;
+    int32_t bi = INT_MAX;
+    for (int c = lane; c < num_ctas; c += 32) {
+      const float v = __ldcg(ws_val + r * kMkMaxCtas + c);
+      const int32_t id = __ldcg(ws_idx + r * kMkMaxCtas + c);
+      if (v > bv || (v == bv && id < bi)) {
+        bv = v;
+        bi = id;
       }
     }
-    __syncthreads();
-    if (!s_is_last) return;
-
-    // 4. Last surviving CTA: 16-warp reduction + 1-hop NVLink P2P-LL top-1.
-    const uint32_t tag =
-        (peers.has_p2p != 0) ? (mk_ld_vol_u32(peers.seq_ptr) + 1u) : 0u;
-    const size_t slot_off = static_cast<size_t>(tag & 3u) * kTop1SlotStrideU4;
-
-    for (int r = warp; r < num_seqs; r += kWarps) {
-      float bv = -INFINITY;
-      int32_t bi = INT_MAX;
-      for (int c = lane; c < num_ctas; c += 32) {
-        const float v = __ldcg(ws_val + r * kMkMaxCtas + c);
-        const int32_t id = __ldcg(ws_idx + r * kMkMaxCtas + c);
-        if (v > bv || (v == bv && id < bi)) {
-          bv = v;
-          bi = id;
-        }
-      }
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) {
-          bv = ov;
-          bi = oi;
-        }
-      }
-      if (lane == 0) {
-        if (peers.has_p2p != 0) {
-          const uint4 pkt = make_uint4(__float_as_uint(bv), tag,
-                                       static_cast<uint32_t>(bi), tag);
-          const size_t own_idx =
-              slot_off + static_cast<size_t>(peers.rank & 3) * kTop1MaxRows +
-              static_cast<size_t>(r);
-          mk_st_vol_u4(peers.buf_p0 + own_idx, pkt);
-          mk_st_vol_u4(peers.buf_p1 + own_idx, pkt);
-          mk_st_vol_u4(peers.buf_p2 + own_idx, pkt);
-          s_wval[0][r] = bv;
-          s_wid[0][r] = bi;
-        } else {
-          const int32_t winner = (bi == INT_MAX) ? 0 : bi;
-          draft_out[r * block_size + step] = winner;
-          const int32_t clamped =
-              (winner < 0 || winner >= full_vocab) ? 0 : winner;
-          mk_st_vol_i32(prev_tok + r, clamped);
-        }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+      const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
       }
     }
-    __syncthreads();
-
-    if (peers.has_p2p != 0) {
-      if (tid < num_seqs) {
-        const int r = tid;
-        const int rk_loc = peers.rank & 3;
-        const uint2 own_pk = make_uint2(__float_as_uint(s_wval[0][r]),
-                                        static_cast<uint32_t>(s_wid[0][r]));
-        const uint4* const base_self = peers.buf_self + slot_off + r;
-        const uint2 r0 =
-            (rk_loc == 0) ? own_pk
-                          : mk_poll_top1_peer(base_self + 0 * kTop1MaxRows, tag);
-        const uint2 r1 =
-            (rk_loc == 1) ? own_pk
-                          : mk_poll_top1_peer(base_self + 1 * kTop1MaxRows, tag);
-        const uint2 r2 =
-            (rk_loc == 2) ? own_pk
-                          : mk_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
-        const uint2 r3 =
-            (rk_loc == 3) ? own_pk
-                          : mk_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
-
-        float gv = __uint_as_float(r0.x);
-        int32_t gi = static_cast<int32_t>(r0.y);
-        const float v1r = __uint_as_float(r1.x);
-        const int32_t i1r = static_cast<int32_t>(r1.y);
-        if (v1r > gv || (v1r == gv && i1r < gi)) {
-          gv = v1r;
-          gi = i1r;
-        }
-        const float v2r = __uint_as_float(r2.x);
-        const int32_t i2r = static_cast<int32_t>(r2.y);
-        if (v2r > gv || (v2r == gv && i2r < gi)) {
-          gv = v2r;
-          gi = i2r;
-        }
-        const float v3r = __uint_as_float(r3.x);
-        const int32_t i3r = static_cast<int32_t>(r3.y);
-        if (v3r > gv || (v3r == gv && i3r < gi)) {
-          gv = v3r;
-          gi = i3r;
-        }
-        if (peers.buf_br != nullptr) {
-          const size_t br_idx =
-              slot_off + 4u * kTop1MaxRows + static_cast<size_t>(r);
-          mk_st_vol_u4(peers.buf_br + br_idx,
-                       make_uint4(__float_as_uint(gv), tag,
-                                  static_cast<uint32_t>(gi), tag));
-          const uint2 br_pk =
-              mk_poll_top1_peer(base_self + 4 * kTop1MaxRows, tag);
-          const float vb = __uint_as_float(br_pk.x);
-          const int32_t ib = static_cast<int32_t>(br_pk.y);
-          if (vb > gv || (vb == gv && ib < gi)) {
-            gv = vb;
-            gi = ib;
-          }
-        }
-        const int32_t winner = (gi == INT_MAX) ? 0 : gi;
+    if (lane == 0) {
+      if (peers.has_p2p != 0) {
+        const uint4 pkt = make_uint4(__float_as_uint(bv), tag,
+                                     static_cast<uint32_t>(bi), tag);
+        const size_t own_idx =
+            slot_off + static_cast<size_t>(peers.rank) * kTop1MaxRows +
+            static_cast<size_t>(r);
+        mk_st_vol_u4(peers.buf_p0 + own_idx, pkt);
+        mk_st_vol_u4(peers.buf_p1 + own_idx, pkt);
+        mk_st_vol_u4(peers.buf_p2 + own_idx, pkt);
+        s_own_v[r] = bv;
+        s_own_i[r] = bi;
+      } else {
+        const int32_t winner = (bi == INT_MAX) ? 0 : bi;
         draft_out[r * block_size + step] = winner;
         const int32_t clamped =
             (winner < 0 || winner >= full_vocab) ? 0 : winner;
         mk_st_vol_i32(prev_tok + r, clamped);
       }
-      __syncthreads();
-      if (tid == 0) {
-        mk_st_vol_u32(peers.seq_ptr, tag);
+    }
+  }
+  if (peers.has_p2p != 0) {
+    __threadfence_system();
+  }
+  __syncthreads();
+
+  if (peers.has_p2p != 0) {
+    if (tid < num_seqs) {
+      const int r = tid;
+      const int rk = peers.rank;
+      const uint2 own_pk = make_uint2(__float_as_uint(s_own_v[r]),
+                                      static_cast<uint32_t>(s_own_i[r]));
+      const uint4* const base_self = peers.buf_self + slot_off + r;
+      const uint2 r0 =
+          (rk == 0) ? own_pk
+                    : mk_poll_top1_peer(base_self + 0 * kTop1MaxRows, tag);
+      const uint2 r1 =
+          (rk == 1) ? own_pk
+                    : mk_poll_top1_peer(base_self + 1 * kTop1MaxRows, tag);
+      const uint2 r2 =
+          (rk == 2) ? own_pk
+                    : mk_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
+      const uint2 r3 =
+          (rk == 3) ? own_pk
+                    : mk_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
+
+      float gv = __uint_as_float(r0.x);
+      int32_t gi = static_cast<int32_t>(r0.y);
+      const float v1r = __uint_as_float(r1.x);
+      const int32_t i1r = static_cast<int32_t>(r1.y);
+      if (v1r > gv || (v1r == gv && i1r < gi)) {
+        gv = v1r;
+        gi = i1r;
       }
+      const float v2r = __uint_as_float(r2.x);
+      const int32_t i2r = static_cast<int32_t>(r2.y);
+      if (v2r > gv || (v2r == gv && i2r < gi)) {
+        gv = v2r;
+        gi = i2r;
+      }
+      const float v3r = __uint_as_float(r3.x);
+      const int32_t i3r = static_cast<int32_t>(r3.y);
+      if (v3r > gv || (v3r == gv && i3r < gi)) {
+        gv = v3r;
+        gi = i3r;
+      }
+      const int32_t winner = (gi == INT_MAX) ? 0 : gi;
+      draft_out[r * block_size + step] = winner;
+      const int32_t clamped =
+          (winner < 0 || winner >= full_vocab) ? 0 : winner;
+      mk_st_vol_i32(prev_tok + r, clamped);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      mk_st_vol_u32(peers.seq_ptr, tag);
     }
   }
 }
+
+#endif  // ONECAT_MARKOV_PROPOSAL
 
 __global__ __launch_bounds__(32, 4) void spec_greedy_pack_draft_meta_kernel(
     const int32_t* __restrict__ verify_tokens,
@@ -648,6 +637,14 @@ __global__ __launch_bounds__(32, 4) void spec_greedy_pack_draft_meta_kernel(
 
 }  // namespace
 
+extern "C" bool onecat_spec_markov_has_groups(void) {
+#if defined(ONECAT_PROPOSAL_GROUPS)
+  return true;
+#else
+  return false;
+#endif
+}
+
 extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     const OnecatSpecMarkovDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {
@@ -666,11 +663,19 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
   // lazy loading never races across TP4 peers during concurrent P2P polling.
   if (num_seqs == 0) {
     cudaFuncAttributes attr{};
+#if defined(ONECAT_MARKOV_PROPOSAL)
+    (void)cudaFuncGetAttributes(&attr, v41_markov_proposal_kernel<1>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_proposal_kernel<2>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_proposal_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_proposal_kernel<0>);
+#else
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<1>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<2>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<8>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<0>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_reduce_step_kernel);
+#endif
     (void)cudaFuncGetAttributes(&attr, spec_greedy_pack_draft_meta_kernel);
     (void)cudaGetLastError();
     return ONECAT_OK;
@@ -692,36 +697,36 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     OnecatStatus st =
         onecat::comm::p2p_ll_get_top1_bufs(desc->p2p_ll_handle, &pod);
     if (st != ONECAT_OK) return st;
+    if (pod.world_size != 4 || pod.rank < 0 || pod.rank >= 4) {
+      onecat::detail::set_last_error("grouped Markov requires a four-rank LL island");
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     const int32_t rk = pod.rank;
-    const int32_t ib0 = rk & ~3;
-    const int32_t rk_loc = rk & 3;
     peers.buf_self = pod.top1[rk];
-    peers.buf_p0 = pod.top1[ib0 | (rk_loc ^ 1)];
-    peers.buf_p1 = pod.top1[ib0 | (rk_loc ^ 2)];
-    peers.buf_p2 = pod.top1[ib0 | (rk_loc ^ 3)];
-    peers.buf_br = (pod.world_size == kMaxLlRanks) ? pod.top1[rk ^ 4] : nullptr;
+    peers.buf_p0 = pod.top1[rk ^ 1];
+    peers.buf_p1 = pod.top1[rk ^ 2];
+    peers.buf_p2 = pod.top1[rk ^ 3];
     peers.seq_ptr = pod.top1_seq;
     peers.rank = rk;
     peers.has_p2p = 1;
   }
 
+#if defined(ONECAT_MARKOV_PROPOSAL)
+  return launch_markov_proposal(desc, stream, peers);
+#else
+  int sm_count = 80;
   int dev_id = onecat::detail::unwrap_stream_device(stream);
-  if (dev_id < 0) {
-    const cudaError_t dev_err = cudaGetDevice(&dev_id);
-    if (dev_err != cudaSuccess) {
-      return onecat::detail::check_cuda(dev_err,
-                                        "onecat_spec_markov_multi_step_bf16");
-    }
-  }
-  int32_t sm_count = 0;
-  {
-    const OnecatStatus sms_status =
-        onecat::detail::device_sm_count(dev_id, &sm_count);
-    if (sms_status != ONECAT_OK) return sms_status;
+  if (dev_id < 0) (void)cudaGetDevice(&dev_id);
+  if (dev_id >= 0) {
+    (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
+                                 dev_id);
   }
   // Zero inter-CTA grid barrier: launch full sm_count CTAs (capped by kMkMaxCtas)
   // for each step's vocab scan followed by a 1-CTA reducer + P2P-LL top-1 kernel.
-  const int32_t num_ctas = std::min<int32_t>(sm_count, kMkMaxCtas);
+  const int32_t num_ctas =
+      (sm_count > 0 && sm_count <= kMkMaxCtas)
+          ? sm_count
+          : ((sm_count > kMkMaxCtas) ? kMkMaxCtas : 80);
 
   int32_t* base_i32 = static_cast<int32_t*>(desc->workspace);
   int32_t* prev_tok = base_i32 + 2;
@@ -737,37 +742,36 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     if (num_seqs == 1) {
       v41_markov_scan_step_kernel<1><<<num_ctas, 512, 0, cu_stream>>>(
           logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
-          ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
-          step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
-          num_ctas);
+          ws_val, ws_idx, num_seqs, desc->block_size, step, desc->local_vocab,
+          desc->full_vocab, desc->vocab_start, num_ctas);
     } else if (num_seqs == 2) {
       v41_markov_scan_step_kernel<2><<<num_ctas, 512, 0, cu_stream>>>(
           logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
-          ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
-          step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
-          num_ctas);
+          ws_val, ws_idx, num_seqs, desc->block_size, step, desc->local_vocab,
+          desc->full_vocab, desc->vocab_start, num_ctas);
     } else if (num_seqs <= 4) {
       v41_markov_scan_step_kernel<4><<<num_ctas, 512, 0, cu_stream>>>(
           logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
-          ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
-          step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
-          num_ctas);
+          ws_val, ws_idx, num_seqs, desc->block_size, step, desc->local_vocab,
+          desc->full_vocab, desc->vocab_start, num_ctas);
     } else if (num_seqs <= 8) {
       v41_markov_scan_step_kernel<8><<<num_ctas, 512, 0, cu_stream>>>(
           logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
-          ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
-          step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
-          num_ctas);
+          ws_val, ws_idx, num_seqs, desc->block_size, step, desc->local_vocab,
+          desc->full_vocab, desc->vocab_start, num_ctas);
     } else {
       v41_markov_scan_step_kernel<0><<<num_ctas, 512, 0, cu_stream>>>(
           logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
-          ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
-          step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
-          num_ctas);
+          ws_val, ws_idx, num_seqs, desc->block_size, step, desc->local_vocab,
+          desc->full_vocab, desc->vocab_start, num_ctas);
     }
+    v41_markov_reduce_step_kernel<<<1, 512, 0, cu_stream>>>(
+        ws_val, ws_idx, desc->draft_out, prev_tok, peers, num_seqs,
+        desc->block_size, step, desc->full_vocab, num_ctas);
   }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_markov_multi_step_bf16");
+#endif
 }
 
 extern "C" OnecatStatus onecat_spec_greedy_pack_draft_meta(

@@ -113,14 +113,6 @@ OnecatStatus launch_v41_mhc_transition_sh5(
     int32_t sinkhorn_iters, cudaStream_t cu_stream);
 
 OnecatStatus launch_v41_mhc_transition_proj80(
-    const void* prev_block_out, float* hidden_inout_fp32,
-    const float* prev_post_fp32, const float* prev_comb_fp32,
-    const float* collapse_pre_fp32, const void* collapse_norm_w_fp16,
-    void* collapse_out_fp16, float* collapse_cbuf_fp32,
-    const void* next_fn_weight_fp16, const float* next_scale_fp32,
-    const float* next_base_fp32, float* out_pre_fp32, float* out_post_fp32,
-    float* out_comb_fp32, float* ws_mixes_fp32, int32_t num_tokens,
-    bool prev_block_out_fp32, float norm_eps, float hc_eps,
-    int32_t sinkhorn_iters, cudaStream_t cu_stream);
+    const OnecatHcTransitionDesc& desc, OnecatStream stream);
 
 }  // namespace onecat::mla_detail

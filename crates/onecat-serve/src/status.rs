@@ -106,6 +106,7 @@ pub(crate) fn build_throughput_status(st: &EngineStats, metrics: &ServeMetrics) 
     json!({
         "last_prefill_tps": st.last_prefill_tps,
         "last_decode_tps": st.last_decode_tps,
+        "rolling": crate::metrics_spec::build_rolling_status(&st.rolling),
         "total_prompt_tokens": st.total_prompt_tokens,
         "total_completion_tokens": st.total_completion_tokens,
         "total_prefill_tokens": st.total_prompt_tokens,
@@ -180,6 +181,7 @@ pub(crate) fn build_kv_status(
     max_concurrency: usize,
 ) -> Value {
     let kv_capacity_tokens = st.kv_blocks_total.saturating_mul(block_size);
+    let blocks_per_context = max_context.div_ceil(block_size.max(1));
     json!({
         "block_size": block_size,
         "blocks_free": st.kv_blocks_free,
@@ -191,7 +193,7 @@ pub(crate) fn build_kv_status(
         "graph_padding_blocks_excluded": startup.kv_resident.graph_padding_blocks_excluded,
         "effective_max_context": max_context,
         "configured_max_concurrency": max_concurrency,
-        "kv_full_ctx_slots": kv_capacity_tokens.checked_div(max_context).unwrap_or(0),
+        "kv_full_ctx_slots": st.kv_blocks_total.checked_div(blocks_per_context).unwrap_or(0),
         "usable_gdn_slots": startup.kv_resident.usable_gdn_slots,
         "prefix_gdn_slots": startup.kv_resident.prefix_gdn_slots,
         "prefix_state_slots": startup.kv_resident.prefix_gdn_slots,
@@ -665,22 +667,13 @@ mod tests {
 
     #[test]
     fn context_budget_uses_remaining_context_by_default() {
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, None).unwrap(),
-            260_144
-        );
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-            8192
-        );
-        assert_eq!(
-            resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-            2144
-        );
-        assert_eq!(
-            resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-            512
-        );
+        let budget = |prompt, requested, cap| {
+            resolve_context_budget(prompt, requested, 262_144, cap).unwrap()
+        };
+        assert_eq!(budget(2000, None, None), 260_144);
+        assert_eq!(budget(2000, None, Some(8192)), 8192);
+        assert_eq!(budget(260_000, Some(8192), None), 2144);
+        assert_eq!(budget(100, Some(512), None), 512);
     }
 
     #[test]

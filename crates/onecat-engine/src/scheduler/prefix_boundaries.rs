@@ -16,6 +16,10 @@ pub(crate) const DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS: usize = 8_192;
 /// (prevents a single multi-hundred-K prompt from consuming the entire pool).
 const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 
+pub(super) fn checkpoint_slot_budget(capacity: usize, concurrency: usize) -> usize {
+    (capacity / concurrency.max(1)).clamp(1, MAX_CHECKPOINT_SLOTS_PER_PROMPT)
+}
+
 /// Minimum distance (in tokens) between a periodic checkpoint and `cached_tokens`, `replay`,
 /// or a detected shared-prefix split boundary (`>= 129`, preventing Mini-PD `< 129`-token
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
@@ -166,12 +170,7 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
         replay
     };
 
-    let target_docs = max_concurrency.max(1);
-    let max_total_slots = if gdn_slot_capacity < 2 {
-        1
-    } else {
-        (gdn_slot_capacity / target_docs).clamp(1, MAX_CHECKPOINT_SLOTS_PER_PROMPT)
-    };
+    let max_total_slots = checkpoint_slot_budget(gdn_slot_capacity, max_concurrency);
     let max_periodic = max_total_slots.saturating_sub(1);
     if max_periodic == 0 {
         targets.sort_unstable();

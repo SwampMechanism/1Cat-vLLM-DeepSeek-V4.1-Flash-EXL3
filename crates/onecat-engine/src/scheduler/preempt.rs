@@ -16,7 +16,7 @@ impl ContinuousScheduler {
         if idx >= self.running.len() {
             return;
         }
-        let victim = self.running.remove(idx);
+        let victim = self.remove_running(idx);
         self.policy.record_preemption();
         warn!(
             seq_id = victim.req.id,
@@ -50,7 +50,7 @@ impl ContinuousScheduler {
         if idx >= self.running.len() {
             return;
         }
-        let victim = self.running.remove(idx);
+        let victim = self.remove_running(idx);
         let seq_id = victim.req.id;
         warn!(
             seq_id,
@@ -91,7 +91,8 @@ impl ContinuousScheduler {
 
     /// Fails the sole prefilling sequence cleanly when its prompt exceeds the entire free KV pool.
     pub(super) fn fail_single_prefill_capacity_exceeded(&mut self) {
-        if let Some(seq) = self.running.pop() {
+        if let Some(last) = self.running.len().checked_sub(1) {
+            let seq = self.remove_running(last);
             warn!(
                 seq_id = seq.req.id,
                 prompt_len = seq.req.prompt_tokens.len(),
@@ -222,7 +223,7 @@ impl ContinuousScheduler {
         let mut i = 0;
         while i < self.running.len() {
             if self.running[i].req.cancel.is_cancelled() || self.running[i].req.tx.is_closed() {
-                let seq = self.running.remove(i);
+                let seq = self.remove_running(i);
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
@@ -243,6 +244,8 @@ impl ContinuousScheduler {
     /// Aborts and clears every in-flight (`running`, `waiting`, and Prefill Lane) request when
     /// the coordinator exits abnormally or shuts down, releasing all KV/GDN/MTP slots.
     pub fn abort_all_requests(&mut self) -> usize {
+        #[cfg(feature = "pp-tail-shadow")]
+        self.discard_private_tail();
         if self.has_active_lane_jobs() {
             self.disable_prefill_lane_and_requeue("coordinator exiting");
         }

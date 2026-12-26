@@ -84,7 +84,8 @@ impl HostKvPlan {
 pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: usize) -> usize {
     let tp = tp_size.max(1);
     let dcp = dcp_size.max(1);
-    if dcp > 1 {
+    // Validated EXL3 PP stages stripe history across TP even with DCP disabled.
+    if dcp > 1 || model_cfg.quant_scheme == crate::QuantScheme::Exl3Mul1 {
         return 1;
     }
     if model_cfg.family == ModelFamily::DeepseekV41 {

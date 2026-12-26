@@ -5,6 +5,64 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+# Separate opt-ins for matched qualification against the full-graph / drained paths.
+pp-verify-horizons = []
+pp-prefill-handoff = []
+# Keep adaptive verify and sampled graph instrumentation independently selectable.
+pp-adaptive-b1 = ["pp-verify-horizons"]
+# Standard, sampled one-token decode only. Does not select a verifier policy.
+pp-decode-b1 = ["pp-verify-horizons"]
+# Ordinary bucket 1, independent of draft loading and all verify experiments.
+pp-target12-decode = []
+pp-target12-owner = ["pp-target12-decode"]
+# Exact sampled B1: compact verify horizons and feedback from accepted lengths.
+pp-yield-b1 = ["pp-adaptive-b1", "pp-decode-b1"]
+pp-sparse-q = ["pp-yield-b1"]
+pp-branch-q = ["pp-sparse-q", "onecat-models/branch-q"]
+pp-wide-q = ["pp-branch-q", "onecat-models/wide-q"]
+# Long B1 qualification: measure K6 graph savings before changing proposals.
+pp-long-verify = ["pp-sparse-q"]
+pp-long-paired = ["pp-long-verify"]
+# Isolate sparse FP32 consumer scoring from changing the K5/K6 policy.
+pp-compact-verify = ["pp-long-verify"]
+# Independently measure local-owner scoring on the two pipeline stages.
+pp-owner-c1 = ["pp-long-verify"]
+pp-owner-c2 = ["pp-long-verify"]
+pp-owner-verify = ["pp-owner-c1", "pp-owner-c2"]
+pp-graph-profile = ["pp-verify-horizons"]
+# Optional diagnostics only. Neither changes the serving profile by default.
+pp-q-profile = ["pp-sparse-q"]
+pp-c1-timing = []
+# Overlap only the two native 2x5 groups. Do not split a 2x6 batch into 1+1.
+pp-stable-overlap = []
+# Pipeline independent adaptive B1 rows without changing their arithmetic or proposals.
+pp-isolated-rows = ["pp-stable-overlap", "pp-sparse-q"]
+# C4-only target coalescing. Proposals, sampler and owner lifetimes remain B1.
+pp-c4-target = ["pp-isolated-rows", "onecat-models/pp-c4-target"]
+# Independent, default-off 1214 release experiments.
+pp-fair-turns = ["pp-isolated-rows"]
+pp-cold-pipe = ["pp-isolated-rows", "pp-prefill-handoff"]
+# Independent opt-ins. The tail experiments are for a dedicated single-principal worker only.
+pp-restore-pipe = ["pp-cold-pipe"]
+pp-history-prefill = ["pp-cold-pipe", "onecat-models/pp-history-prefill"]
+pp-dspark-tail = ["pp-isolated-rows", "onecat-models/dspark-tail"]
+pp-prefill-loan = ["pp-isolated-rows", "onecat-models/mla-prefill-loan"]
+pp-confidence-b1 = ["pp-sparse-q"]
+pp-greedy-next = ["onecat-models/pp-greedy-next"]
+engram-early-anchor = ["pp-sparse-q", "onecat-models/engram-early-anchor"]
+pp-tail-shadow = ["pp-isolated-rows"]
+pp-tail-reuse = ["pp-tail-shadow", "onecat-kv/private-tail"]
+pp-mixed-pair = ["pp-cold-pipe", "pp-fair-turns"]
+# One independent sampled verify between the two existing prompt frames.
+pp-mixed-bridge = ["pp-mixed-pair"]
+pp-fast-sample = ["pp-isolated-rows"]
+pp-local-b1 = ["pp-near-verify"]
+pp-agent-cache = ["onecat-plan/pp-agent-cache"]
+pp-near-verify = ["pp-yield-b1", "onecat-models/pp-near-verify"]
+# Only aggregate synthetic calibration requests. This does not sample from q.
+pp-proposal-shadow = ["onecat-models/dspark-proposal-shadow"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

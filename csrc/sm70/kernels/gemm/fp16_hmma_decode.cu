@@ -1163,16 +1163,34 @@ void launch_skinny_gemv(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
 
 namespace onecat::sm70::fp16_detail {
 
+#if !defined(ONECAT_TARGET_SM75)
+static bool use_fp16_tc_decode(const OnecatGemmFp16Desc& d) {
+  if (!fp16_tc_decode_served(&d)) return false;
+#if defined(ONECAT_ATLAS_FP16) || defined(ONECAT_VERIFY_TC)
+  // Preserve reduction order only for the Atlas FP32-accumulating projections.
+  // Other calls need the upstream route: cuBLAS can round split-K partials
+  // to FP16 on N tails, or accumulate in FP16 when accumulate_fp32 is unset.
+  if (!d.accumulate_fp32 || d.alpha != 1.0f) return true;
+  const bool compressor = d.k == 5120 && d.n == 512;  // FP16 or FP32 output
+  const bool index_key = d.k == 512 && d.n == 128 && !d.out_fp32;
+#ifdef ONECAT_VERIFY_TC
+  if ((d.m == 5 || d.m == 6) && (compressor || index_key)) return true;
+#endif
+  const bool router = d.k == 5120 && d.out_fp32 && (d.n == 384 || d.n == 128);
+  const bool lm_head = d.k == 5120 && !d.out_fp32 && (d.n == 32320 || d.n == 129280);
+  return !(compressor || index_key || router || lm_head);
+#else
+  return true;
+#endif
+}
+#endif
+
 OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   *handled = false;
 #if !defined(ONECAT_TARGET_SM75)
-  // Tensor cores from M = 2 (fp16_dense_tc.h): the weight stream is the cost, cuBLAS pays two
-  // kernels and a split-K reduction for it, the CUDA-core GEMV leaves most of the lanes idle at
-  // K = 128. Volta only: the Turing library (ONECAT_TARGET_SM75) does not take the m8n8k4 route
-  // before it is measured there.
-  if (fp16_tc_decode_served(desc)) {
+  if (use_fp16_tc_decode(*desc)) {
     *handled = true;
     return launch_fp16_tc_decode(desc, cu_stream);
   }

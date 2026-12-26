@@ -1,156 +1,182 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 per-stage layer weight binding and SM70 QPN / QPN8 prepacking.
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
-    OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatMoeMxfp4PrepackDesc,
+    OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_weights::{
-    SafetensorsSource, SourceDtype, WeightArena, WeightSource, bf16_to_f32, f16_to_f32,
-};
+use onecat_vision::deepseek_vit::DeepseekV41VisionTower;
+use onecat_weights::{SafetensorsSource, WeightArena, WeightSource, pack_ops::bytes_to_f32};
 
 use crate::LinearWeight;
 
 use super::EngramChannel;
 use super::engram::load_engram_gpu_weights;
 use super::types::{
-    CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
-    MoeWeights, dsv41_compress_ratio, dsv41_cut_is_legal, dsv41_is_index_source,
-    dsv41_is_kv_source, dsv41_kv_source_of, dsv41_uses_cand_pruning, prepack_fp8_qpn8_in_place,
+    CompressorWeights, DSV41_IMAGE_TOKEN_ID, DeepseekV41Layer, Exl3Experts, MhcWeights,
+    MlaIndexerWeights, MoeGeometry, MoeWeights, Mxfp4Experts, QpnScales, RoutedExperts,
+    dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source, dsv41_kv_source_of,
+    prepack_fp8_qpn8_in_place,
 };
 
-#[derive(Debug)]
-pub(super) struct StageKvTopology {
-    pub(super) comp_cache_ratios: Vec<i32>,
-    pub(super) kv_source_to_slot: Vec<(usize, usize)>,
-    pub(super) import_kv_source: Option<(usize, i32, usize, usize)>,
-    pub(super) import_topk: bool,
-    pub(super) export_kv_source: Option<(usize, i32)>,
-    pub(super) export_topk: bool,
-    pub(super) has_cand_source_stage: bool,
-    pub(super) has_cand_consumer_stage: bool,
-    pub(super) export_cand_blocks: bool,
-    pub(super) import_cand_blocks: bool,
+// Never infer the sidecar width from a target layer, which may have a rotating
+// EXL3 slice. Legacy flat MXFP4 W13 has 2*I rows of H/2 bytes per expert.
+fn w13_width(
+    shape: &[i64],
+    bytes: u64,
+    layout: OnecatQuantLayout,
+    experts: i32,
+    hidden: i32,
+) -> Result<i32> {
+    let stride = u64::try_from(experts)? * u64::try_from(hidden)?;
+    let inter = if let [e, rows, ..] = *shape {
+        ensure!(
+            e == i64::from(experts) && rows > 0 && rows % 2 == 0,
+            "invalid W13 shape {shape:?} for {experts} experts"
+        );
+        i32::try_from(rows)? / 2
+    } else {
+        let width = bytes.checked_div(stride).context("invalid W13 stride")?;
+        i32::try_from(width)?
+    };
+    ensure!((1..=i32::MAX / 2).contains(&inter), "invalid W13 width");
+    if layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41 {
+        ensure!(
+            stride.checked_mul(inter as u64) == Some(bytes),
+            "invalid MXFP4 W13 byte count"
+        );
+    }
+    Ok(inter)
 }
 
-impl StageKvTopology {
-    /// Resolves this stage's boundary crossing (KV mirror, top-k handoff, candidate blocks)
-    /// from its layer range `start_layer..end_layer` within `0..total_layers`.
-    pub(super) fn resolve(
-        start_layer: usize,
-        end_layer: usize,
-        total_layers: usize,
+impl Mxfp4Experts {
+    pub(super) fn bind(
+        arena: &WeightArena,
+        lp: &str,
+        num_experts: i32,
+        hidden_size: i32,
     ) -> Result<Self> {
-        if start_layer >= end_layer || end_layer > total_layers {
-            bail!("V4.1 stage layers {start_layer}..{end_layer} are outside 0..{total_layers}");
-        }
-        if !dsv41_cut_is_legal(start_layer) {
-            bail!("V4.1 pipeline stage starts at layer {start_layer}, which is not a legal cut");
-        }
-        let mut comp_cache_ratios = Vec::new();
-        let mut kv_source_to_slot = Vec::new();
-        let import_kv_source = if start_layer > 0
-            && dsv41_compress_ratio(start_layer) > 0
-            && !dsv41_is_kv_source(start_layer)
-        {
-            dsv41_kv_source_of(start_layer).map(|src_l| {
-                let r = dsv41_compress_ratio(src_l);
-                let slot = comp_cache_ratios.len();
-                comp_cache_ratios.push(r);
-                kv_source_to_slot.push((src_l, slot));
-                (src_l, r, slot, slot)
-            })
-        } else {
-            None
-        };
-        let import_topk = start_layer > 0
-            && dsv41_compress_ratio(start_layer) > 0
-            && !dsv41_is_index_source(start_layer);
-        let export_kv_source = if end_layer < total_layers
-            && dsv41_compress_ratio(end_layer) > 0
-            && !dsv41_is_kv_source(end_layer)
-        {
-            dsv41_kv_source_of(end_layer).map(|src_l| (src_l, dsv41_compress_ratio(src_l)))
-        } else {
-            None
-        };
-        let export_topk = end_layer < total_layers
-            && dsv41_compress_ratio(end_layer) > 0
-            && !dsv41_is_index_source(end_layer);
-        let has_cand_source_stage =
-            start_layer <= DSV41_CAND_SOURCE_LAYER && DSV41_CAND_SOURCE_LAYER < end_layer;
-        let has_cand_consumer_stage = (start_layer..end_layer).any(dsv41_uses_cand_pruning);
-        let export_cand_blocks = end_layer < total_layers
-            && end_layer > DSV41_CAND_SOURCE_LAYER
-            && (end_layer..total_layers).any(dsv41_uses_cand_pruning);
-        let import_cand_blocks = start_layer > DSV41_CAND_SOURCE_LAYER
-            && (has_cand_consumer_stage || export_cand_blocks);
+        let prefix = format!("{lp}.ffn.experts");
+        let (w13, ptr) = arena.get(&format!("{prefix}.w13.weight"))?;
+        let intermediate_size =
+            w13_width(&w13.shape, w13.nbytes, w13.layout, num_experts, hidden_size)
+                .with_context(|| format!("invalid {prefix}.w13.weight"))?;
         Ok(Self {
-            comp_cache_ratios,
-            kv_source_to_slot,
-            import_kv_source,
-            import_topk,
-            export_kv_source,
-            export_topk,
-            has_cand_source_stage,
-            has_cand_consumer_stage,
-            export_cand_blocks,
-            import_cand_blocks,
+            w13_codes: DevicePtr::from_raw(ptr),
+            w13_scales: DevicePtr::from_raw(arena.get(&format!("{prefix}.w13.scale"))?.1),
+            w2_codes: DevicePtr::from_raw(arena.get(&format!("{prefix}.w2.weight"))?.1),
+            w2_scales: DevicePtr::from_raw(arena.get(&format!("{prefix}.w2.scale"))?.1),
+            layout: w13.layout,
+            intermediate_size,
+            qpn: None,
         })
     }
+
+    pub(super) fn prepack(
+        &mut self,
+        sess: &Session,
+        workspace: &DeviceBuffer,
+        num_experts: i32,
+        hidden_size: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let inter = self.intermediate_size;
+        if self.layout != OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
+            || hidden_size % 64 != 0
+            || inter % 64 != 0
+        {
+            return Ok(());
+        }
+        let bytes = usize::try_from(num_experts)? * std::mem::size_of::<f32>();
+        let qpn = QpnScales {
+            w13: sess.alloc_buffer(bytes)?,
+            w2: sess.alloc_buffer(bytes)?,
+        };
+        for (codes, scales, global, n_rows, k_cols) in [
+            (
+                self.w13_codes,
+                self.w13_scales,
+                &qpn.w13,
+                2 * inter,
+                hidden_size,
+            ),
+            (self.w2_codes, self.w2_scales, &qpn.w2, hidden_size, inter),
+        ] {
+            ops_moe::moe_mxfp4_qpn_prepack(
+                sess,
+                &OnecatMoeMxfp4PrepackDesc {
+                    codes_inout: DeviceMutPtr::from_raw_u64(codes.as_u64()).as_mut_ptr(),
+                    scales_inout: DeviceMutPtr::from_raw_u64(scales.as_u64()).as_mut_ptr(),
+                    gscales_out: DeviceMutPtr::from_buf(global).as_typed_mut_ptr::<f32>(),
+                    workspace: workspace.as_mut_ptr(),
+                    workspace_bytes: workspace.len(),
+                    num_experts,
+                    n_rows,
+                    k_cols,
+                },
+                stream,
+            )?;
+        }
+        self.qpn = Some(qpn);
+        Ok(())
+    }
+}
+
+const REQUIRE_VISION: &str = ".require-dsv41-vision";
+
+// A packed bias is replicated like the text gate. Older EXL3 arenas need a
+// rank-owned FP32 copy from the same safetensors source as the native ViT.
+fn bind_bias_vl(
+    sess: &Session,
+    arena: &WeightArena,
+    source: Option<&SafetensorsSource>,
+    name: &str,
+    experts: i32,
+    owned: &mut Vec<DeviceBuffer>,
+    stream: OnecatStream,
+) -> Result<Option<DevicePtr>> {
+    if let Some((meta, ptr)) = arena.get_opt(name) {
+        ensure!(
+            meta.dtype == OnecatDtype::ONECAT_DTYPE_FP32
+                && meta.shape == [i64::from(experts)]
+                && meta.nbytes == experts as u64 * 4,
+            "invalid packed {name}: expected FP32 [{experts}]"
+        );
+        return Ok(Some(DevicePtr::from_raw(ptr)));
+    }
+    let Some(sf) = source else {
+        return Ok(None);
+    };
+    let Some(meta) = sf.meta(name) else {
+        return Ok(None);
+    };
+    ensure!(
+        meta.shape == [experts as usize],
+        "invalid {name}: expected [{experts}], got {:?}",
+        meta.shape
+    );
+    let bytes = bytes_to_f32(meta.dtype, &sf.read_tensor_vec(name)?)
+        .with_context(|| format!("cannot convert {name} to FP32"))?;
+    ensure!(bytes.len() == experts as usize * 4, "invalid {name} size");
+    let buf = sess.alloc_buffer(bytes.len())?;
+    buf.copy_from_host_slice(&bytes, stream)?;
+    let ptr = DevicePtr::from_buf(&buf);
+    owned.push(buf);
+    Ok(Some(ptr))
 }
 
 pub(super) struct BoundStageLayers {
     pub(super) layers: Vec<DeepseekV41Layer>,
     pub(super) owned_bias_vl: Vec<DeviceBuffer>,
+    pub(super) dsv41_vision: Option<Box<DeepseekV41VisionTower>>,
     pub(super) num_c2_states: usize,
     pub(super) local_idx_heads: i32,
     pub(super) idx_dim: i32,
-}
-
-fn load_bias_vl_from_safetensors(
-    sess: &Session,
-    sf: &SafetensorsSource,
-    name: &str,
-    stream: OnecatStream,
-) -> Result<Option<DeviceBuffer>> {
-    let Some(meta) = sf.meta(name) else {
-        return Ok(None);
-    };
-    let raw = sf.read_tensor_vec(name)?;
-    let vals: Vec<f32> = match meta.dtype {
-        SourceDtype::F32 => raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect(),
-        SourceDtype::Bf16 => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(|c| bf16_to_f32(u16::from_le_bytes(c)))
-            .collect(),
-        SourceDtype::F16 => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(|c| f16_to_f32(u16::from_le_bytes(c)))
-            .collect(),
-        _ => return Ok(None),
-    };
-    let buf = sess.alloc_buffer(vals.len() * 4)?;
-    buf.copy_from_host_slice(&vals, stream)?;
-    Ok(Some(buf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,25 +184,46 @@ pub(super) fn bind_stage_layers(
     sess: &Session,
     arena: &WeightArena,
     model_dir: &Path,
+    pp_stage: usize,
     start_layer: usize,
     end_layer: usize,
     rank: usize,
     tp_size: usize,
-    hidden_size: i32,
-    num_experts: i32,
-    moe_inter_local: i32,
+    geometry: MoeGeometry,
     engram_channels: &[EngramChannel],
     comp_cache_ratios: &mut Vec<i32>,
     kv_source_to_slot: &mut Vec<(usize, usize)>,
     stream: OnecatStream,
 ) -> Result<BoundStageLayers> {
-    let mut layers = Vec::with_capacity(end_layer - start_layer);
-    let mut owned_bias_vl: Vec<DeviceBuffer> = Vec::new();
-    let sf_fallback = if !model_dir.as_os_str().is_empty() && model_dir.is_dir() {
-        SafetensorsSource::open(model_dir).ok()
+    let hidden_size = geometry.hidden_size;
+    let num_experts = geometry.num_experts;
+    let require_vision = !model_dir.as_os_str().is_empty()
+        && model_dir
+            .join(REQUIRE_VISION)
+            .try_exists()
+            .with_context(|| format!("cannot check {REQUIRE_VISION} in {}", model_dir.display()))?;
+    ensure!(
+        !require_vision
+            || ((pp_stage == 0) == (start_layer == 0)
+                && (start_layer == 0) == arena.has("embed_tokens.weight")),
+        "{REQUIRE_VISION}: PP0 must own layer 0 and embed_tokens.weight (stage {pp_stage})"
+    );
+    let mut owned_bias_vl = Vec::new();
+    let source = if model_dir.is_dir()
+        && (start_layer..end_layer).any(|l| !arena.has(&format!("layers.{l}.ffn.gate.bias_vl")))
+    {
+        match SafetensorsSource::open(model_dir) {
+            Ok(sf) => Some(sf),
+            Err(e) if require_vision => anyhow::bail!(
+                "{REQUIRE_VISION}: PP{pp_stage} cannot load gate.bias_vl from {}: {e:#}",
+                model_dir.display()
+            ),
+            Err(_) => None,
+        }
     } else {
         None
     };
+    let mut layers = Vec::with_capacity(end_layer - start_layer);
     let mut num_c2_states = 0usize;
     let mut local_idx_heads: i32 = 8;
     let mut idx_dim: i32 = 128;
@@ -285,51 +332,41 @@ pub(super) fn bind_stage_layers(
             None
         };
 
-        let gate_weight = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.weight"))?.1);
-        let gate_bias = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.bias"))?.1);
+        let (gate, gate_ptr) = arena.get(&format!("{lp}.ffn.gate.weight"))?;
+        let (bias, bias_ptr) = arena.get(&format!("{lp}.ffn.gate.bias"))?;
+        ensure!(
+            gate.dtype == OnecatDtype::ONECAT_DTYPE_FP16
+                && gate.shape == [i64::from(num_experts), i64::from(hidden_size)]
+                && gate.nbytes == num_experts as u64 * hidden_size as u64 * 2
+                && bias.dtype == OnecatDtype::ONECAT_DTYPE_FP32
+                && bias.shape == [i64::from(num_experts)]
+                && bias.nbytes == num_experts as u64 * 4,
+            "{lp}: expected FP16 gate [{num_experts}, {hidden_size}], FP32 bias [{num_experts}]"
+        );
         let bias_vl_name = format!("{lp}.ffn.gate.bias_vl");
-        let gate_bias_vl = if let Some((_, ptr)) = arena.get_opt(&bias_vl_name) {
-            Some(DevicePtr::from_raw(ptr))
-        } else if let Some(sf) = sf_fallback.as_ref()
-            && let Some(buf) = load_bias_vl_from_safetensors(sess, sf, &bias_vl_name, stream)?
-        {
-            let ptr = DevicePtr::from_buf(&buf);
-            owned_bias_vl.push(buf);
-            Some(ptr)
-        } else {
-            None
+        let gate_bias_vl = bind_bias_vl(
+            sess,
+            arena,
+            source.as_ref(),
+            &bias_vl_name,
+            num_experts,
+            &mut owned_bias_vl,
+            stream,
+        )?;
+        ensure!(
+            !require_vision || gate_bias_vl.is_some(),
+            "{REQUIRE_VISION}: PP{pp_stage} missing required {bias_vl_name} in arena and {}",
+            model_dir.display()
+        );
+        let routed = match Exl3Experts::bind(arena, &lp, l, rank, tp_size, geometry)? {
+            Some(experts) => RoutedExperts::Exl3(experts),
+            None => RoutedExperts::Mxfp4(Mxfp4Experts::bind(arena, &lp, num_experts, hidden_size)?),
         };
-        let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
-        let w13_codes = DevicePtr::from_raw(w13_codes_raw);
-        let w13_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
-        let w2_codes = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
-        let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
-        let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
-            && (hidden_size % 64) == 0
-            && (moe_inter_local % 32) == 0;
-        let w13_gscales = if can_qpn {
-            sess.alloc_buffer((num_experts as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let w2_gscales = if can_qpn {
-            sess.alloc_buffer((num_experts as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-
         let moe = MoeWeights {
-            gate_weight,
-            gate_bias,
+            gate_weight: DevicePtr::from_raw(gate_ptr),
+            gate_bias: DevicePtr::from_raw(bias_ptr),
             gate_bias_vl,
-            w13_codes,
-            w13_scales,
-            w13_gscales,
-            w2_codes,
-            w2_scales,
-            w2_gscales,
-            qpn_prepacked: can_qpn,
-            moe_layout: w13_meta.layout,
+            routed,
             shared_gate_up: LinearWeight::resolve(
                 arena,
                 &format!("{lp}.ffn.shared_experts.gate_up_proj"),
@@ -339,6 +376,14 @@ pub(super) fn bind_stage_layers(
                 &format!("{lp}.ffn.shared_experts.down_proj"),
             )?,
         };
+
+        ensure!(
+            moe.shared_gate_up.in_features() == hidden_size
+                && moe.shared_gate_up.out_features() == 2 * geometry.shared_inter_local
+                && moe.shared_down.in_features() == geometry.shared_inter_local
+                && moe.shared_down.out_features() == hidden_size,
+            "{lp}: inconsistent shared expert dimensions"
+        );
 
         layers.push(DeepseekV41Layer {
             global_id: l,
@@ -364,27 +409,53 @@ pub(super) fn bind_stage_layers(
         });
     }
 
+    // Release shard handles before the tower opens its source. All persistent
+    // vision allocations must precede the per-rank free-VRAM probe for KV.
+    drop(source);
+    let dsv41_vision = if start_layer == 0 {
+        let tower =
+            DeepseekV41VisionTower::try_load_from_model_dir(sess, model_dir, hidden_size, stream)
+                .with_context(|| {
+                format!(
+                    "loading native DeepSeek-V4.1 ViT from {}",
+                    model_dir.display()
+                )
+            })?;
+        ensure!(
+            !require_vision || tower.is_some(),
+            "{REQUIRE_VISION}: PP0 requires native DeepSeek-V4.1 ViT in {}; check config.json \
+             (vision_config) and vision.*, aligner.*, image_* safetensors",
+            model_dir.display()
+        );
+        if let Some(tower) = &tower {
+            ensure!(
+                tower.cfg.image_token_id == DSV41_IMAGE_TOKEN_ID,
+                "native ViT image_token_id {} != PP/Engram marker {DSV41_IMAGE_TOKEN_ID}",
+                tower.cfg.image_token_id
+            );
+        }
+        tower.map(Box::new)
+    } else {
+        None
+    };
     Ok(BoundStageLayers {
         layers,
         owned_bias_vl,
+        dsv41_vision,
         num_c2_states,
         local_idx_heads,
         idx_dim,
     })
 }
 
-/// In-place GPU MXFP4 -> QPN + Dense FP8_BLOCK32 -> QPN8 Volta TensorCore prepack
-/// (zero extra persistent VRAM; ~3x faster HMMA884 for decode/verify M<=48).
-#[allow(clippy::too_many_arguments)]
+/// Prepack FP8 projections and eligible MXFP4 experts in place. EXL3 is ready as packed.
 pub(super) fn prepack_stage_weights(
     sess: &Session,
     layers: &mut [DeepseekV41Layer],
     d_workspace: &DeviceBuffer,
     local_o_groups: i32,
     o_lora_rank: i32,
-    num_experts: i32,
-    hidden_size: i32,
-    moe_inter_local: i32,
+    geometry: MoeGeometry,
     stream: OnecatStream,
 ) -> Result<usize> {
     let can_qpn8_wo_a = local_o_groups <= 1 || (o_lora_rank % 32) == 0;
@@ -443,39 +514,12 @@ pub(super) fn prepack_stage_weights(
                 qpn8_prepacked_count += 1;
             }
         }
-        if layer.moe.qpn_prepacked {
-            ops_moe::moe_mxfp4_qpn_prepack(
+        if let RoutedExperts::Mxfp4(experts) = &mut layer.moe.routed {
+            experts.prepack(
                 sess,
-                &OnecatMoeMxfp4PrepackDesc {
-                    codes_inout: DeviceMutPtr::from_raw_u64(layer.moe.w13_codes.as_u64())
-                        .as_mut_ptr(),
-                    scales_inout: DeviceMutPtr::from_raw_u64(layer.moe.w13_scales.as_u64())
-                        .as_mut_ptr(),
-                    gscales_out: DeviceMutPtr::from_buf(&layer.moe.w13_gscales)
-                        .as_typed_mut_ptr::<f32>(),
-                    workspace: d_workspace.as_mut_ptr(),
-                    workspace_bytes: d_workspace.len(),
-                    num_experts,
-                    n_rows: 2 * moe_inter_local,
-                    k_cols: hidden_size,
-                },
-                stream,
-            )?;
-            ops_moe::moe_mxfp4_qpn_prepack(
-                sess,
-                &OnecatMoeMxfp4PrepackDesc {
-                    codes_inout: DeviceMutPtr::from_raw_u64(layer.moe.w2_codes.as_u64())
-                        .as_mut_ptr(),
-                    scales_inout: DeviceMutPtr::from_raw_u64(layer.moe.w2_scales.as_u64())
-                        .as_mut_ptr(),
-                    gscales_out: DeviceMutPtr::from_buf(&layer.moe.w2_gscales)
-                        .as_typed_mut_ptr::<f32>(),
-                    workspace: d_workspace.as_mut_ptr(),
-                    workspace_bytes: d_workspace.len(),
-                    num_experts,
-                    n_rows: hidden_size,
-                    k_cols: moe_inter_local,
-                },
+                d_workspace,
+                geometry.num_experts,
+                geometry.hidden_size,
                 stream,
             )?;
         }
@@ -485,99 +529,18 @@ pub(super) fn prepack_stage_weights(
 }
 
 #[cfg(test)]
-mod pp3_topology_tests {
+mod tests {
     use super::*;
-    use crate::deepseek_v41::DeepseekV41Rank;
 
     #[test]
-    fn legal_cut_predicate_accepts_all_valid_40l_cuts() {
-        for l in 0usize..40 {
-            assert!(dsv41_cut_is_legal(l), "layer {l} must be a legal cut");
-        }
-        assert!(!dsv41_cut_is_legal(40));
-    }
-
-    #[test]
-    fn pp3_cuts_14_28_export_then_mirror_source_20() {
-        // Stage 0: layers 0-13, the first stage, owns KV sources 2 and 8.
-        let s0 = StageKvTopology::resolve(0, 14, 40).unwrap();
-        assert!(s0.import_kv_source.is_none());
-        assert!(!s0.import_topk);
-        assert!(s0.export_kv_source.is_none(), "cut 14 owns source 14");
-        assert!(!s0.export_topk);
-        // Owned sources are bound later (bind_stage_layers); resolve() only carries the
-        // import-side slot table, so stage 0 has none.
-        assert!(s0.kv_source_to_slot.is_empty() && s0.comp_cache_ratios.is_empty());
-        assert!(!s0.has_cand_source_stage && !s0.import_cand_blocks && !s0.export_cand_blocks);
-
-        // Stage 1: layers 14-27, owns source 14 (ratio 2) and source 20 (ratio 1); the cut at
-        // 28 is a mirror cut, so this stage exports layer 20's rows and the candidate blocks.
-        let s1 = StageKvTopology::resolve(14, 28, 40).unwrap();
-        assert!(s1.import_kv_source.is_none(), "cut 14 owns its KV source");
-        assert!(!s1.import_topk);
-        assert_eq!(s1.export_kv_source, Some((20usize, 1i32)));
-        assert!(!s1.export_topk, "layer 28 is an index source");
-        assert!(
-            s1.kv_source_to_slot.is_empty() && s1.comp_cache_ratios.is_empty(),
-            "stage 1 owns its sources; no import slot"
-        );
-        assert!(
-            s1.has_cand_source_stage,
-            "layer 20 (candidate source) is on stage 1"
-        );
-        assert!(s1.export_cand_blocks, "layers 28..40 prune candidates");
-        assert!(!s1.import_cand_blocks);
-
-        // Stage 2: layers 28-39, last stage; mirrors KV source 20 and imports candidate blocks.
-        let s2 = StageKvTopology::resolve(28, 40, 40).unwrap();
-        assert_eq!(s2.import_kv_source, Some((20usize, 1i32, 0usize, 0usize)));
-        assert!(!s2.import_topk, "layer 28 is an index source");
-        assert!(s2.export_kv_source.is_none());
-        assert!(!s2.export_topk);
-        assert_eq!(s2.kv_source_to_slot, vec![(20usize, 0usize)]);
-        assert_eq!(s2.comp_cache_ratios, vec![1]);
-        assert!(!s2.has_cand_source_stage && s2.has_cand_consumer_stage);
-        assert!(s2.import_cand_blocks);
-        assert!(!s2.export_cand_blocks);
-    }
-
-    #[test]
-    fn pp4_balanced_11_10_11_8_topology_mirrors_ratio2_and_hands_off_topk() {
-        let s0 = StageKvTopology::resolve(0, 11, 40).unwrap();
-        assert!(s0.import_kv_source.is_none() && !s0.import_topk);
-        assert_eq!(s0.export_kv_source, Some((8usize, 2i32)));
-        assert!(s0.export_topk && !s0.export_cand_blocks);
-
-        let s1 = StageKvTopology::resolve(11, 21, 40).unwrap();
-        assert_eq!(s1.import_kv_source, Some((8usize, 2i32, 0usize, 0usize)));
-        assert!(s1.import_topk && !s1.import_cand_blocks);
-        assert_eq!(s1.comp_cache_ratios, vec![2]);
-        assert_eq!(s1.export_kv_source, Some((20usize, 1i32)));
-        assert!(s1.export_topk && s1.has_cand_source_stage && s1.export_cand_blocks);
-
-        let s2 = StageKvTopology::resolve(21, 32, 40).unwrap();
-        assert_eq!(s2.import_kv_source, Some((20usize, 1i32, 0usize, 0usize)));
-        assert!(s2.import_topk && s2.import_cand_blocks);
-        assert_eq!(s2.export_kv_source, Some((20usize, 1i32)));
-        assert!(!s2.export_topk && s2.export_cand_blocks);
-
-        let s3 = StageKvTopology::resolve(32, 40, 40).unwrap();
-        assert_eq!(s3.import_kv_source, Some((20usize, 1i32, 0usize, 0usize)));
-        assert!(!s3.import_topk && s3.import_cand_blocks);
-        assert!(s3.export_kv_source.is_none() && !s3.export_topk && !s3.export_cand_blocks);
-
-        // Sanity: existing PP4 default cuts stay legal and out-of-range ranges are refused.
-        for (s, e) in [(0usize, 8usize), (8, 20), (20, 32), (32, 40)] {
-            StageKvTopology::resolve(s, e, 40).unwrap();
-        }
-        assert!(StageKvTopology::resolve(14, 14, 40).is_err());
-        assert!(StageKvTopology::resolve(20, 41, 40).is_err());
-    }
-
-    #[test]
-    fn mirror_payload_width_is_1280_bytes_per_row() {
-        let with_mirror = DeepseekV41Rank::pp_bytes_per_token(5120, 4, true, false, 512, true);
-        let without = DeepseekV41Rank::pp_bytes_per_token(5120, 4, false, false, 512, true);
-        assert_eq!(with_mirror - without, 512 * 2 + 128 * 2);
+    fn mxfp4_sidecar_uses_its_own_w13_width() -> Result<()> {
+        let bytes = 128 * 576 * 5120;
+        let shape = [128, 1152, 2560];
+        let mx = OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41;
+        assert_eq!(w13_width(&shape, bytes, mx, 128, 5120)?, 576);
+        assert_eq!(w13_width(&[bytes as i64], bytes, mx, 128, 5120)?, 576);
+        assert!(w13_width(&shape, bytes - 1, mx, 128, 5120).is_err());
+        assert!(w13_width(&[128, 1280, 2560], bytes, mx, 128, 5120).is_err());
+        Ok(())
     }
 }

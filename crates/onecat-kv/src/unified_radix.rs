@@ -15,6 +15,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[path = "radix_hot_entries.rs"]
+mod radix_hot_entries;
 #[cfg(test)]
 #[path = "unified_radix_tests.rs"]
 mod tests;
@@ -36,6 +38,15 @@ const DOMAIN_NEXT_TOKEN: u8 = 0x04;
 /// - `1`: Live leaf (pure-attention model or carries `>= 1` live state checkpoint).
 const EVICT_RANK_ORPHAN: u8 = 0;
 const EVICT_RANK_LIVE: u8 = 1;
+
+/// PP windows share the anchor index and pin accounting, but not FlashStates'
+/// whole-edge orphan rank: every exposed page competes in one global leaf LRU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateEviction {
+    Disabled,
+    Unit,
+    Deferred,
+}
 
 /// Computes a deterministic non-zero 64-bit FNV-1a namespace hash for a LoRA adapter name.
 /// Returns `0` for an empty name (base model). Non-empty names always produce a non-zero hash
@@ -395,14 +406,11 @@ pub struct UnifiedRadixCache {
     pub(crate) free_ids: Vec<NodeId>,
     pub(crate) hash_to_node: HashMap<u64, NodeId>,
     /// Exact set of evictable zero-ref leaf nodes ordered by `(evict_rank, last_access_tick, node_id)`.
-    /// When `requires_state_component` is enabled, orphan leaves (`state_count == 0`, rank 0)
-    /// are ALWAYS evicted strictly before live state-anchored leaves (rank 1).
+    /// Only Unit eviction ranks whole orphan leaves ahead of live state-anchored leaves.
     pub(crate) evictable_leaves: BTreeSet<(u8, u64, NodeId)>,
     /// Block hashes that currently hold a live hybrid/SWA state checkpoint in `HybridPrefixCache`.
     pub(crate) state_anchors: HashSet<u64>,
-    /// When `true` (hybrid GDN / SWA models), unanchored leaves are classified as orphans and
-    /// detaching a state checkpoint immediately triggers FlashStates Unit Eviction.
-    pub(crate) requires_state_component: bool,
+    pub(crate) state_eviction: StateEviction,
     pub(crate) total_blocks: usize,
     pub(crate) evictable_blocks: usize,
     pub(crate) live_nodes: usize,
@@ -439,7 +447,7 @@ impl UnifiedRadixCache {
             hash_to_node: HashMap::new(),
             evictable_leaves: BTreeSet::new(),
             state_anchors: HashSet::new(),
-            requires_state_component: false,
+            state_eviction: StateEviction::Disabled,
             total_blocks: 0,
             evictable_blocks: 0,
             live_nodes: 0,
@@ -453,10 +461,18 @@ impl UnifiedRadixCache {
     /// Enables or disables stateful/hybrid component coupling (FlashStates Unit Eviction +
     /// Orphan-First KV eviction). Pure-attention models keep this `false` for zero overhead.
     pub fn set_requires_state_component(&mut self, required: bool) {
-        if self.requires_state_component == required {
+        self.set_state_eviction(if required {
+            StateEviction::Unit
+        } else {
+            StateEviction::Disabled
+        });
+    }
+
+    pub(crate) fn set_state_eviction(&mut self, mode: StateEviction) {
+        if self.state_eviction == mode {
             return;
         }
-        self.requires_state_component = required;
+        self.state_eviction = mode;
         self.evictable_leaves.clear();
         for (nid, slot) in self.nodes.iter().enumerate() {
             if nid == ROOT_ID {
@@ -475,7 +491,7 @@ impl UnifiedRadixCache {
 
     #[inline]
     pub fn requires_state_component(&self) -> bool {
-        self.requires_state_component
+        self.state_eviction != StateEviction::Disabled
     }
 
     #[inline]
@@ -546,7 +562,7 @@ impl UnifiedRadixCache {
 
     #[inline]
     pub(crate) fn leaf_evict_rank(&self, node: &RadixNode) -> u8 {
-        if self.requires_state_component && node.state_count == 0 {
+        if self.state_eviction == StateEviction::Unit && node.state_count == 0 {
             EVICT_RANK_ORPHAN
         } else {
             EVICT_RANK_LIVE
@@ -562,7 +578,7 @@ impl UnifiedRadixCache {
         if !self.state_anchors.insert(block_hash) {
             return true;
         }
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         if let Some(node) = self.node_mut(nid) {
             let eligible = node.lock_ref == 0 && node.children.is_empty();
             let old_rank = if requires && node.state_count == 0 {
@@ -582,7 +598,8 @@ impl UnifiedRadixCache {
     }
 
     /// Detaches a state checkpoint at `block_hash` and executes SGLang FlashStates **Unit Eviction**:
-    /// - When `requires_state_component` is active and the anchor sits on an unpinned leaf,
+    /// - Deferred windows only drop the anchor and update the node count, even on idle leaves.
+    /// - In Unit mode, when the anchor sits on an unpinned leaf,
     ///   immediately reclaims all exclusive trailing KV blocks back to the nearest surviving
     ///   live state anchor, branch junction, or pinned ancestor (walking up empty orphan parents).
     /// - When the node is still pinned or has live children, leaves shared KV blocks intact and
@@ -596,7 +613,7 @@ impl UnifiedRadixCache {
             return EvictedBlocks::default();
         };
 
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         let is_unpinned_leaf = if let Some(node) = self.node_mut(nid) {
             let eligible = node.lock_ref == 0 && node.children.is_empty();
             let old_rank = if requires && node.state_count == 0 {
@@ -984,7 +1001,7 @@ impl UnifiedRadixCache {
                 }
                 self.total_blocks += added;
                 self.evictable_blocks += added;
-                let leaf_rank = if self.requires_state_component {
+                let leaf_rank = if self.state_eviction == StateEviction::Unit {
                     EVICT_RANK_ORPHAN
                 } else {
                     EVICT_RANK_LIVE
@@ -1034,7 +1051,7 @@ impl UnifiedRadixCache {
     }
 
     pub fn inc_lock_ref(&mut self, leaf_id: NodeId) {
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         let mut cur = leaf_id;
         while cur != ROOT_ID {
             let Some((was_zero, old_rank, old_tick, was_leaf, n_blocks, parent)) =
@@ -1069,7 +1086,7 @@ impl UnifiedRadixCache {
     }
 
     pub fn dec_lock_ref(&mut self, leaf_id: NodeId) {
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         let tick = self.next_tick();
         let mut cur = leaf_id;
         while cur != ROOT_ID {
@@ -1107,15 +1124,36 @@ impl UnifiedRadixCache {
     /// Evicts up to `num_blocks` physical KV blocks strictly **leaf-first** in
     /// `(Orphan-First, LRU)` order.
     pub fn evict_blocks(&mut self, num_blocks: usize) -> EvictedBlocks {
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         let mut block_ids = Vec::with_capacity(num_blocks);
         let mut hashes = Vec::with_capacity(num_blocks);
         let mut remaining = num_blocks;
 
         while remaining > 0 {
-            let Some(&(rank, tick, leaf_id)) = self.evictable_leaves.first() else {
+            let Some(&(rank, mut tick, mut leaf_id)) = self.evictable_leaves.first() else {
                 break;
             };
+            // The allocator asks for one page. In deferred mode all leaves have
+            // the same rank: skip at most one per anchor, then fall back to LRU.
+            // An older exposed suffix beats even a fully orphaned newer edge.
+            let mut orphan = rank == EVICT_RANK_ORPHAN;
+            if self.state_eviction == StateEviction::Deferred
+                && remaining == 1
+                && !self.state_anchors.is_empty()
+                && let Some(&(_, tail_tick, tail_id)) =
+                    self.evictable_leaves.iter().find(|&&(_, _, id)| {
+                        self.node(id)
+                            .and_then(|node| node.keys.last())
+                            .is_some_and(|h| !self.state_anchors.contains(h))
+                    })
+            {
+                (tick, leaf_id) = (tail_tick, tail_id);
+                orphan = true;
+            } else if self.state_eviction == StateEviction::Deferred
+                && self.state_anchors.is_empty()
+            {
+                orphan = true;
+            }
             self.evictable_leaves.remove(&(rank, tick, leaf_id));
 
             let Some(leaf_len) = self.node(leaf_id).map(|n| n.blocks.len()) else {
@@ -1138,7 +1176,7 @@ impl UnifiedRadixCache {
                 }
                 self.total_blocks -= leaf_len;
                 self.evictable_blocks -= leaf_len;
-                if rank == EVICT_RANK_ORPHAN {
+                if orphan {
                     self.orphan_kv_blocks_reclaimed = self
                         .orphan_kv_blocks_reclaimed
                         .saturating_add(leaf_len as u64);
@@ -1184,7 +1222,7 @@ impl UnifiedRadixCache {
                 }
                 self.total_blocks -= remaining;
                 self.evictable_blocks -= remaining;
-                if rank == EVICT_RANK_ORPHAN {
+                if orphan {
                     self.orphan_kv_blocks_reclaimed = self
                         .orphan_kv_blocks_reclaimed
                         .saturating_add(remaining as u64);
@@ -1196,142 +1234,12 @@ impl UnifiedRadixCache {
         EvictedBlocks { block_ids, hashes }
     }
 
-    /// Returns `(block_hash, lock_ref, last_access_tick, hit_count)` for every resident L1 block,
-    /// ordered hottest-first (pinned blocks first, then most recent tick, refcount, and hit count).
-    pub fn hot_entries(&self) -> Vec<(u64, u32, u64, u64)> {
-        let mut entries = Vec::with_capacity(self.total_blocks);
-        for (nid, slot) in self.nodes.iter().enumerate() {
-            if nid == ROOT_ID {
-                continue;
-            }
-            let Some(node) = slot else {
-                continue;
-            };
-            for &h in &node.keys {
-                entries.push((h, node.lock_ref, node.last_access_tick, node.hit_count));
-            }
-        }
-        entries.sort_unstable_by(|a, b| {
-            (b.1 > 0)
-                .cmp(&(a.1 > 0))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        entries
-    }
-
-    /// Returns up to `max_entries` hottest `(block_hash, lock_ref, last_access_tick, hit_count)`
-    /// tuples in the exact same order as [`Self::hot_entries`] without allocating or sorting all
-    /// `total_blocks` entries (sorts only compressed RadixTree nodes + bounded `<= max_entries`
-    /// tie-break heap on the boundary group -> O(nodes log nodes + boundary_len * log k)).
-    pub fn hot_entries_top_k(&self, max_entries: usize) -> Vec<(u64, u32, u64, u64)> {
-        if max_entries == 0 || self.total_blocks == 0 {
-            return Vec::new();
-        }
-        let mut nodes: Vec<(bool, u64, u32, u64, NodeId)> = Vec::with_capacity(self.live_nodes);
-        for (nid, slot) in self.nodes.iter().enumerate() {
-            if nid == ROOT_ID {
-                continue;
-            }
-            let Some(node) = slot else {
-                continue;
-            };
-            if node.keys.is_empty() {
-                continue;
-            }
-            nodes.push((
-                node.lock_ref > 0,
-                node.last_access_tick,
-                node.lock_ref,
-                node.hit_count,
-                nid,
-            ));
-        }
-        nodes.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-        });
-
-        let mut out = Vec::with_capacity(max_entries.min(self.total_blocks));
-        let mut idx = 0usize;
-        while idx < nodes.len() && out.len() < max_entries {
-            let (pinned, tick, lock_ref, hit_count, _) = nodes[idx];
-            let mut end = idx + 1;
-            let mut group_blocks = self.nodes[nodes[idx].4]
-                .as_ref()
-                .map_or(0, |n| n.keys.len());
-            while end < nodes.len()
-                && nodes[end].0 == pinned
-                && nodes[end].1 == tick
-                && nodes[end].2 == lock_ref
-                && nodes[end].3 == hit_count
-            {
-                group_blocks += self.nodes[nodes[end].4]
-                    .as_ref()
-                    .map_or(0, |n| n.keys.len());
-                end += 1;
-            }
-            let rem = max_entries - out.len();
-            if group_blocks <= rem {
-                let mut hashes = Vec::with_capacity(group_blocks);
-                for &(_, _, _, _, nid) in &nodes[idx..end] {
-                    if let Some(node) = self.node(nid) {
-                        hashes.extend_from_slice(&node.keys);
-                    }
-                }
-                hashes.sort_unstable();
-                for h in hashes {
-                    out.push((h, lock_ref, tick, hit_count));
-                }
-            } else {
-                let mut heap: std::collections::BinaryHeap<u64> =
-                    std::collections::BinaryHeap::with_capacity(rem + 1);
-                for &(_, _, _, _, nid) in &nodes[idx..end] {
-                    if let Some(node) = self.node(nid) {
-                        for &h in &node.keys {
-                            if heap.len() < rem {
-                                heap.push(h);
-                            } else if let Some(&worst) = heap.peek()
-                                && h < worst
-                            {
-                                let _ = heap.pop();
-                                heap.push(h);
-                            }
-                        }
-                    }
-                }
-                let mut hashes = heap.into_vec();
-                hashes.sort_unstable();
-                for h in hashes {
-                    out.push((h, lock_ref, tick, hit_count));
-                }
-            }
-            idx = end;
-        }
-        out
-    }
-
-    /// Returns up to `max_hashes` hottest L1-resident prefix block hashes ordered by recency/refcount.
-    pub fn radix_digest(&self, max_hashes: usize) -> Vec<u64> {
-        if max_hashes == 0 || self.total_blocks == 0 {
-            return Vec::new();
-        }
-        self.hot_entries_top_k(max_hashes)
-            .into_iter()
-            .map(|(h, _, _, _)| h)
-            .collect()
-    }
-
     /// Splits compressed edge `node_id` at `split_at`, allocating a new prefix node `mid_id`
     /// while preserving `node_id` as the suffix so all active `radix_leaf` handles remain valid
     /// and splitting `state_count` + `evictable_leaves` rank accurately across prefix & suffix.
     fn split_node(&mut self, node_id: NodeId, split_at: usize) -> Option<NodeId> {
         debug_assert!(node_id != ROOT_ID);
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         let (
             parent_id,
             lock_ref,
@@ -1441,7 +1349,7 @@ impl UnifiedRadixCache {
         if nid == ROOT_ID {
             return;
         }
-        let requires = self.requires_state_component;
+        let requires = self.state_eviction == StateEviction::Unit;
         if let Some(node) = self.nodes.get_mut(nid).and_then(Option::as_mut) {
             let eligible = node.lock_ref == 0 && node.children.is_empty();
             let rank = if requires && node.state_count == 0 {

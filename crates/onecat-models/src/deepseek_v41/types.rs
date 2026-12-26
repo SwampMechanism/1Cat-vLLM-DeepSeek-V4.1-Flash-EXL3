@@ -1,14 +1,13 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
 
-use std::sync::{Arc, Mutex};
+use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, PinnedBuf,
     Session,
 };
 use onecat_weights::WeightArena;
@@ -21,142 +20,34 @@ use super::engram::EngramGpuWeights;
 pub(super) const DSV41_SWIGLU_LIMIT: f32 = 10.0;
 pub(super) const DSV41_ROUTED_SCALING_FACTOR: f32 = 1.5;
 pub(super) const DSV41_INDEX_TOPK: i32 = 512;
+pub(super) const CANDIDATE_SOURCE: usize = 20;
+pub(super) const CANDIDATE_BLOCKS: usize = 2048;
+pub(super) const CANDIDATE_WINDOW: usize = CANDIDATE_BLOCKS * 8;
 pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
-pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
-pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
-pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
-/// Dynamic VRAM-proportional prefix-snapshot bounds for DeepSeek-V4.1 (SGLang
-/// `--swa-full-tokens-ratio` style). Scales up to the balanced 2,048-slot tier on PP4 V100-32GB
-/// so heavy multi-turn Agent workloads retain hundreds of active endpoints + forks without
-/// premature state-slot thrashing while leaving ~12M-19M INT8 KV tokens free.
-pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS_MIN: usize = 64;
-pub(super) const DSV41_PREFIX_SNAPSHOT_SLOTS_MAX: usize = 2048;
-/// Default share of post-headroom free VRAM allocated to prefix snapshot rings (50%, capped at
-/// `DSV41_PREFIX_SNAPSHOT_SLOTS_MAX = 2048`). On PP4 V100-32GB (~1.41-1.55 MiB/slot), 2,048 slots
-/// consume ~2.86-3.15 GiB while leaving ~12M-19M INT8+DCP KV tokens (~11-18x 1M context).
-pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_NUM: usize = 50;
-pub(super) const DSV41_PREFIX_SNAPSHOT_VRAM_DEN: usize = 100;
-/// Hard ceiling on prefix-snapshot VRAM share even when explicitly overridden via env var or CLI.
-const DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT: usize = 55;
-
-/// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
-/// (after reserving active sequence slots and stage headroom) using the default 25% VRAM ratio.
-#[cfg(test)]
-pub(super) fn compute_dsv41_prefix_snapshot_slots(
-    enable_prefix_cache: bool,
-    avail_vram_bytes: usize,
-    num_layers: usize,
-    num_c2_states: usize,
-    env_override: Option<usize>,
-) -> usize {
-    let default_ratio =
-        DSV41_PREFIX_SNAPSHOT_VRAM_NUM as f32 / DSV41_PREFIX_SNAPSHOT_VRAM_DEN as f32;
-    compute_dsv41_prefix_snapshot_slots_with_ratio(
-        enable_prefix_cache,
-        avail_vram_bytes,
-        num_layers,
-        num_c2_states,
-        default_ratio,
-        env_override,
-    )
-}
-
-/// Computes dedicated DeepSeek-V4.1 prefix-snapshot slot count from post-load free VRAM
-/// using an explicit `--prefix-state-vram-ratio` (`[0.05, 0.55]`).
-pub(super) fn compute_dsv41_prefix_snapshot_slots_with_ratio(
-    enable_prefix_cache: bool,
-    avail_vram_bytes: usize,
-    num_layers: usize,
-    num_c2_states: usize,
-    vram_ratio: f32,
-    env_override: Option<usize>,
-) -> usize {
-    if !enable_prefix_cache || num_layers == 0 || avail_vram_bytes == 0 {
-        return 0;
-    }
-    let per_slot_bytes = num_layers
-        .saturating_mul((DSV41_WIN_RING_LEN as usize) * 512 * 2)
-        .saturating_add(num_c2_states.saturating_mul(2 * 512 * 4));
-    if per_slot_bytes == 0 {
-        return 0;
-    }
-    let hard_max_slots = (avail_vram_bytes / 100)
-        .saturating_mul(DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT)
-        / per_slot_bytes;
-    if hard_max_slots == 0 {
-        return 0;
-    }
-    if let Some(requested) = env_override {
-        return requested
-            .min(hard_max_slots)
-            .min(DSV41_PREFIX_SNAPSHOT_SLOTS_MAX);
-    }
-    let eff_ratio = if vram_ratio.is_finite() {
-        vram_ratio.clamp(0.05, (DSV41_PREFIX_SNAPSHOT_MAX_VRAM_PCT as f32) / 100.0) as f64
-    } else {
-        DSV41_PREFIX_SNAPSHOT_VRAM_NUM as f64 / DSV41_PREFIX_SNAPSHOT_VRAM_DEN as f64
-    };
-    let target_bytes = ((avail_vram_bytes as f64) * eff_ratio) as usize;
-    let proportional = target_bytes / per_slot_bytes;
-    let safe_floor = DSV41_PREFIX_SNAPSHOT_SLOTS_MIN.min(hard_max_slots);
-    proportional.clamp(
-        safe_floor,
-        DSV41_PREFIX_SNAPSHOT_SLOTS_MAX.min(hard_max_slots),
-    )
-}
-
-/// Resolves prefix snapshot slot count from post-load `free_vram_bytes`, active slot reserve,
-/// configured `--prefix-state-vram-ratio`, and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
-pub(super) fn resolve_dsv41_prefix_snapshot_slots(
-    enable_prefix_cache: bool,
-    free_vram_bytes: u64,
-    headroom_bytes: u64,
-    active_state_slots: usize,
-    num_layers: usize,
-    num_c2_states: usize,
-    vram_ratio: f32,
-) -> usize {
-    let active_bytes = active_state_slots
-        .saturating_mul(num_layers * (DSV41_WIN_RING_LEN as usize) * 512 * 2)
-        .saturating_add(active_state_slots.saturating_mul(num_c2_states * 2 * 512 * 4));
-    let avail =
-        (free_vram_bytes.saturating_sub(headroom_bytes) as usize).saturating_sub(active_bytes);
-    let env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok());
-    compute_dsv41_prefix_snapshot_slots_with_ratio(
-        enable_prefix_cache,
-        avail,
-        num_layers,
-        num_c2_states,
-        vram_ratio,
-        env_override,
-    )
-}
-pub(super) const DSV41_DCP_CHUNK_ROWS: usize = 240;
 pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
 pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
 pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
-pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
+pub(super) const DSV41_IMAGE_TOKEN_ID: i32 =
+    onecat_vision::deepseek_vit::DSV41_DEFAULT_IMAGE_TOKEN_ID;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
 pub const PP_RING_SLOTS: usize = 2;
-pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
+pub const PP_ASYNC_MAX_TOKENS: usize = 256;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
 pub(super) const DSPARK_NUM_EXPERTS: i32 = 128;
 pub(super) const DSPARK_TOP_K: i32 = 3;
-pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
+pub(super) const DSPARK_AUX_MAX_TOKS: usize =
+    DSPARK_MAX_DRAFT_BATCH * DSV41_SLIDING_WINDOW as usize;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
-pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 10] = [5, 6, 8, 12, 16, 24, 32, 48, 64, 96];
-pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 256;
+pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 64;
 
 // Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;
 // total = 208 i32 = 832 B -> uploaded in ONE single async H2D instead of 5 small copies!).
@@ -211,24 +102,6 @@ pub(super) fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
 #[inline]
 pub(super) fn dsv41_is_index_source(layer: usize) -> bool {
     matches!(layer, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36)
-}
-
-#[inline]
-pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
-    matches!(layer, 24 | 28 | 32 | 36)
-}
-
-/// Whether a pipeline stage may start at `layer` in the 40-layer DeepSeek-V4.1 checkpoint.
-///
-/// Any cut in `0..40` is supported by `StageKvTopology` + `pp_io`:
-/// - `layer == 0` or `layer == 1`: sliding-window-only layers (no KV/index handoff).
-/// - Owned KV sources (`2/8/14/20`): stage computes its own KV and top-k selection.
-/// - Ratio-1/ratio-2 mirror cuts (`3..7, 9..13, 15..19, 21..39`, e.g. balanced PP4 `[11,10,11,8]`):
-///   upstream exports already-pooled+RoPE'd compressed KV (`ratio=1` or `2`), indexer K, and
-///   optional top-k / candidate blocks; downstream ingests them via `attn_paged_latent_write_int8`.
-#[inline]
-pub(super) fn dsv41_cut_is_legal(layer: usize) -> bool {
-    layer < 40
 }
 
 #[inline]
@@ -287,9 +160,8 @@ pub(super) fn prepack_fp8_qpn8_in_place(
     Ok(true)
 }
 
-/// Returns `true` when `w` is guaranteed to execute on custom Volta HMMA884 QPN8 kernels
-/// without touching `cublasHandle_t` (`m <= 256, k % 64 == 0`, or `m <= 48, k % 32 == 0`
-/// for TP8 `I=288`), making it safe to overlap concurrently on `shared_stream`.
+/// Direct Volta HMMA884, never cuBLAS. For M=9..40 the cooperative kernel
+/// may pack its input in the caller's stream-private workspace.
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
@@ -297,21 +169,25 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
             w,
             LinearWeight::Fp8 {
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                n,
-                k,
-                block_n,
-                block_k,
                 ..
-            } if (*n % 32) == 0
-                && ((*k % 64) == 0 || ((*k % 32) == 0 && m <= 48))
-                && (*block_n % 32) == 0
-                && (*block_k % 16) == 0
+            }
         )
 }
 
-/// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA
-/// FP8-QPN8 K16-packed (`M = 9..40`) and tiled Split-K HMMA884 (`M = 41..256`) kernels
-/// run at full speed before falling back to workspace-chunked cuBLAS on prefill (`M > 256`).
+/// Only admit the exact K16 input scratch consumed by launch_fp8_qpn8_small_m.
+/// In particular the shared expert's K=576 is *not* eligible: a non-null
+/// workspace there could select dequant + cuBLAS on the auxiliary stream.
+#[inline]
+pub(super) fn qpn8_pack_bytes(m: i32, n: i32, k: i32, capacity: usize) -> usize {
+    if !(9..=40).contains(&m) || n <= 0 || n % 32 != 0 || k <= 0 || k % 128 != 0 {
+        return 0;
+    }
+    let bytes = m as usize * k as usize * 2;
+    if bytes <= capacity { bytes } else { 0 }
+}
+
+/// Keep generic direct fallback scratch-free. On prefill preserve the full
+/// workspace, including for the ordinary dequant + cuBLAS path.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_forward_fast(
@@ -324,29 +200,49 @@ pub(super) fn linear_forward_fast(
     ws_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
-    w.forward(
-        sess,
-        input.as_ptr(),
-        output.as_mut_ptr(),
-        m,
-        ws_ptr.as_mut_ptr(),
-        ws_bytes,
-        stream,
-    )
+    let total = m;
+    let m = super::pair_math::width(total);
+    let (eff_ws, eff_ws_bytes) = if is_qpn8_direct(w, m) {
+        let packed = qpn8_pack_bytes(m, w.out_features(), w.in_features(), ws_bytes);
+        if packed == 0 || ws_ptr.is_null() {
+            (ptr::null_mut(), 0)
+        } else {
+            (ws_ptr.as_mut_ptr(), packed)
+        }
+    } else {
+        (ws_ptr.as_mut_ptr(), ws_bytes)
+    };
+    let project = |a: DevicePtr, c: DeviceMutPtr| {
+        w.forward(
+            sess,
+            a.as_ptr(),
+            c.as_mut_ptr(),
+            m,
+            eff_ws,
+            eff_ws_bytes,
+            stream,
+        )
+    };
+    project(input, output)?;
+    if total != m {
+        project(
+            input.byte_add((m * w.in_features()) as usize * 2),
+            output.byte_add((m * w.out_features()) as usize * 2),
+        )?;
+    }
+    Ok(())
 }
 
 // ============================================================================
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
 
-/// Optional pipeline-parallel communicators and stage topology for multi-node PP x TP.
+/// Optional pipeline-parallel communicators and stage topology for multi-node PP4 x TP4.
 /// Separate `pp_recv_comm` and `pp_send_comm` allow full-duplex overlap on dedicated
-/// `pp_recv_stream` and `pp_send_stream`; optional `dcp_comm` holds the 4-GPU intra-island
-/// full-mesh communicator for TP8 (`DCP=4`) MLA attention & indexer collectives.
+/// `pp_recv_stream` and `pp_send_stream` with zero NCCL stream-switch serialization.
 pub struct PipelineStageConfig {
     pub pp_recv_comm: Option<Comm>,
     pub pp_send_comm: Option<Comm>,
-    pub dcp_comm: Option<Comm>,
     pub pp_recv_peer: i32,
     pub pp_send_peer: i32,
     pub pp_stage: usize,
@@ -375,18 +271,49 @@ pub(super) struct MlaIndexerWeights {
     pub(super) idx_cache_slot: usize,   // index into k_idx_caches
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MoeGeometry {
+    pub(super) hidden_size: i32,
+    pub(super) num_experts: i32,
+    pub(super) top_k: i32,
+    pub(super) intermediate_size: usize, // Global; routed shards may rotate across layers.
+    pub(super) shared_inter_local: i32,
+}
+
+pub(super) struct Exl3Experts {
+    pub(super) codes: DevicePtr,
+    pub(super) scales: DevicePtr,
+    pub(super) meta: DevicePtr,
+    pub(super) codes_bytes: usize,
+    pub(super) intermediate_size: i32,
+    pub(super) local_experts: i32,
+}
+
+pub(super) struct QpnScales {
+    pub(super) w13: DeviceBuffer,
+    pub(super) w2: DeviceBuffer,
+}
+
+pub(super) struct Mxfp4Experts {
+    pub(super) w13_codes: DevicePtr,
+    pub(super) w13_scales: DevicePtr,
+    pub(super) w2_codes: DevicePtr,
+    pub(super) w2_scales: DevicePtr,
+    pub(super) layout: OnecatQuantLayout,
+    pub(super) intermediate_size: i32,
+    pub(super) qpn: Option<QpnScales>,
+}
+
+pub(super) enum RoutedExperts {
+    Mxfp4(Mxfp4Experts),
+    Exl3(Exl3Experts),
+}
+
 pub(super) struct MoeWeights {
     pub(super) gate_weight: DevicePtr, // [num_experts, H] FP16 (GEMM with out_fp32=true)
     pub(super) gate_bias: DevicePtr,   // [num_experts] FP32
-    pub(super) gate_bias_vl: Option<DevicePtr>, // Optional [num_experts] FP32 vision routing bias
-    pub(super) w13_codes: DevicePtr,
-    pub(super) w13_scales: DevicePtr,
-    pub(super) w13_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
-    pub(super) w2_codes: DevicePtr,
-    pub(super) w2_scales: DevicePtr,
-    pub(super) w2_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
-    pub(super) qpn_prepacked: bool,
-    pub(super) moe_layout: OnecatQuantLayout,
+    pub(super) gate_bias_vl: Option<DevicePtr>, // [num_experts] FP32, target image rows only
+    pub(super) routed: RoutedExperts,
     pub(super) shared_gate_up: LinearWeight,
     pub(super) shared_down: LinearWeight,
 }
@@ -414,7 +341,7 @@ pub(super) struct DeepseekV41Layer {
     pub(super) win_cache_slot: usize,
     pub(super) comp_cache_slot: Option<usize>,
 
-    // 384-choose-6 MXFP4 MoE (QPN-prepacked at load time) + FP8 Shared Expert
+    // Per-layer routed experts + FP8 shared expert
     pub(super) moe: MoeWeights,
 }
 
@@ -434,62 +361,6 @@ pub(super) struct DsparkLayer {
     pub(super) moe: MoeWeights,
 }
 
-pub(super) struct DraftD2hSlot {
-    pub(super) ev_d2h_done: Event,
-    pub(super) h_buf: PinnedBuf<i32>,
-    pub(super) h_vtoks: PinnedBuf<i32>,
-}
-
-pub(super) struct DraftD2hRing {
-    pub(super) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
-}
-
-/// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
-/// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
-/// next micro-batch onto `compute_stream`.
-pub struct DsparkDraftTicket {
-    pub(super) slot: usize,
-    pub(super) actual_b: usize,
-    pub(super) eff_steps: usize,
-    pub(super) vtoks_len: usize,
-    pub(super) ring: Arc<DraftD2hRing>,
-}
-
-impl DsparkDraftTicket {
-    /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
-    pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
-        if self.actual_b == 0 || self.eff_steps == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let guard = self.ring.slots[self.slot & 1]
-            .lock()
-            .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
-        guard.ev_d2h_done.sync()?;
-        let vtoks = if self.vtoks_len > 0 {
-            guard.h_vtoks[..self.vtoks_len].to_vec()
-        } else {
-            Vec::new()
-        };
-        let h = &guard.h_buf;
-        let drafts = if self.eff_steps >= DSPARK_BLOCK_SIZE {
-            h[..self.actual_b * DSPARK_BLOCK_SIZE].to_vec()
-        } else {
-            let mut out = vec![0i32; self.actual_b * DSPARK_BLOCK_SIZE];
-            for s in 0..self.actual_b {
-                out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + self.eff_steps]
-                    .copy_from_slice(&h[s * self.eff_steps..(s + 1) * self.eff_steps]);
-            }
-            out
-        };
-        Ok((vtoks, drafts))
-    }
-
-    /// Blocks until the queued `copy_stream` D2H completes and returns `[actual_b * 5]` draft IDs.
-    pub fn finish(self) -> Result<Vec<i32>> {
-        Ok(self.finish_with_vtoks()?.1)
-    }
-}
-
 pub(super) struct DsparkDrafter {
     pub(super) _arena: WeightArena,
     pub(super) embed_tokens: DevicePtr,
@@ -500,32 +371,30 @@ pub(super) struct DsparkDrafter {
     pub(super) markov_head_bf16: DevicePtr,
     pub(super) layers: Vec<DsparkLayer>,
     pub(super) ctx_rings: Vec<DeviceBuffer>, // [3] each [total_state_slots, 256, 512] FP16
-    pub(super) d_aux_cat: DeviceBuffer,      // [DSPARK_AUX_MAX_TOKS, 3 * 5120] FP16
-    pub(super) d_aux_src_idx: DeviceBuffer,  // [DSPARK_AUX_MAX_TOKS] i32
-    pub(super) d_ctx_slots: DeviceBuffer,    // [DSPARK_AUX_MAX_TOKS] i32
-    pub(super) d_ctx_positions: DeviceBuffer, // [DSPARK_AUX_MAX_TOKS] i32
+    pub(super) d_aux_cat: DeviceBuffer,      // [aux_capacity, 3 * 5120] FP16
+    pub(super) d_aux_src_idx: DeviceBuffer,  // [aux_capacity] i32
+    pub(super) d_ctx_slots: DeviceBuffer,    // [aux_capacity] i32
+    pub(super) d_ctx_positions: DeviceBuffer, // [aux_capacity] i32
     /// Coalesced 832B device staging buffer holding `[tokens, positions, slots, anchors, markov_prev]`.
     pub(super) d_draft_meta: DeviceBuffer,
     pub(super) d_draft_query_kv: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5, 512] FP16
     pub(super) d_markov_local_pair: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
-    pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
-    pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
-    pub(super) h_aux_src_idx: PinnedBuf<i32>,
+    pub(super) d_markov_state_ws: DeviceBuffer, // 16 KiB Markov scratch + optional B1 control area
+    pub(super) d_draft_out: DeviceBuffer,      // [DSPARK_MAX_DRAFT_BATCH * 5] i32
     pub(super) h_ctx_slots: PinnedBuf<i32>,
     pub(super) h_ctx_positions: PinnedBuf<i32>,
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
     pub(super) h_draft_meta: PinnedBuf<i32>,
-    pub(super) draft_d2h_ring: Arc<DraftD2hRing>,
-    pub(super) ev_verify_done: [Event; PP_RING_SLOTS],
-    pub(super) ev_draft_compute: [Event; PP_RING_SLOTS],
-    pub(super) ev_prev_vtoks_d2h: Event,
-    pub(super) ev_prev_draft_d2h: Event,
-    pub(super) next_draft_slot: usize,
-    pub(super) has_prev_vtoks_d2h: bool,
-    pub(super) has_prev_draft_d2h: bool,
+    #[cfg(feature = "branch-q")]
+    pub(super) h_branch: PinnedBuf<u32>,
+    pub(super) h_draft_out: PinnedBuf<i32>,
     pub(super) draft_runner: BucketedGraphRunner,
     pub(super) ctx_runner: BucketedGraphRunner,
+    #[cfg(feature = "dspark-main-tp4")]
+    pub(super) staged_main: Option<super::dspark_mp::StagedMain>,
+    #[cfg(feature = "dspark-tail")]
+    pub(super) draft_tail: Option<super::kv::draft_tail::TailStorage>,
     pub(super) aux_capture_count: i32,
     pub(super) aux_capture_direct: bool,
 }
@@ -559,69 +428,5 @@ impl DsparkDrafter {
     #[inline]
     pub(super) fn markov_prev_mut_ptr(&self) -> DeviceMutPtr {
         DeviceMutPtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_MARKOV_PREV * 4)
-    }
-}
-
-#[cfg(test)]
-mod snapshot_slot_tests {
-    use super::*;
-
-    const GIB: usize = 1024 * 1024 * 1024;
-    const MIB: usize = 1024 * 1024;
-
-    #[test]
-    fn dynamic_dsv41_prefix_slots_scale_proportionally_on_pp4_v100() {
-        // Disabled prefix caching -> 0 slots.
-        assert_eq!(
-            compute_dsv41_prefix_snapshot_slots(false, 16 * GIB, 10, 3, None),
-            0
-        );
-
-        // Typical V100-32GB PP4 Stage-0 (~6.6 GiB avail after 2 GiB headroom, 11 layers, 2 C2):
-        // 50% budget (~3.3 GiB) / ~1.55 MiB per slot -> capped cleanly at 2,048 slots!
-        let stage0_v100 = compute_dsv41_prefix_snapshot_slots(true, 6_750 * MIB, 11, 2, None);
-        assert_eq!(
-            stage0_v100, 2048,
-            "PP4 Stage-0 V100-32GB must reach full 2048-slot balanced pool (got {stage0_v100})"
-        );
-
-        // Typical V100-32GB PP4 Stage-3 (~5.83 GiB avail after 5 GiB headroom, 10 layers, 0 C2):
-        // 50% budget (~2.92 GiB) / ~1.41 MiB per slot -> 2,048 slots (~2.81 GiB), leaving ~19M KV tokens.
-        let stage3_v100 = compute_dsv41_prefix_snapshot_slots(true, 5_970 * MIB, 10, 0, None);
-        assert_eq!(
-            stage3_v100, 2048,
-            "PP4 Stage-3 V100-32GB must reach full 2048-slot balanced pool (got {stage3_v100})"
-        );
-
-        // Tighter VRAM (~2 GiB avail): scales proportionally (~720 slots, keeping 50% for KV).
-        let mid = compute_dsv41_prefix_snapshot_slots(true, 2 * GIB, 10, 3, None);
-        assert!(
-            (650..=780).contains(&mid),
-            "2 GiB VRAM must scale proportionally (~720 slots, got {mid})"
-        );
-
-        // Very tight VRAM (~150 MiB avail): degrades gracefully under 55% VRAM ceiling.
-        let tiny = compute_dsv41_prefix_snapshot_slots(true, 150 * MIB, 10, 3, None);
-        assert!(tiny > 0 && tiny < 64);
-
-        // Explicit env override is respected and safely clamped to hard VRAM ceiling & 2048 max.
-        assert_eq!(
-            compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(512)),
-            512
-        );
-        assert_eq!(
-            compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(9999)),
-            2048
-        );
-
-        // Explicit --prefix-state-vram-ratio scales proportionally on 2 GiB VRAM.
-        let low_ratio =
-            compute_dsv41_prefix_snapshot_slots_with_ratio(true, 2 * GIB, 10, 3, 0.25, None);
-        let high_ratio =
-            compute_dsv41_prefix_snapshot_slots_with_ratio(true, 2 * GIB, 10, 3, 0.55, None);
-        assert!(
-            low_ratio < mid && mid < high_ratio,
-            "vram_ratio must scale snapshot slots monotonically (low={low_ratio}, mid={mid}, high={high_ratio})"
-        );
     }
 }

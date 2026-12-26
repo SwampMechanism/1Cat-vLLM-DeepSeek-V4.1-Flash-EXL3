@@ -19,7 +19,8 @@ pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
     ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
+    finish_nonstream_metrics, openai_finish_reason_error, prepare_chat_prompt,
+    validate_kv_capacity,
 };
 use crate::ServeState;
 use crate::grammar::resolve_active_mask_constraint;
@@ -49,9 +50,15 @@ pub use self::openai_prompt::tokenize_handler;
 pub use crate::openai_stream::ChatSseDriver;
 pub use crate::openai_types::*;
 
+#[cfg(feature = "warm-token-direct")]
+pub use crate::warm_token_cache::Peer;
+
 pub async fn chat_completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    #[cfg(feature = "warm-token-direct")] peer: Option<Extension<axum::extract::ConnectInfo<Peer>>>,
+    #[cfg(feature = "warm-token-direct")] headers: axum::http::HeaderMap,
+    #[cfg(feature = "warm-token-direct")] version: axum::http::Version,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -118,6 +125,8 @@ pub async fn chat_completions_handler(
     let PreparedChatPrompt {
         tmpl_msgs,
         rendered,
+        #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+        render_info,
         constraint,
         tool_constraint,
         tools,
@@ -131,12 +140,33 @@ pub async fn chat_completions_handler(
     } = prepared;
     let tools_slice = tools.as_deref();
 
+    #[cfg(feature = "warm-token-direct")]
+    let socket = Peer::direct(
+        peer.map(|Extension(axum::extract::ConnectInfo(p))| p),
+        &headers,
+        version,
+    );
+    #[cfg(all(
+        not(feature = "warm-token-direct"),
+        any(feature = "warm-token-cache", feature = "warm-token-timing")
+    ))]
+    let socket = None;
     let EncodedChatPrompt {
         prompt_tokens,
         vision_images,
         mrope_positions,
         mrope_position_delta,
-    } = match encode_chat_prompt(&state, &span, &tmpl_msgs, &rendered, request_bounds).await {
+    } = match encode_chat_prompt(
+        &state,
+        &span,
+        &tmpl_msgs,
+        &rendered,
+        request_bounds,
+        #[cfg(any(feature = "warm-token-cache", feature = "warm-token-timing"))]
+        lora_adapter.is_none().then_some((render_info, socket)),
+    )
+    .await
+    {
         Ok(e) => e,
         Err(err) => return bad_request(guard, err),
     };
@@ -748,30 +778,6 @@ pub async fn completions_handler(
     };
     guard.finish_ok();
     Json(resp).into_response()
-}
-
-fn finish_nonstream_metrics(
-    guard: &ActiveRequestGuard,
-    span: &ActiveRequestSpan,
-    t_submit: Instant,
-    timing: (Option<Instant>, Option<Instant>),
-    prompt_len: usize,
-    total_completion: usize,
-) {
-    if let Some(ft) = timing.0 {
-        let pf = ft.duration_since(t_submit);
-        span.record_prefill(pf);
-        let dec = timing
-            .1
-            .filter(|&lt| lt >= ft)
-            .map_or(std::time::Duration::ZERO, |lt| lt.duration_since(ft));
-        if !dec.is_zero() {
-            span.record_decode(dec);
-        }
-        guard.metrics().record_request_timing(pf, dec);
-    }
-    span.record_tokens(prompt_len, total_completion);
-    guard.metrics().record_tokens(prompt_len, total_completion);
 }
 
 fn bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use onecat_engine::{
     EngineStats, PleWarmupSnapshot, ResidentKvSummary, SpecTelemetryStats, StartupBreakdown,
+    engine::RollingThroughput,
 };
 use serde_json::json;
 
@@ -18,6 +19,61 @@ use super::{
     build_kv_status, build_moe_accel_path, build_speculative_accel_path, build_speculative_status,
     build_startup_status, build_throughput_status,
 };
+
+#[test]
+fn rolling_engine_gauges_match_status_and_do_not_replace_last_steps() {
+    let metrics = ServeMetrics::new();
+    metrics.record_tokens(9000, 99);
+    let stats = EngineStats {
+        last_prefill_tps: 4000.0,
+        last_decode_tps: 125.0,
+        rolling: RollingThroughput {
+            coverage_seconds: 2.5,
+            prefill_tps: 80.0,
+            decode_tps: 12.0,
+            spec_batch_rounds: 3,
+            spec_seq_rounds: 6,
+            spec_ms_per_batch_round: 21.5,
+            spec_tokens_per_batch_round: 5.0,
+            spec_tokens_per_seq_round: 2.5,
+        },
+        ..EngineStats::default()
+    };
+    let tp = build_throughput_status(&stats, &metrics);
+    let prom = render_prometheus_with_serve(&stats, Some(&metrics), "test");
+    assert_eq!(tp["last_prefill_tps"], 4000.0);
+    assert_eq!(tp["last_decode_tps"], 125.0);
+    assert!(prom.contains("onecat_prefill_tokens_per_second{model=\"test\"} 4000.00\n"));
+    assert!(prom.contains("onecat_decode_tokens_per_second{model=\"test\"} 125.00\n"));
+    assert!(prom.contains("held while idle, not a rolling wall rate"));
+    for (field, suffix, expected) in [
+        ("window_seconds", "window_seconds", 10.0),
+        ("coverage_seconds", "coverage_seconds", 2.5),
+        ("prefill_tps", "prefill_tokens_per_second", 80.0),
+        ("decode_tps", "decode_tokens_per_second", 12.0),
+        ("spec_batch_rounds", "spec_batch_rounds", 3.0),
+        ("spec_seq_rounds", "spec_seq_rounds", 6.0),
+        ("spec_ms_per_batch_round", "spec_ms_per_batch_round", 21.5),
+        (
+            "spec_tokens_per_batch_round",
+            "spec_tokens_per_batch_round",
+            5.0,
+        ),
+        (
+            "spec_tokens_per_seq_round",
+            "spec_tokens_per_seq_round",
+            2.5,
+        ),
+    ] {
+        assert_eq!(tp["rolling"][field].as_f64(), Some(expected));
+        let name = format!("onecat_rolling_{suffix}");
+        assert!(prom.contains(&format!("# HELP {name} ")));
+        assert!(prom.contains(&format!("# TYPE {name} gauge\n")));
+        let prefix = format!("{name}{{model=\"test\"}} ");
+        let sample = prom.lines().find_map(|line| line.strip_prefix(&prefix));
+        assert_eq!(sample.and_then(|s| s.parse::<f64>().ok()), Some(expected));
+    }
+}
 
 #[test]
 fn single_token_max_tokens_1_distinguishes_http_output_from_engine_decode() {
@@ -287,6 +343,20 @@ fn startup_status_serializes_ple_warmup_pending_and_progress() {
     assert_eq!(warm["ple_warmup_progress_pct"], 100.0);
     assert_eq!(warm["ple_warmup_bytes_done"], 20_000_000_000u64);
     assert_eq!(warm["ple_warmup_bytes_total"], 20_000_000_000u64);
+}
+
+#[test]
+fn kv_full_context_slots_round_each_sequence_up_to_whole_blocks() {
+    let stats = EngineStats {
+        kv_blocks_total: 5,
+        ..EngineStats::default()
+    };
+    let startup = StartupBreakdown::default();
+    let slots = |len| build_kv_status(&stats, &startup, 16, len, 8)["kv_full_ctx_slots"].clone();
+    assert_eq!(slots(16), 5);
+    assert_eq!(slots(17), 2);
+    assert_eq!(slots(32), 2);
+    assert_eq!(slots(33), 1);
 }
 
 #[test]

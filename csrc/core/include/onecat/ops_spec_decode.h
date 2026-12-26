@@ -209,8 +209,10 @@ OnecatStatus onecat_spec_markov_step_local_argmax_bf16(
 OnecatStatus onecat_spec_markov_pick_global_argmax(
     const OnecatSpecMarkovDesc* desc, OnecatStream stream);
 
-// Single-launch 80-CTA persistent multi-step Markov transition + inline
-// 1-hop NVLink P2P-LL top-1 argmax (CUDA-Graph safe, lmem == 0).
+// Multi-step Markov + NVLink P2P-LL top-1. Supply 16 KiB zeroed workspace.
+// Default: split scan/reduce. ONECAT_PROPOSAL_{GROUPS,SHADOW,TILE4}: persistent
+// 80-CTA scan; use identical builds on all ranks. GROUPS emits the TP4 B1 K5
+// packet at byte 13312 on rank zero; SHADOW independently uses byte 12288.
 OnecatStatus onecat_spec_markov_multi_step_bf16(
     const OnecatSpecMarkovDesc* desc, OnecatStream stream);
 
@@ -323,6 +325,9 @@ typedef struct OnecatTpMergeSampleDesc {
 OnecatStatus onecat_tp_merge_topk_and_sample(
     const OnecatTpMergeSampleDesc* desc, OnecatStream stream);
 
+// Build capability, no GPU or communicator required.
+bool onecat_spec_markov_has_groups(void);
+
 typedef struct OnecatSpecRejectionTopkDesc {
   // Total verify rows = num_seqs * verify_k.
   // Either provide gathered_packed [tp_size, num_seqs * verify_k, 2*k + 2] OR separate arrays:
@@ -335,7 +340,7 @@ typedef struct OnecatSpecRejectionTopkDesc {
   // Draft tokens for sequence s, draft j in [0, verify_k - 1):
   //   draft_tokens[s * draft_row_stride + draft_col_offset + j]
   const int32_t* draft_tokens;         // [num_seqs * draft_row_stride]
-  const float* draft_probs;            // Optional [num_seqs, verify_k - 1] (NULL => one-hot q=1.0)
+  const float* draft_probs;            // Must be NULL. Use the sparse API for a non-point proposal.
 
   const float* temperatures;           // Optional [num_seqs] (NULL => 0.0 greedy)
   const float* top_ps;                 // Optional [num_seqs] (NULL => 1.0)
@@ -359,6 +364,22 @@ typedef struct OnecatSpecRejectionTopkDesc {
 
 OnecatStatus onecat_spec_rejection_sample_topk(
     const OnecatSpecRejectionTopkDesc* desc, OnecatStream stream);
+
+// Sparse stochastic proposals for one sequence, TP4 and verify width 5 or 6.
+// proposal_u32 is device-resident [5][16][2]: (global ID, unsigned mass).
+// Each row sums to 2^23. The producing sampler must draw from exactly this
+// distribution, independently of the target stream. No scalar draft_probs.
+OnecatStatus onecat_spec_rejection_sample_sparse(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream);
+
+// Same contract and 2^23 tickets per row, with device [5][32][2] (320 u32
+// words). Positive-mass IDs must be unique per row. All five rows are checked
+// even at verify_k == 5, where row 4 is not used to draw the bonus. Invalid
+// device data sets the count and all verify_k output tokens to -1.
+OnecatStatus onecat_spec_rejection_sample_sparse_wide(
+    const OnecatSpecRejectionTopkDesc* desc, const uint32_t* proposal_u32,
+    OnecatStream stream);
 
 // 1-CTA device-side decode token-ring advance for Zero-Bubble OverlapScheduler v2:
 // advances token_ids, positions (+1), seq_lens (+1), and optional paged KV slot_mapping

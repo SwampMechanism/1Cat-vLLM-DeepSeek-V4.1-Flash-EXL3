@@ -83,6 +83,8 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             no_dedup_replicated,
+            exl3_ep,
+            ep_top6,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -97,6 +99,8 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
+            exl3_ep,
+            ep_top6,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
@@ -190,6 +194,7 @@ async fn main() -> Result<()> {
             mmproj,
             tp,
             pp,
+            pp_stage,
             devices,
             max_context,
             max_concurrency,
@@ -219,14 +224,15 @@ async fn main() -> Result<()> {
                 pack_dir: pack_dir.as_deref(),
                 tp: resolved_tp,
                 pp,
-                pp_stage: 0,
-                strict_stage: false,
+                pp_stage,
+                plan_only: true,
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
             let cfg = EngineConfig {
                 tp_size: resolved_tp,
                 pp_size: pp,
+                pp_stage,
                 devices,
                 max_context: max_context.unwrap_or(0),
                 max_concurrency: resolve_explicit_or_auto_concurrency(max_concurrency)?,
@@ -308,11 +314,11 @@ async fn main() -> Result<()> {
                 tp,
                 pp,
                 pp_stage,
-                strict_stage: true,
+                plan_only: false,
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+            if pre.estimate_before_pack {
                 let pre_cfg = EngineConfig {
                     tp_size: tp,
                     pp_size: pp,
@@ -468,12 +474,12 @@ async fn main() -> Result<()> {
                 tp: resolved_tp,
                 pp,
                 pp_stage,
-                strict_stage: true,
+                plan_only: false,
                 overlays: &overlays,
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+            if pre.estimate_before_pack {
                 let pre_cfg = EngineConfig {
                     tp_size: resolved_tp,
                     pp_size: pp,

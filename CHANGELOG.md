@@ -1,5 +1,28 @@
 # Changelog
 
+## DeepSeek V4.1 Flash EXL3 on Volta
+
+### 2026-12-20 · Short target steps on G3 (S10, S11, C16)
+
+- Use bounded routed EXL3 and QPN8 kernels, rank-ordered `wo_b` DirectPush and TP4 owner scoring for eligible ordinary B1 steps. Preserve 1CatRT's current FP32 collective order and the 12-way `K=576` split.
+- Reuse the selected MLA history only within a target forward and project both `wo_a` groups in a single 16-column grid for eligible K5/K6. No repacking, new quantization or change to DSpark depth.
+- [Deployed benchmark](docs/1214-results.md): single-client decode rose from 122.84 to 138.04 tokens/s with dynamic DSpark5 (+12.24% median paired change). The [pre-deployment comparison](docs/1214-short-paths.md) measured +12.17% against the same G3 control. The four-client wave gained 1.77% in aggregate. First-token latency rose on two warm 196k requests. Use the [matching CLI and native library](docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile).
+
+### 2026-12-20 · Streaming latency (G3)
+
+- Interleave one eligible DSpark verification with two PP2 prompt chunks. Retire replies in FIFO order, keep the second reservation live through cancellation and charge overlapping work once.
+- Stage single-request sampling before PP1 waits for activations. Let PP0 use a shorter local graph without changing the logical K5/K6 decision. Enable TCP_NODELAY on accepted connections.
+- [Matched streaming measurements](docs/1214-streaming.md): the worst gap in ten mixed pairs fell from 942 to 632 ms. More gaps exceeded 250 ms. Single-request decode throughput was essentially unchanged. The control for subsequent short-step experiments is the unmodified G3 build at `40c2255`.
+
+### 2026-12-20 · 1CatRT port (M5)
+
+- Port the [original fork changes through `d32c64a`](CHANGELOG.1214.md#deepseek-v41-flash-exl3-on-volta) to 1CatRT `b5c907b`. Native and Rust ABI **20316** includes the upstream 20303 descriptors, coordinated replication for weight loading and a build capability check for grouped proposals. Never mix CLI, PP stages or native libraries across builds.
+- Carry over prompt turns, paired mixed prefill, capacity-bounded MLA window reuse, and optional `pp-q-profile` / `pp-c1-timing` counters. Use agent-specific checkpoint retention with upstream restore pinning and prefer reclaiming detached KV tails under pressure. Other caches keep the upstream state-cost policy.
+- For the MXFP4 drafter's 576-channel top-3 path, reduce W2 in route order rather than warp arrival order. The packed format and target EXL3 kernel are unchanged.
+- Add a short sampled B1 verify tier; see the [build and run guide](docs/deepseek-v41-1214-sm70.md). Prior benchmark tables identify their own builds.
+
+## Upstream changelog
+
 All notable changes to **1CatRT** (Pure-Rust 2024 + AOT SM70 CUDA 12.8, formerly 1Cat-vLLM V2) are documented in this file.
 
 > Legacy Python/PyTorch V1 (`v1.6.1`) is archived read-only on branch `release/v1.6` and tag `v1.6.1`.

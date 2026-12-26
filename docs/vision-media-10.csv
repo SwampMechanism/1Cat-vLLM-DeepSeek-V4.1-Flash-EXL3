@@ -1,0 +1,11 @@
+group,case,images,expected,observed,passed,http_status,finish,input_tokens,fresh_tokens,cached_tokens,output_tokens,rounds,client_first_text_ms,client_first_id_ms,server_ttft_ms,wall_s,server_tps,sse_tps
+checks,solid_red,1,red,Red,1,200,stop,262,262,0,2,1,1101.0,,,1.1304,,
+checks,solid_blue,1,blue,Blue,1,200,stop,262,262,0,2,1,958.0,,,0.9859,,
+checks,card_1,1,48173,48173,1,200,stop,982,982,0,3,1,6038.8,,,6.0662,,
+checks,card_2,1,62594,62594,1,200,stop,982,982,0,3,2,6099.4,,,6.1529,,
+checks,cards_2_1,2,62594 48173,62594 48173,1,200,stop,1951,1103,848,6,1,986.9,,,1.0134,,
+checks,cards_1_2,2,48173 62594,48173 62594,1,200,stop,1951,1103,848,6,2,960.7,,,1.0124,,
+checks,invalid_png,1,,,1,400,,0,0,0,0,0,,,,,,
+checks,repeat_card_1,1,48173,48173,1,200,stop,982,134,848,3,1,169.3,,,0.1951,,
+checks,text_only,0,31,31,1,200,stop,15,15,0,2,1,46.8,,,0.072,,
+separate,two_new_cards,2,73916 25807,73916 25807,1,,length,1989,1989,0,256,107,,12091.256,12064.892,,99.607196,99.603796

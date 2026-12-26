@@ -11,15 +11,13 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::exl3::{Exl3Partition, StageBudget};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
-use crate::state_pool_budget::{
-    PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
-    resolve_l2_state_pool_budget,
-};
+use crate::state_pool_budget::PrefixStateBudget;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
@@ -44,6 +42,8 @@ pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
     pub architecture: String,
     pub quant_scheme: QuantScheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exl3_partition: Option<Exl3Partition>,
     pub tp_size: usize,
     pub pp_size: usize,
     pub dcp_size: usize,
@@ -89,6 +89,7 @@ impl SM70ExecutionPlan {
     /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
         if model_cfg.family == ModelFamily::DeepseekV41
+            && model_cfg.quant_scheme != QuantScheme::Exl3Mul1
             && tp_size > 1
             && tp_size.is_power_of_two()
             && tp_size <= 8
@@ -129,8 +130,8 @@ impl SM70ExecutionPlan {
         }
     }
 
-    /// Pure deterministic planner: resolves exact SM70 kernels and VRAM budgets from
-    /// strongly-typed config, probed GPU info, and model config.
+    /// Configuration-only planner. Packed EXL3 startup uses the engine's
+    /// `resolve_execution_plan` to supply validated rank and sidecar evidence.
     ///
     /// Keeps Decode Context Parallelism (`dcp_size > 1`) enabled by default for MoE models
     /// whose `num_key_value_heads < tp_size` (e.g., Qwen4-35B / Qwen3.5-35B-MoE with 2 KV heads
@@ -168,7 +169,21 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
+        Self::resolve_inner(config, hw_infos, model_cfg, enable_dcp, scheduler, None)
+    }
+
+    pub(crate) fn resolve_inner(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+        stage: Option<StageBudget>,
+    ) -> Result<Self> {
         scheduler.validate()?;
+        if (model_cfg.quant_scheme == QuantScheme::Exl3Mul1) != stage.is_some() {
+            bail!("EXL3 requires validated stage arenas");
+        }
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
@@ -249,6 +264,9 @@ impl SM70ExecutionPlan {
         for info in &selected_hw {
             let gpu_arch =
                 crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
+            if stage.is_some() && gpu_arch != Some(crate::backend::ArchBackend::Sm70) {
+                bail!("1214 EXL3 requires SM70 on all selected devices");
+            }
             if scheduler.qsa_index.is_sharded()
                 && gpu_arch != Some(crate::backend::ArchBackend::Sm70)
             {
@@ -383,7 +401,9 @@ impl SM70ExecutionPlan {
                     "sm70_nvfp4_raw_decode + cublaslt_fp16_prefill"
                 }
             }
-            QuantScheme::Fp8Block => "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill",
+            QuantScheme::Fp8Block | QuantScheme::Exl3Mul1 => {
+                "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill"
+            }
             QuantScheme::Mxfp4 => "sm70_mxfp4_v41_decode + cublaslt_fp16_prefill",
             QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 => {
                 if config.repack_qpn2_on_load {
@@ -445,14 +465,24 @@ impl SM70ExecutionPlan {
         } else {
             &config.pack_dir
         };
+        let pack_probe = if stage.is_none() {
+            crate::accel::probe_onecw_pack(pack_dir)
+        } else {
+            None
+        };
         model_cfg.check_qsa_index(
-            crate::accel::probe_onecw_pack(pack_dir),
+            pack_probe,
             scheduler.qsa_index,
             config.tp_size,
             config.block_size,
         )?;
-        // A fixed-layout family reports the codec it really stores instead of echoing the flag.
-        let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
+        // Only an admitted 1214 stage has its own TP-striped history layout.
+        // Exl3Stage already checked the codec; stock V4.1 remains fixed INT8.
+        let kv_codec = if stage.is_some() {
+            config.kv_codec
+        } else {
+            model_cfg.family.resolve_kv_codec(config.kv_codec)?
+        };
         // Rank init drops a requested L2 HiCache budget for a family without host offload, so
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
@@ -487,6 +517,7 @@ impl SM70ExecutionPlan {
                     );
                 }
             },
+            ModelFamily::DeepseekV41 if stage.is_some() => "flash_v100_mla_sm70_window128_tp4",
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             _ => "flash_v100_paged_sm70",
         };
@@ -495,6 +526,7 @@ impl SM70ExecutionPlan {
                 QuantScheme::Fp8Block => "sm70_moe_fused_fp8_block",
                 QuantScheme::Nvfp4 => "sm70_moe_fused_nvfp4",
                 QuantScheme::Mxfp4 => "sm70_moe_fused_mxfp4",
+                QuantScheme::Exl3Mul1 => "sm70_moe_exl3_mul1_v1",
                 QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::W8A16 => {
                     "sm70_moe_fused_wna16"
                 }
@@ -537,12 +569,19 @@ impl SM70ExecutionPlan {
             attention: map_arch(attn_kernel),
             moe: map_arch(moe_kernel),
             ssm: map_arch(ssm_kernel),
-            kv_codec: kv_codec.as_str().to_string(),
+            kv_codec: if stage.is_some() && kv_codec == KvCodecKind::Nvfp4Planar {
+                "mla_fp16_window_fp4_e4m3_e8m0_history".to_string()
+            } else {
+                kv_codec.as_str().to_string()
+            },
             comm: map_arch(comm_kernel),
             sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let mut accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        if let Some(stage) = stage {
+            accel.moe.reason = stage.description();
+        }
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,
@@ -578,6 +617,8 @@ impl SM70ExecutionPlan {
             dcp_size,
             min_total_vram,
             min_free_vram,
+            pack_probe,
+            stage,
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
@@ -585,42 +626,10 @@ impl SM70ExecutionPlan {
         if let Some(short) = scheduler.short_prompt_chunking {
             short.validate(resolved_prefill_chunk)?;
         }
-        let vram = budget.vram;
-        let prefill_lane = budget.prefill_lane;
-        if vram.num_kv_blocks < 16 {
-            let gib = 1024.0 * 1024.0 * 1024.0;
-            let total_gib = min_total_vram as f64 / gib;
-            let free_gib = min_free_vram as f64 / gib;
-            let usable_gib = vram.usable_vram_bytes as f64 / gib;
-            let weights_gib = vram.estimated_weights_bytes as f64 / gib;
-            let scratch_gib = vram.activation_workspace_bytes as f64 / gib;
-            let gdn_gib = vram.gdn_state_bytes as f64 / gib;
-            let occupied_hint = if min_total_vram > 0 && min_free_vram * 5 < min_total_vram * 4 {
-                format!(
-                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
-                     (another process may be occupying {:.2} GiB)",
-                    min_total_vram.saturating_sub(min_free_vram) as f64 / gib
-                )
-            } else {
-                String::new()
-            };
-            bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
-                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
-                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
-                 try --kv-codec fp8/int8, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
-                vram.num_kv_blocks,
-                vram.kv_capacity_tokens,
-            );
-        }
+        let vram = &budget.vram;
+        vram.validate_minimum_kv(min_free_vram, config.block_size, stage)?;
         let spec_dynamic =
             accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
-        let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-            config.pack_dir.as_path()
-        } else {
-            model_cfg.sources.pack_dir.as_path()
-        };
-        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
         let host_kv = resolve_host_kv_plan(
             model_cfg,
             hicache_cpu_gb,
@@ -634,7 +643,11 @@ impl SM70ExecutionPlan {
             mtp_steps,
             pack_probe,
             vram.kv_cache_bytes,
-            vram.num_kv_blocks,
+            if stage.is_some() {
+                vram.kv_capacity_tokens / config.block_size
+            } else {
+                vram.num_kv_blocks
+            },
             scheduler.qsa_index,
         );
         let mtp_kv_layers_est = if mtp_steps > 0 {
@@ -644,48 +657,18 @@ impl SM70ExecutionPlan {
         } else {
             0
         };
-        let (state_kind, gpu_slot_bytes, host_slot_bytes) =
-            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est);
-        let has_ple_mmap = matches!(
-            model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Gemma4
-        );
-        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
-        let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
-            host_kv.prefix_hicache_bytes_per_rank
-        } else if config.hicache_cpu_gb > 0.0
-            && model_cfg.family.supports_l2_state_offload()
-            && !model_cfg.family.supports_l2_hicache()
-        {
-            ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
-                / (config.tp_size.max(1) as f64)) as u64
+        let prefix_state = if let Some(stage) = stage {
+            stage.prefix_state(config.enable_prefix_cache)
         } else {
-            0
-        };
-        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
-            state_kind,
-            model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
-            config.enable_prefix_cache,
-            host_slot_bytes,
-            config.tp_size,
-            explicit_state_host_bytes,
-            scheduler.auto_l2_state_pool,
-            safe_host_ram,
-        );
-        let prefix_state = PrefixStateBudget {
-            kind: state_kind,
-            gpu_bytes_per_slot: gpu_slot_bytes,
-            host_bytes_per_slot: host_slot_bytes,
-            l1_gpu_slots: if state_kind.has_prefix_state() && config.enable_prefix_cache {
-                budget.prefix_gdn_slots_est
-            } else {
-                0
-            },
-            l1_gpu_slots_resolved: true,
-            l2_host_slots,
-            l2_host_bytes_per_rank,
-            l2_auto_enabled,
+            PrefixStateBudget::resolve(
+                model_cfg,
+                config,
+                &effective,
+                &host_kv,
+                &budget,
+                mtp_kv_layers_est,
+                scheduler.auto_l2_state_pool,
+            )
         };
         if !host_kv.active_sparse_enabled() || effective.max_context > host_kv.total_capacity_tokens
         {
@@ -719,7 +702,14 @@ impl SM70ExecutionPlan {
                 .min(kv_cap.max(config.block_size))
                 .max(config.block_size)
         };
-        if let Some(msg) = format_tight_capacity_warning(
+        if stage.is_some() {
+            if config.max_context == 0 && resolved_max_context < native_ctx {
+                warn!(
+                    resolved_max_context,
+                    native_ctx, "EXL3 context limited by local MLA capacity"
+                );
+            }
+        } else if let Some(msg) = format_tight_capacity_warning(
             model_cfg.num_gdn_layers() > 0,
             config.enable_prefix_cache,
             !budget.auto_concurrency,
@@ -736,6 +726,7 @@ impl SM70ExecutionPlan {
             model_family: model_cfg.family,
             architecture: model_cfg.architecture.clone(),
             quant_scheme: model_cfg.quant_scheme,
+            exl3_partition: None,
             tp_size: config.tp_size,
             pp_size: config.pp_size,
             dcp_size,
@@ -762,9 +753,9 @@ impl SM70ExecutionPlan {
             mtp_steps,
             graph_buckets,
             kernels,
-            vram,
+            vram: budget.vram,
             accel,
-            prefill_lane,
+            prefill_lane: budget.prefill_lane,
             host_kv,
             prefix_state,
             scheduler,

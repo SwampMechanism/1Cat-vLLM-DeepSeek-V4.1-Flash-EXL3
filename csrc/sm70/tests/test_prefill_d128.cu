@@ -231,20 +231,39 @@ void speed(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes, dou
   OnGpu g(s, st, p, ws_bytes);
   CHECK(g.ok, "upload");
   std::vector<__half> a, b;
-  double was = 0.0, now = 0.0;
-  run(s, st, g, true, 3, &a, &was);
-  run(s, st, g, false, 5, &b, &now);
-  CHECK(a.size() == b.size() && !a.empty(), "no output");
+  // The long FP16 comparison has a narrow margin against v5. Alternate
+  // order at a fixed sample count to avoid assigning all clock drift to
+  // the second implementation. Keep both event times from the median pair.
+  const int pairs = c.codec == ONECAT_KV_FP16 && c.q_len == 4096 && !c.window ? 5 : 1;
+  struct Pair { double was, now; };
+  std::vector<Pair> samples(pairs);
   double worst = 0.0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    const double e = std::abs(__half2float(a[i]) - __half2float(b[i]));
-    worst = std::isfinite(e) ? std::max(worst, e) : 1e9;
+  for (int j = 0; j < pairs; ++j) {
+    auto& pair = samples[j];
+    for (int t = 0; t < 2; ++t) {
+      if ((j + t) % 2 == 0) run(s, st, g, true, 3, &a, &pair.was);
+      else run(s, st, g, false, 5, &b, &pair.now);
+    }
+    CHECK(pair.was > 0 && pair.now > 0 && std::isfinite(pair.was + pair.now), "invalid timing");
+    CHECK(a.size() == b.size() && !a.empty(), "no output");
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double e = std::abs(__half2float(a[i]) - __half2float(b[i]));
+      worst = std::isfinite(e) ? std::max(worst, e) : 1e9;
+    }
+    if (pairs > 1) std::printf("  paired %d/%d general %.4f ms split %.4f ms x%.4f\n",
+                               j + 1, pairs, pair.was, pair.now, pair.was / pair.now);
   }
+  std::sort(samples.begin(), samples.end(), [](Pair a, Pair b) { return a.was / a.now < b.was / b.now; });
+  const auto [was, now] = samples[pairs / 2];
   const double seen = c.window > 0 ? c.window : c.kv_len - 0.5 * c.q_len;
   const double flop = 4.0 * c.heads * kD * c.q_len * seen;
   std::printf("  speed %-4s q=%-5d kv=%-6d window=%-4d general %8.3f ms (%5.1f TF)  split %8.3f ms (%5.1f TF)  x%.2f  diff %.1e\n",
               name(c.codec), c.q_len, c.kv_len, c.window, was, flop / was * 1e-9, now, flop / now * 1e-9, was / now, worst);
   CHECK(worst < 2e-3, "the two kernels disagree");
+  if (was < want * now) {
+    std::fprintf(stderr, "speed %s q=%d kv=%d window=%d: got %.5f, need %.5f\n",
+                 name(c.codec), c.q_len, c.kv_len, c.window, was / now, want);
+  }
   CHECK(was >= want * now, "not faster than the general kernel by the wanted factor");
 }
 

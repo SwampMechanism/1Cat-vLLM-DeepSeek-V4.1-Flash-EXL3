@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Pure-CPU Packing Helpers for PP Stage 3 Logit Bias, Bitmasks & Logprobs.
 
 use crate::request::TokenLogprobInfo;
@@ -202,6 +201,8 @@ mod tests {
 
     fn dummy_step_for_pack(num_seqs: usize) -> PpStepWire {
         PpStepWire {
+            restore_gdn_copies: Vec::new(),
+            save_gdn_copies: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: Vec::new(),
                 token_ids: vec![1; num_seqs],
@@ -235,13 +236,11 @@ mod tests {
             repetition_penalties: Vec::new(),
             presence_penalties: Vec::new(),
             frequency_penalties: Vec::new(),
+            penalty_csr: None,
             logit_bias: Vec::new(),
             token_mask_bitmasks: Vec::new(),
             want_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
-            restore_state_copies: Vec::new(),
-            save_state_copies: Vec::new(),
-            penalty_history_seeds: Vec::new(),
             all_greedy: true,
             seeds: vec![42; num_seqs],
             step_offset: 1,
@@ -320,39 +319,47 @@ mod tests {
     #[test]
     fn shortlist_classification_and_slot_penalty_history_isolation() {
         use crate::engine::sampler::{Shortlist, shortlist_for};
-        use crate::pp_worker::wire::SlotPenaltyHistory;
-
-        // Official DeepSeek-V4.1 default (T=1.0, top_p=1.0, top_k=-1) MUST use Full vocab!
-        assert_eq!(shortlist_for(1.0, 1.0, -1, 0.0), Shortlist::Full);
-        assert_eq!(shortlist_for(1.0, 0.95, -1, 0.0), Shortlist::CheckNucleus);
-        assert_eq!(shortlist_for(1.0, 1.0, -1, 0.005), Shortlist::CheckNucleus);
-        assert_eq!(shortlist_for(1.0, 0.95, -1, 0.05), Shortlist::CheckNucleus);
-        assert_eq!(shortlist_for(1.0, 0.95, -1, 1.0), Shortlist::Full);
-        assert_eq!(shortlist_for(1.0, 1.0, 100, 0.0), Shortlist::Full);
-        assert_eq!(shortlist_for(1.0, 1.0, 64, 0.0), Shortlist::Bounded);
-        assert_eq!(shortlist_for(0.0, 1.0, -1, 0.0), Shortlist::Bounded);
-
-        // SlotPenaltyHistory: seed replaces stale history, reset clears cleanly.
-        let mut hist = SlotPenaltyHistory::default();
-        hist.record_outputs(&[0], &[999]);
-        hist.seed_slots(&[(0, vec![(11, 0), (22, 3)])]);
-        let (off, ids, cnts) = hist.build_csr(&[0]);
-        assert_eq!(off, vec![0, 2]);
-        let mut pairs: Vec<(i32, i32)> = ids.into_iter().zip(cnts).collect();
-        pairs.sort_unstable();
-        assert_eq!(pairs, vec![(11, 0), (22, 3)]);
-
-        // `record_prompt` must not duplicate/overwrite already-seeded slot 0.
+        use crate::pp_worker::{stage_sparse_state::build_step_csr, wire::SlotPenaltyHistory};
+        use crate::scheduler::PenaltyHistoryCsr;
+        use std::sync::Arc;
         let mut step = dummy_step_for_pack(1);
+        for (t, p, k, m, expected) in [
+            (1.0, 1.0, -1, 0.0, Shortlist::Full),
+            (1.0, 0.95, -1, 0.0, Shortlist::CheckNucleus),
+            (1.0, 1.0, -1, 0.005, Shortlist::CheckNucleus),
+            (1.0, 0.95, -1, 0.05, Shortlist::CheckNucleus),
+            (1.0, 0.95, -1, 1.0, Shortlist::Full),
+            (1.0, 1.0, 100, 0.0, Shortlist::Full),
+            (1.0, 1.0, 64, 0.0, Shortlist::Bounded),
+            (0.0, 1.0, -1, 0.0, Shortlist::Bounded),
+        ] {
+            assert_eq!(shortlist_for(t, p, k, m), expected);
+            // PP cannot depend on a peer's host coverage check. Its wire path
+            // uses the complete vocabulary for every unbounded sampled row.
+            step.all_greedy = false;
+            step.temperatures = vec![t];
+            step.top_ks = vec![k];
+            step.top_ps = vec![p];
+            step.min_ps = vec![m];
+            assert_eq!(step.sparse_batch(), expected == Shortlist::Bounded);
+        }
+        // An authoritative CSR is per scheduled row, not the previous occupant's history.
+        let mut history = SlotPenaltyHistory::default();
+        history.record_outputs(&[0], &[999]);
+        history.reset_slots(&[0]);
         step.input.token_ids = vec![77];
-        step.penalty_history_seeds = vec![(0, vec![(11, 0), (22, 3)])];
-        hist.record_prompt(&step);
-        let (_, ids_after, _) = hist.build_csr(&[0]);
-        assert!(!ids_after.contains(&77));
-
-        hist.reset_slots(&[0]);
-        let (off2, ids2, _) = hist.build_csr(&[0]);
-        assert_eq!(off2, vec![0, 0]);
-        assert!(ids2.is_empty());
+        history.record_prompt(&step);
+        assert_eq!(history.build_csr(&[0]), (vec![0, 1], vec![77], vec![0]));
+        step.penalty_csr = Some(Arc::new(PenaltyHistoryCsr {
+            offsets: vec![0, 2],
+            ids: vec![11, 22],
+            counts: vec![0, 3],
+        }));
+        let csr = build_step_csr(&None, &step, 1);
+        assert_eq!(csr.offsets, [0, 2]);
+        assert_eq!(csr.ids, [11, 22]);
+        assert_eq!(csr.counts, [0, 3]);
+        history.reset_slots(&[0]);
+        assert_eq!(history.build_csr(&[0]), (vec![0, 0], vec![], vec![]));
     }
 }

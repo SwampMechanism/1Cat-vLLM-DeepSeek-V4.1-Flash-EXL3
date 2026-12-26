@@ -1,23 +1,25 @@
-# 1Cat-vLLM 2.3.0 Documentation
+# DeepSeek V4.1 Flash EXL3 · 8× V100
 
-**1Cat-vLLM V2** is a pure-Rust 2024 + zero-PyTorch AOT CUDA 12.8 inference engine engineered specifically for **NVIDIA Tesla V100 (SM70)**. It pairs a single native executable (`onecat`) with an AOT-compiled SM70 kernel library (`lib1cat_sm70.so`, ABI `20300`).
+Start with the [fork overview](../README.md#what-changed-from-onecat) or the [detailed changes from OneCat V2](../CHANGELOG.md#deepseek-v41-flash-exl3-on-volta). This branch uses `onecat` and `lib1cat_sm70.so` from the **same** build (ABI 20313). It is not interchangeable with upstream binaries.
 
-> Legacy Python/PyTorch V1 (`v1.6.1`) is archived read-only on branch `release/v1.6` and tag `v1.6.1`.
+1. [Build the engine and Engram adapter](deepseek-v41-1214-sm70.md#rebuild-the-measured-profile)
+2. [Download, verify and pack `.1cw`](1214-inputs.md) · [`prepare.sh`](../prepare.sh)
+3. [8× V100 launch parameters](1214-inputs.md#reference-launch) · [PP2 × TP4 launcher](../tools/v2/v100-exl3.sh) · [Optional still images](1214-vision.md)
+4. [Inside the Volta kernels](1214-kernels.md) · [Implementation notes](deepseek-v41-1214-sm70.md)
+5. [Live agents vs scripted Harness](1214-results.md#coding-session) · [Build 10 + Vision B benchmarks](1214-results.md) · [Counters and request generator](1214-data/)
+6. [Implementation history](1214-history.md) · [Test scope by build](1214-history.md#test-coverage-by-build)
 
-## Documentation Map
+## Inherited OneCat V2 documentation
 
-### Users & Operators
-- [MiniMax-H3-Image INT8 and NVFP4](h3-image.md) covers the native text-to-image CLI, weight checks and two- or four-GPU execution.
-- **[README (English)](../README.md)** · **[中文 README](../README.zh-CN.md)** — Quick start, capabilities, verification status matrix, and packaging.
-- **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — Production serving with `onecat`, Docker, multi-node `PP4×TP4`, Engram/DSpark sidecars, and 1Cat Studio integration.
+These documents describe the upstream baseline, not the 1214 run. In particular, do not apply its PP4 startup recipe to this PP2 profile.
+
+- **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — General deployment, Docker, multi-node PP4×TP4 and 1Cat Studio.
 - **[Release Notes (2.3.0)](../RELEASE.md)** — What's new in 2.3.0, migration from V1 (`v1.6.1`), upgrade, and rollback procedures.
 - **[Security Policy](../SECURITY.md)** — Private vulnerability reporting, V2 threat model, and API/media hardening.
 
 ### Contributors & Kernel/Model Engineers
-- **[Contributing Overview](../CONTRIBUTING.md)** & **[Developer Guide](contributing/README.md)** — Local build/test/audit workflow, CI gates, licensing and sign-off, and AI contribution rules.
+- **[Contributing Overview](../CONTRIBUTING.md)** & **[Developer Guide](contributing/README.md)** — Local build/test/audit workflow, CI gates, DCO sign-off, and AI contribution rules.
 - **[1Cat V2 Architecture Constitution](contributing/1cat-v2-architecture.md)** — 6-layer acyclic stack, C ABI rules, LOC caps, zero-`unsafe`/zero-panic invariants, and operator/model contracts.
 - **[V2 Codebase Guide & Roadmap (中文)](design/v2-codebase-guide-and-roadmap.md)** — Full workspace navigation, reusable `blocks/*` catalog, 8 kernel capability families, and onboarding checklists.
 - **[Runtime Acceptance Contract](contributing/1cat-development.md)** — Root-cause-driven experimentation, bounded numerical tolerances, and Track A/B evidence rules.
 - **[Agent Instructions](../AGENTS.md)** & **[Editing Agent Instructions](contributing/editing-agent-instructions.md)** — Rules for AI-assisted contributions and keeping agent docs lean.
-
-<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

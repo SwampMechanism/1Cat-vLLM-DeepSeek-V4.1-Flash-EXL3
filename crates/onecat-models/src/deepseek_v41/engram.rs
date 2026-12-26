@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 GPU Engram weights loader, decode, FP8 wkv, TP4 AllGather, & FP32 gate.
 
 use std::path::Path;
@@ -7,7 +6,6 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp8Desc,
@@ -18,11 +16,17 @@ use crate::StepInput;
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::engram_host::wait_engram_ticket_and_upload;
-use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS};
+use super::engram_host::{FetchMode, wait_engram_ticket_and_upload};
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, V41_QPN8_DIRECT_MAX_M};
 use onecat_weights::{SafetensorsSource, WeightSource};
 
+#[cfg(feature = "engram-gate-tp4")]
+#[path = "engram_gate_tp4.rs"]
+mod gate_tp4;
+
 pub(super) struct EngramGpuWeights {
+    #[cfg(feature = "engram-gate-tp4")]
+    owner: Option<gate_tp4::Owner>,
     pub(super) channel: usize,
     pub(super) row_bias: i32,
     pub(super) q_weight_fp32: DeviceBuffer,   // [4, H] FP32
@@ -47,6 +51,20 @@ pub(super) fn load_engram_gpu_weights(
 ) -> Result<EngramGpuWeights> {
     let sf = SafetensorsSource::open(small_path)?;
     let prefix = format!("layers.{layer_id}.engram");
+    #[cfg(feature = "engram-gate-tp4")]
+    let owner = gate_tp4::Owner::admit(
+        small_path,
+        tp_size,
+        rank,
+        layer_id,
+        hidden_size,
+        row_bias,
+        stream,
+    )?;
+    #[cfg(feature = "engram-gate-tp4")]
+    if let Some(layout) = owner {
+        layout.check_source(&sf)?;
+    }
 
     let bf16_to_f32 = |raw: &[u8]| -> Vec<f32> {
         raw.as_chunks::<2>()
@@ -67,26 +85,27 @@ pub(super) fn load_engram_gpu_weights(
     );
     let q_weight_fp32 = sess.alloc_buffer(q_f32.len() * 4)?;
     let k_weight_fp32 = sess.alloc_buffer(k_f32.len() * 4)?;
-    q_weight_fp32.copy_from_host_slice(&q_f32, stream)?;
-    k_weight_fp32.copy_from_host_slice(&k_f32, stream)?;
 
     let total_cols = 5 * hidden_size; // 25600
     let local_cols = total_cols / tp_size; // 6400
-    let w_bytes = sf.read_row_slice(
-        &format!("{prefix}.wkv.weight"),
-        rank * local_cols,
-        local_cols,
-    )?;
+    let read_projection = |suffix: &str, block: usize| {
+        let key = format!("{prefix}.wkv.{suffix}");
+        #[cfg(feature = "engram-gate-tp4")]
+        if let Some(layout) = owner {
+            return layout.read(&sf, &key, block);
+        }
+        let rows = local_cols / block;
+        sf.read_row_slice(&key, rank * rows, rows)
+    };
+    let w_bytes = read_projection("weight", 1)?;
     anyhow::ensure!(
         w_bytes.len() == local_cols * 6144,
         "invalid {prefix} wkv weight shape"
     );
     let wkv_codes_fp8 = sess.alloc_buffer(w_bytes.len())?;
-    wkv_codes_fp8.copy_from_host_slice(&w_bytes, stream)?;
 
-    let total_sn = total_cols / 32; // 800
-    let local_sn = total_sn / tp_size; // 200
-    let s_u8 = sf.read_row_slice(&format!("{prefix}.wkv.scale"), rank * local_sn, local_sn)?;
+    let local_sn = local_cols / 32; // 200
+    let s_u8 = read_projection("scale", 32)?;
     anyhow::ensure!(
         s_u8.len() == local_sn * 192,
         "invalid {prefix} wkv scale shape"
@@ -107,9 +126,22 @@ pub(super) fn load_engram_gpu_weights(
         })
         .collect();
     let wkv_scales_fp32 = sess.alloc_buffer(s_f32.len() * 4)?;
-    wkv_scales_fp32.copy_from_host_slice(&s_f32, stream)?;
-
-    Ok(EngramGpuWeights {
+    let upload = (|| -> Result<()> {
+        q_weight_fp32.copy_from_host_slice(&q_f32, stream)?;
+        k_weight_fp32.copy_from_host_slice(&k_f32, stream)?;
+        wkv_codes_fp8.copy_from_host_slice(&w_bytes, stream)?;
+        wkv_scales_fp32.copy_from_host_slice(&s_f32, stream)?;
+        Ok(())
+    })();
+    #[cfg(feature = "engram-gate-tp4")]
+    if owner.is_some() {
+        // Load only. Keep both host slices and destinations alive on partial failure.
+        onecat_ops::mem::stream_sync(stream)?;
+    }
+    upload?;
+    let weights = EngramGpuWeights {
+        #[cfg(feature = "engram-gate-tp4")]
+        owner,
         channel,
         row_bias,
         q_weight_fp32,
@@ -118,7 +150,15 @@ pub(super) fn load_engram_gpu_weights(
         wkv_scales_fp32,
         local_cols: local_cols as i32,
         wkv_qpn8: false,
-    })
+    };
+    #[cfg(feature = "engram-gate-tp4")]
+    if owner.is_some() {
+        gate_tp4::preflight(sess, &weights, stream)?;
+        if rank == 0 {
+            tracing::info!(layer_id, "Engram TP4 gate+V: local Atlas probe passed");
+        }
+    }
+    Ok(weights)
 }
 
 impl DeepseekV41Rank {
@@ -129,58 +169,54 @@ impl DeepseekV41Rank {
         async_bg: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        // Iterate in reverse so remote L14 (channel 1) dispatches its background RPC
-        // before local L01 (channel 0) executes its inline RAM gather copy.
-        for channel in self.engram_channels.iter().rev() {
-            // Reclaim finished pinned DMA buffers before acquiring the next step's pinned slot.
-            channel.dma_ring.drain_ready()?;
+        // PP0 owns both 1214 channels (layers 1 and 14). Start the first
+        // channel's pread before preparing the second even on graph replay.
+        // Both H2Ds remain on compute and precede the prep-complete event.
+        let overlap = self.engram_channels.len() > 1;
+        // This boundary sees StepInput, not the wire mode. A prompt-only
+        // tail matching the exact same shape is safe too (no async prefill).
+        let fast = cfg!(feature = "engram-fast-prep")
+            && !async_bg
+            && self.pp_size == 2
+            && self.pp_stage == 0
+            && self.tp_size == 4
+            && self.mla_layout.is_some()
+            && self.engram_channels.len() == 2
+            && self.engram_channels.iter().all(|ch| ch.host.is_split())
+            && FetchMode::short_step(input, padded_tokens);
+        for (i, channel) in self.engram_channels.iter().enumerate() {
+            let mode = if fast {
+                FetchMode::Short
+            } else if async_bg || (overlap && i + 1 < self.engram_channels.len()) {
+                FetchMode::Background
+            } else {
+                FetchMode::Inline
+            };
             let ticket = channel.host.start_fetch_for_step(
                 self.rank,
                 self.tp_size,
                 input,
                 padded_tokens,
-                async_bg,
+                mode,
             )?;
             let mut pending = channel
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?;
-            if async_bg {
-                *pending = Some(ticket);
-            } else {
-                wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
-                *pending = None;
+            *pending = Some(ticket);
+        }
+        if !async_bg {
+            for channel in &self.engram_channels {
+                let ticket = channel
+                    .pending
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("missing Engram graph ticket"))?;
+                // Each rank owns its stream and raw buffer. Don't serialize
+                // the four H2D submissions on a shared Ready ticket.
+                wait_engram_ticket_and_upload(&ticket, &channel.raw, stream, fast)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Completes any background Engram fetch for a single channel (`0` = L01, `1` = L14) and
-    /// enqueues its pinned H2D upload into `channel.raw` on `stream`.
-    pub fn finish_engram_channel_upload(
-        &self,
-        channel_idx: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let Some(channel) = self.engram_channels.get(channel_idx) else {
-            return Ok(());
-        };
-        let pending = channel
-            .pending
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
-            .take();
-        if let Some(ticket) = pending {
-            wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
-        }
-        Ok(())
-    }
-
-    /// Completes any background Engram fetch queued by `prepare_*_async_engram` and enqueues
-    /// the pinned H2D upload into `channel.raw` on `stream` (must run before `graph_cache.launch`).
-    pub fn finish_engram_upload(&self, stream: OnecatStream) -> Result<()> {
-        for idx in 0..self.engram_channels.len() {
-            self.finish_engram_channel_upload(idx, stream)?;
         }
         Ok(())
     }
@@ -193,6 +229,11 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        #[cfg(feature = "engram-gate-tp4")]
+        let gate = engram
+            .owner
+            .map(|layout| layout.bind(self, engram, comm, num_tokens, stream))
+            .transpose()?;
         let channel = &self.engram_channels[engram.channel];
         let pending = channel
             .pending
@@ -200,7 +241,10 @@ impl DeepseekV41Rank {
             .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
             .take();
         if let Some(ticket) = pending {
-            wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
+            // Only eager TP prefills beyond the entire decode/verify staging
+            // range. Each rank uploads into its own raw buffer on compute.
+            let concurrent = self.tp_size > 1 && num_tokens as usize > self.step_io.max_pad_tokens;
+            wait_engram_ticket_and_upload(&ticket, &channel.raw, stream, concurrent)?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         ops_mhc::ngram_embed_decode_rows_fp16(
@@ -211,10 +255,36 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        let wkv_layout = if engram.wkv_qpn8 {
-            OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+        let (wkv_layout, wkv_ws, wkv_ws_bytes) = if engram.wkv_qpn8 {
+            if num_tokens <= V41_QPN8_DIRECT_MAX_M {
+                let bytes = super::types::qpn8_pack_bytes(
+                    super::pair_math::width(num_tokens),
+                    engram.local_cols,
+                    6144,
+                    self.d_workspace.len(),
+                );
+                (
+                    OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                    if bytes == 0 {
+                        ptr::null_mut()
+                    } else {
+                        self.d_workspace.as_mut_ptr()
+                    },
+                    bytes,
+                )
+            } else {
+                (
+                    OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                    self.d_workspace.as_mut_ptr(),
+                    self.d_workspace.len(),
+                )
+            }
         } else {
-            OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
+            (
+                OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
+                self.d_workspace.as_mut_ptr(),
+                self.d_workspace.len(),
+            )
         };
         let wkv_desc = OnecatGemmFp8Desc {
             input: self.d_engram_emb.as_ptr(),
@@ -222,8 +292,8 @@ impl DeepseekV41Rank {
             weight_scales: engram.wkv_scales_fp32.as_ptr(),
             bias: ptr::null(),
             output: self.d_engram_local.as_mut_ptr(),
-            workspace: self.d_workspace.as_mut_ptr(),
-            workspace_bytes: self.d_workspace.len(),
+            workspace: wkv_ws,
+            workspace_bytes: wkv_ws_bytes,
             m: num_tokens,
             n: engram.local_cols,
             k: 6144,
@@ -231,14 +301,19 @@ impl DeepseekV41Rank {
             block_k: 32,
             layout: wkv_layout,
         };
-        ops_linear::gemm_fp8(sess, &wkv_desc, stream)?;
+        super::pair_math::engram(sess, &wkv_desc, stream)?;
 
+        #[cfg(feature = "engram-gate-tp4")]
+        if let Some(gate) = gate {
+            // Owner shards cannot be interpreted by the contiguous Atlas path.
+            return gate.run();
+        }
         let total = num_tokens as usize;
         let local_cols = engram.local_cols as usize;
         let hidden_stride_bytes = (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let gathered_bytes_per_row = self.tp_size * local_cols * 2;
-        // Borrow `d_workspace` when prefilling, capped to a single 4 MiB/rank NVLink
-        // push-write slot (16 MiB total for TP4 -> <= 320 rows) for 1-barrier AllGather!
+        // Borrow `d_workspace` when prefilling, capped to the 16 MiB NVLink P2P oneshot
+        // window when TP > 1 so Engram AllGather never falls back to slow NCCL!
         let max_ws_bytes = if self.tp_size > 1 {
             self.d_workspace.len().min(16 * 1024 * 1024)
         } else {
@@ -246,21 +321,14 @@ impl DeepseekV41Rank {
         };
         let (use_ws_gather, chunk) =
             if total > self.engram_gather_chunk_rows && max_ws_bytes >= gathered_bytes_per_row {
-                let max_rows = (max_ws_bytes / gathered_bytes_per_row).max(1);
-                let chunk_rows = if self.tp_size > 1 {
-                    max_rows.min(320)
-                } else {
-                    max_rows
-                };
-                (true, chunk_rows)
+                (true, (max_ws_bytes / gathered_bytes_per_row).max(1))
             } else {
                 (false, self.engram_gather_chunk_rows.max(1))
             };
 
-        let run_gate_span = |range_start: usize, range_end: usize| -> Result<()> {
-            let mut start = range_start;
-            while start < range_end {
-                let rows = (range_end - start).min(chunk);
+        let gate_span = |mut start: usize, end: usize| -> Result<()> {
+            while start < end {
+                let rows = (end - start).min(chunk);
                 let local_ptr =
                     DevicePtr::from_buf_offset(&self.d_engram_local, start * local_cols * 2);
                 let gathered_ptr = if self.tp_size > 1 {
@@ -305,18 +373,14 @@ impl DeepseekV41Rank {
             }
             Ok(())
         };
-
         if self.step_image_runs.is_empty() {
-            run_gate_span(0, total)?;
-        } else {
-            // DeepSeek-V4.1 vision contract: image token spans receive gate = 0 (skip gate completely).
-            for &(run_start, run_len, is_img) in &self.step_image_runs {
-                if is_img || run_len <= 0 || run_start >= num_tokens {
-                    continue;
-                }
-                let rs = run_start as usize;
-                let re = ((run_start + run_len).min(num_tokens)) as usize;
-                run_gate_span(rs, re)?;
+            return gate_span(0, total);
+        }
+        // Gate = 0 on image rows. Slice before AllGather so the rank stride
+        // seen by the gate kernel is the actual number of gathered text rows.
+        for (rows, image) in &self.step_image_runs {
+            if !*image {
+                gate_span(rows.start, rows.end)?;
             }
         }
         Ok(())

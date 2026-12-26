@@ -6,9 +6,10 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_weights::{
     GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
+    pack_deepseek_v41_exl3_ep, pack_deepseek_v41_exl3_ep_profiled,
     pack_gguf_to_onecw_with_sidecars, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
     refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
 };
@@ -72,7 +73,8 @@ pub(crate) fn resolve_auto_tp(
     1
 }
 
-/// Only apply the DFlash2 default when the caller omitted the draft width.
+/// Resolve the actual PP draft width before either stage probes its local weights.
+/// A DSpark5 round drafts five tokens; dynamic K limits target verification only.
 pub(crate) fn resolve_mtp_steps(
     requested: Option<usize>,
     pack: &Path,
@@ -81,6 +83,9 @@ pub(crate) fn resolve_mtp_steps(
     if let Some(k) = requested {
         anyhow::ensure!(k <= 7, "--mtp-steps must be in 0..=7");
         return Ok(k);
+    }
+    if onecat_weights::is_exl3_stage(pack)? {
+        return Ok(onecat_plan::exl3::DRAFT_STEPS);
     }
     Ok(if onecat_plan::pack_has_dflash2(pack) {
         7
@@ -104,6 +109,8 @@ pub(crate) fn resolve_model_and_pack(
 ) -> Result<(PathBuf, PathBuf, Option<String>)> {
     if let Some(pack_dir) = explicit_pack_dir
         && pack_dir.join("rank0.diw").is_file()
+        && !pack_dir.join("rank0.1cw").exists()
+        && !onecat_weights::is_exl3_stage(pack_dir)?
     {
         let effective_model_dir = if model.is_dir() && model.join("config.json").is_file() {
             model.to_path_buf()
@@ -178,11 +185,59 @@ pub(crate) struct PackCliArgs {
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) qpn2: bool,
     pub(crate) dedup_replicated: bool,
+    pub(crate) exl3_ep: bool,
+    pub(crate) ep_top6: crate::cli_args::EpTop6Args,
     pub(crate) refresh_tokenizer: bool,
 }
 
+// Pass the original bytes: parsing via Value first would hide duplicate keys.
+fn read_ep_top6(path: &Path) -> Result<Vec<u8>> {
+    let limit = onecat_weights::EXL3_TOP6_MAX_BYTES as u64;
+    let source = || format!("reading --exl3-ep-top6 {}", path.display());
+    ensure!(path.is_file(), "{}: expected a regular file", source());
+    let file = File::open(path).with_context(source)?;
+    let meta = file.metadata().with_context(source)?;
+    ensure!(
+        meta.is_file() && (1..=limit).contains(&meta.len()),
+        "{}: expected a regular file of 1..={limit} bytes",
+        source()
+    );
+    let mut json = Vec::with_capacity(meta.len() as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut json)
+        .with_context(source)?;
+    ensure!(
+        json.len() as u64 == meta.len(),
+        "--exl3-ep-top6 size changed during read"
+    );
+    Ok(json)
+}
+
 pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
+    let top6 = args.ep_top6.resolve(args.exl3_ep, args.tp)?;
     let fmt = SourceFormat::detect(&args.model)?;
+    if args.exl3_ep {
+        if fmt != SourceFormat::Safetensors || !args.model.is_dir() {
+            bail!("--exl3-ep requires a DeepSeek V4.1 EXL3 Safetensors model directory");
+        }
+        let opts = onecat_weights::Dsv41PackOptions {
+            tp_size: args.tp,
+            pp_size: args.pp,
+            pp_stage: args.pp_stage,
+            layer_split: args.layer_split,
+            dspark_dir: args.dspark_dir,
+            dedup_replicated: args.dedup_replicated,
+            ..Default::default()
+        };
+        let summary = if let Some((path, limits, slots)) = top6 {
+            let json = read_ep_top6(path)?;
+            pack_deepseek_v41_exl3_ep_profiled(&args.model, &args.out, &opts, &json, limits, slots)?
+        } else {
+            pack_deepseek_v41_exl3_ep(&args.model, &args.out, &opts)?
+        };
+        println!("{}", format_pack_done_line(&summary));
+        return Ok(());
+    }
     if args.refresh_tokenizer {
         if fmt != SourceFormat::Gguf {
             bail!(
@@ -509,8 +564,58 @@ mod tests {
             mmproj: None,
             qpn2: false,
             dedup_replicated: true,
+            exl3_ep: false,
+            ep_top6: Default::default(),
             refresh_tokenizer: true,
         }
+    }
+
+    #[test]
+    fn ep_top6_file_must_be_regular_bounded_and_read_verbatim() {
+        let tmp = TempDirGuard::new("top6");
+        let path = tmp.0.join("hits.json");
+        assert!(read_ep_top6(&path).is_err());
+        assert!(read_ep_top6(&tmp.0).is_err());
+        fs::write(&path, b"").unwrap();
+        assert!(read_ep_top6(&path).is_err());
+        let mut raw = br#"{"tokens":9007199254740993,"tokens":1}"#.to_vec();
+        raw.resize(onecat_weights::EXL3_TOP6_MAX_BYTES, b' ');
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(read_ep_top6(&path).unwrap(), raw);
+        raw.push(b' ');
+        fs::write(&path, raw).unwrap();
+        assert!(read_ep_top6(&path).is_err());
+    }
+
+    #[test]
+    fn ep_top6_dispatch_reaches_router_guard_before_opening_the_bank() {
+        use crate::cli_args::{Cli, Commands};
+        use clap::Parser;
+
+        let tmp = TempDirGuard::new("top6_dispatch");
+        let path = tmp.0.join("hits.json");
+        fs::write(&path, b"{}").unwrap();
+        fs::write(tmp.0.join("config.json"), br#"{"num_experts_per_tok":5}"#).unwrap();
+        fs::write(tmp.0.join("model.safetensors"), b"").unwrap();
+        let flags = "onecat pack --model=m --out=p --exl3-ep --exl3-ep-slots=2 \
+                     --exl3-ep-bank-bytes=4,3,2,1 --exl3-ep-top6";
+        let argv = flags
+            .split_whitespace()
+            .map(Path::new)
+            .chain([path.as_path()]);
+        let Commands::Pack { ep_top6, .. } = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected pack");
+        };
+        let args = PackCliArgs {
+            ep_top6,
+            exl3_ep: true,
+            refresh_tokenizer: false,
+            tp: 4,
+            ..refresh_args(tmp.0.clone(), tmp.0.join("out"))
+        };
+        let err = run_pack(args).unwrap_err();
+        assert!(err.to_string().contains("top-6 router"), "{err}");
+        assert!(!tmp.0.join("out").exists());
     }
 
     #[test]
@@ -614,6 +719,18 @@ mod tests {
         out.extend_from_slice(&hdr);
         out.extend_from_slice(&manifest);
         fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn exl3_pp_defaults_to_dspark5_even_before_the_peer_starts() {
+        let dir = TempDirGuard::new("dspark_pp");
+        fs::write(
+            dir.0.join("stage_info.json"),
+            r#"{"routed_layout":"exl3_mul1_v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_mtp_steps(None, &dir.0, 4).unwrap(), 5);
+        assert_eq!(resolve_mtp_steps(Some(0), &dir.0, 4).unwrap(), 0);
     }
 
     #[test]

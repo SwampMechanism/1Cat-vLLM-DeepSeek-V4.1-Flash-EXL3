@@ -210,6 +210,102 @@ fn pp_partition_defaults_and_custom_splits() {
     assert!(compute_stage_layer_range(40, 4, 4, None).is_err());
 }
 
+// Header-only 3-layer K2 source for placement preflight. No weight payloads.
+fn write_top6_headers(dir: &Path) {
+    let cfg = json!({"text_config": {
+        "num_hidden_layers": 3, "n_routed_experts": 8, "num_experts_per_tok": 6,
+        "hidden_size": 128, "moe_intermediate_size": 128, "num_attention_heads": 8
+    }});
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let mut header = json!({});
+    let mut end = 0;
+    let mut add = |key: String, dtype: &str, dims: &[usize]| {
+        let start = end;
+        let dt = crate::RawStDtype::from_st_str(dtype).unwrap();
+        end += dims.iter().product::<usize>() * dt.elem_bytes();
+        header[key] = json!({"dtype":dtype, "shape":dims, "data_offsets":[start,end]});
+    };
+    for layer in 0..3 {
+        let p = format!("layers.{layer}");
+        add(format!("{p}.ffn.gate.weight"), "F16", &[8, 128]);
+        add(format!("{p}.ffn.gate.bias"), "F32", &[8]);
+        add(format!("{p}.attn.attn_sink"), "F32", &[8]);
+        for key in [
+            "attn.wq_a",
+            "attn.wkv",
+            "attn.wq_b",
+            "attn.wo_a",
+            "attn.wo_b",
+            "ffn.shared_experts.w1",
+            "ffn.shared_experts.w3",
+            "ffn.shared_experts.w2",
+        ] {
+            add(format!("{p}.{key}.weight"), "F8_E4M3", &[128, 128]);
+            add(format!("{p}.{key}.scale"), "F8_E8M0", &[4, 4]);
+        }
+        for e in 0..8 {
+            for proj in 1..=3 {
+                let key = format!("{p}.ffn.experts.{e}.w{proj}");
+                add(format!("{key}.trellis"), "I16", &[8, 8, 32]);
+                add(format!("{key}.suh"), "F16", &[128]);
+                add(format!("{key}.svh"), "F16", &[128]);
+                add(format!("{key}.mul1"), "I32", &[]);
+            }
+        }
+    }
+    let raw = serde_json::to_vec(&header).unwrap();
+    let mut file = File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(raw.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(&raw).unwrap();
+    file.set_len((8 + raw.len() + end) as u64).unwrap();
+}
+
+#[test]
+fn ep_top6_pack_forwards_stage_rank_and_slot_budgets_before_any_writer() {
+    let model = TmpGuard::new("ep_top6_source");
+    let dest = TmpGuard::new("ep_top6_guard");
+    write_top6_headers(&model.0);
+    // Even successful admission must stop at the existing empty-directory guard.
+    fs::write(dest.0.join("occupied"), b"keep").unwrap();
+    let opts = Dsv41PackOptions {
+        pp_size: 2,
+        pp_stage: 1,
+        layer_split: Some("1,2".into()),
+        ..Default::default()
+    };
+    let hits = [3, 6, 7, 8, 8, 9, 9, 10];
+    let raw = json!({
+        "format": "onecat_exl3_top6", "version": 1, "top_k": 6, "tokens": 10,
+        "widths_fnv64": [crate::fnv1a_64(&[4; 8]), crate::fnv1a_64(&[4; 16])],
+        "layers": {"0": hits, "1": hits, "2": hits}
+    })
+    .to_string();
+    let stop = |json: &[u8], limits: &[u64], slots| {
+        crate::pack_deepseek_v41_exl3_ep_profiled(&model.0, &dest.0, &opts, json, limits, slots)
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    // Two layers, two complete experts per rank plus separately aligned meta.
+    let exact = 2 * (2 * (12_288 + 1_536) + 256);
+    let mut limits = [exact; 4];
+    let json = raw.as_bytes();
+    assert!(stop(json, &limits, 2).contains("fresh, empty"));
+    limits[2] -= 1;
+    let err = stop(json, &limits, 2);
+    assert!(
+        err.contains("layer 2, rank 2") && err.contains("55807"),
+        "{err}"
+    );
+    assert!(stop(json, &limits, 1).contains("insufficient EXL3 Top6 slots"));
+    assert!(stop(json, &limits[..2], 2).contains("per rank"));
+    assert!(stop(json, &[0; 4], 2).contains("positive"));
+    assert!(stop(json, &limits, 0).contains("positive"));
+    assert!(stop(b"{}", &limits, 2).contains("invalid EXL3 Top6 profile"));
+    assert_eq!(fs::read_dir(&dest.0).unwrap().count(), 1);
+    assert_eq!(fs::read(dest.0.join("occupied")).unwrap(), b"keep");
+}
+
 #[test]
 fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
     let tmp = TmpGuard::new("tp2_pp2");

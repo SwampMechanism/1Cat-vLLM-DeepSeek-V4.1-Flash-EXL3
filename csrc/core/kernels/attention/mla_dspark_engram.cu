@@ -4,6 +4,7 @@
 // C2 Rollback, Engram 264B Decode/Gate & Utility Kernels. Zero getenv, lmem == 0.
 #include "mla_common.cuh"
 #include "mla_dspark_generic.cuh"
+#include "mla_engram_packet.cuh"
 
 namespace {
 
@@ -777,45 +778,34 @@ __global__ __launch_bounds__(256, 4) void v41_engram_decode_rows_fp16_kernel(
       __float2half_rn(val * scale);
 }
 
-__global__ __launch_bounds__(256, 4) void v41_engram_gate_fp32_kernel(
-    float* __restrict__ hidden_inout_fp32,
-    const __half* __restrict__ gathered_kv_fp16,
-    const float* __restrict__ q_weight_fp32,
-    const float* __restrict__ k_weight_fp32, int32_t num_tokens,
-    int32_t hidden_size, int32_t tp_size, int32_t local_cols, float eps) {
-  __shared__ float s_dot[8];
-  __shared__ float s_hh[8];
-  __shared__ float s_kk[8];
-
-  const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t stream_s = static_cast<int32_t>(blockIdx.y);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  if (tok >= num_tokens || stream_s >= 4) {
-    return;
-  }
-
-  float* h_row =
-      hidden_inout_fp32 + (static_cast<int64_t>(tok) * 4 + stream_s) * hidden_size;
-  const float* qw = q_weight_fp32 + static_cast<int64_t>(stream_s) * hidden_size;
-  const float* kw = k_weight_fp32 + static_cast<int64_t>(stream_s) * hidden_size;
-  const int32_t k_col_base = stream_s * hidden_size;
-  const int32_t v_col_base = 4 * hidden_size;
-
-  auto kv_at = [&](int32_t gcol) -> const __half* {
-    const int32_t r = (tp_size > 1) ? (gcol / local_cols) : 0;
-    const int32_t c = (tp_size > 1) ? (gcol - r * local_cols) : gcol;
-    return gathered_kv_fp16 +
-           (static_cast<int64_t>(r) * num_tokens + tok) * local_cols + c;
+// Pack uses one CTA per token. Q, K weights and hidden already point at stream rank.
+template <bool Pack>
+__global__ __launch_bounds__(256, 4) void v41_engram_gate_fp32_kernel(OnecatNgramGateDesc p) {
+  __shared__ float s_dot[8], s_hh[8], s_kk[8];
+  const int tok = blockIdx.x, stream_s = Pack ? 0 : blockIdx.y, tid = threadIdx.x;
+  const int hidden_size = p.hidden_size, local_cols = p.local_cols;
+  const int num_tokens = p.num_tokens, tp_size = p.tp_size;
+  const int k_col_base = stream_s * hidden_size;
+  float* h_row = p.hidden_inout_fp32 + int64_t(tok) * 4 * hidden_size + k_col_base;
+  const float *qw = p.q_weight_fp32 + k_col_base, *kw = p.k_weight_fp32 + k_col_base;
+  const auto* kv = static_cast<const __half*>(Pack ? p.value : p.key);
+  auto kv_at = [=](int col) {
+    const int r = (!Pack && tp_size > 1) ? col / local_cols : 0;
+    return kv + (int64_t(r) * num_tokens + tok) * local_cols + (col - r * local_cols);
   };
   float dot = 0.0f, hh = 0.0f, kk = 0.0f;
-  const bool vec4 = ((hidden_size & 3) == 0) && ((local_cols & 3) == 0) &&
-                    (((reinterpret_cast<uintptr_t>(h_row) |
-                       reinterpret_cast<uintptr_t>(qw) |
-                       reinterpret_cast<uintptr_t>(kw)) & 15u) == 0u) &&
-                    ((reinterpret_cast<uintptr_t>(gathered_kv_fp16) & 7u) == 0u);
-  if (vec4) {
-    const int32_t h4 = hidden_size >> 2;
-    auto* const h_v4 = reinterpret_cast<float4*>(h_row);
+  const bool vec4 = Pack || (!((hidden_size | local_cols) & 3) && !(uintptr_t(kv) & 7) &&
+      !((uintptr_t(h_row) | uintptr_t(qw) | uintptr_t(kw)) & 15));
+  const int h4 = hidden_size >> 2;
+  auto* const h_v4 = reinterpret_cast<float4*>(h_row);
+  // Match the same d = tid + 256*j accumulation on both sides of the
+  // full-gather vs owner-packet comparison. Stores can remain vectorized.
+#if defined(ONECAT_ATLAS_ENGRAM)
+  const bool scalar_gate = hidden_size == 5120 && local_cols == 6400 && tp_size == 4;
+#else
+  constexpr bool scalar_gate = false;
+#endif
+  if (vec4 && !scalar_gate) {
     const auto* const qw_v4 = reinterpret_cast<const float4*>(qw);
     const auto* const kw_v4 = reinterpret_cast<const float4*>(kw);
     for (int32_t d4 = tid; d4 < h4; d4 += 256) {
@@ -840,24 +830,21 @@ __global__ __launch_bounds__(256, 4) void v41_engram_gate_fp32_kernel(
   const float tot_hh = v41_block_reduce_sum<8>(hh, s_hh);
   const float tot_kk = v41_block_reduce_sum<8>(kk, s_kk);
   const float inv_h = 1.0f / static_cast<float>(hidden_size);
-  const float rstd = rsqrtf(tot_hh * inv_h + eps) * rsqrtf(tot_kk * inv_h + eps);
+  const float rstd = rsqrtf(tot_hh * inv_h + p.eps) * rsqrtf(tot_kk * inv_h + p.eps);
   const float scaled = (tot_dot * rstd) * rsqrtf(static_cast<float>(hidden_size));
   const float gate = v41_sigmoid_f32(copysignf(sqrtf(fmaxf(fabsf(scaled), 1e-6f)), scaled));
-  if (vec4) {
-    const int32_t h4 = hidden_size >> 2;
-    auto* const h_v4 = reinterpret_cast<float4*>(h_row);
-    for (int32_t d4 = tid; d4 < h4; d4 += 256) {
-      const uint2 vv_u2 = __ldg(reinterpret_cast<const uint2*>(kv_at(v_col_base + (d4 << 2))));
-      const auto* const vh2 = reinterpret_cast<const __half2*>(&vv_u2);
-      const float2 v0 = __half22float2(vh2[0]), v1 = __half22float2(vh2[1]);
-      float4 hv = h_v4[d4];
-      h_v4[d4] = make_float4(fmaf(gate, v0.x, hv.x), fmaf(gate, v0.y, hv.y),
-                             fmaf(gate, v1.x, hv.z), fmaf(gate, v1.y, hv.w));
+  if constexpr (Pack) {
+    auto& row = static_cast<EngramPacket*>(p.out_gated)[tok];
+    if (tid < 160) row.v[tid] = __ldg(reinterpret_cast<const uint4*>(kv_at(5120)) + tid);
+    if (!tid) row.gate = make_float4(gate, 0, 0, 0);
+  } else if (vec4) {
+    for (int i = tid; i < h4; i += 256) {
+      const uint2 v = __ldg(reinterpret_cast<const uint2*>(kv_at(4 * hidden_size + 4 * i)));
+      h_v4[i] = engram_add4(h_v4[i], gate, v);
     }
   } else {
-    for (int32_t d = tid; d < hidden_size; d += 256) {
-      h_row[d] = fmaf(gate, __half2float(__ldg(kv_at(v_col_base + d))), h_row[d]);
-    }
+    for (int d = tid; d < hidden_size; d += 256)
+      h_row[d] = fmaf(gate, __half2float(__ldg(kv_at(4 * hidden_size + d))), h_row[d]);
   }
 }
 
@@ -1153,7 +1140,13 @@ OnecatStatus onecat_spec_draft_attn_invrope_fp16(
       draft_smem_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
   }
+  // Preserve Atlas' H16 WMMA rounding in a control build. The upstream
+  // one-CTA-per-head schedule is measured separately on this topology.
+#if defined(ONECAT_ATLAS_DRAFT_H16)
+  if (total_toks <= 10 && num_q_heads == 8)
+#else
   if (total_toks <= 10)
+#endif
     return onecat::mla_detail::launch_dspark_draft_attn_h8_fast(desc, cu_stream);
   if (num_q_heads == 16) {
     v41_dspark_draft_attn_hmma_kernel<16>
@@ -1378,63 +1371,52 @@ OnecatStatus onecat_kv_block_copy_fp16(void* cache_fp16,
                                     "onecat_kv_block_copy_fp16");
 }
 
-OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows,
-                                                 void* out_fp16,
-                                                 int32_t num_rows,
-                                                 int32_t row_bias,
-                                                 OnecatStream stream) {
-  if (num_rows <= 0) {
-    return ONECAT_OK;
-  }
+OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows, void* out_fp16,
+                                                 int32_t num_rows, int32_t row_bias, OnecatStream stream) {
+  if (num_rows <= 0) return ONECAT_OK;
   if (!raw_rows || !out_fp16) {
-    onecat::detail::set_last_error(
-        "onecat_ngram_embed_decode_rows_fp16: invalid args");
+    onecat::detail::set_last_error("onecat_ngram_embed_decode_rows_fp16: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_ngram_embed_decode_rows_fp16");
-  }
-  v41_engram_decode_rows_fp16_kernel<<<static_cast<unsigned int>(num_rows), 256,
-                                       0,
-                                       onecat::detail::unwrap_stream(stream)>>>(
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  if (guard.err != cudaSuccess) return onecat::detail::check_cuda(guard.err, __func__);
+  v41_engram_decode_rows_fp16_kernel<<<num_rows, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
       raw_rows, static_cast<__half*>(out_fp16), num_rows, row_bias);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_ngram_embed_decode_rows_fp16");
+  return onecat::detail::check_cuda(cudaGetLastError(), __func__);
 }
 
-OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc,
-                                          OnecatStream stream) {
-  if (desc == nullptr) {
+OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc, OnecatStream stream) {
+  if (!desc) {
     onecat::detail::set_last_error("onecat_ngram_embed_gate_fp32: null desc");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->num_tokens <= 0) {
-    return ONECAT_OK;
-  }
-  if (!desc->hidden_inout_fp32 || !desc->key || !desc->q_weight_fp32 ||
-      !desc->k_weight_fp32 || desc->hidden_size <= 0 || desc->tp_size <= 0 ||
-      desc->local_cols <= 0) {
-    onecat::detail::set_last_error(
-        "onecat_ngram_embed_gate_fp32: invalid args");
+  const auto& p = *desc;
+  if (p.num_tokens <= 0) return ONECAT_OK;
+  // Null key deliberately fails on older libraries. value is local KV for pack,
+  // rank-major packets for apply. Neither form is a valid full gather.
+  const bool weights = p.q_weight_fp32 && p.k_weight_fp32;
+  const bool full = p.key && weights && p.hidden_size > 0 && p.hidden_size <= INT_MAX / 5 &&
+      p.tp_size > 0 && int64_t(p.tp_size) * p.local_cols >= 5 * p.hidden_size;
+  const bool compact = !p.key && p.value && p.tp_size == 4 && p.hc_count == 4 &&
+      p.hidden_size == 5120 && p.num_tokens <= 1024 && p.eps == 1e-20f &&
+      !((uintptr_t(p.value) | uintptr_t(p.hidden_inout_fp32) | uintptr_t(p.out_gated) |
+         uintptr_t(p.q_weight_fp32) | uintptr_t(p.k_weight_fp32)) & 15);
+  const bool pack = compact && weights && p.out_gated && p.local_cols == 6400 &&
+      p.value != p.out_gated && p.hidden_inout_fp32 != p.out_gated;
+  const bool apply = compact && !p.q_weight_fp32 && !p.k_weight_fp32 && !p.out_gated &&
+      p.value != p.hidden_inout_fp32 && p.local_cols == int(sizeof(EngramPacket) / 2);
+  if (!p.hidden_inout_fp32 || !(full || pack || apply)) {
+    onecat::detail::set_last_error("onecat_ngram_embed_gate_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_ngram_embed_gate_fp32");
-  }
-  const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 4u);
-  v41_engram_gate_fp32_kernel<<<grid, 256, 0,
-                                onecat::detail::unwrap_stream(stream)>>>(
-      desc->hidden_inout_fp32, static_cast<const __half*>(desc->key),
-      desc->q_weight_fp32, desc->k_weight_fp32, desc->num_tokens,
-      desc->hidden_size, desc->tp_size, desc->local_cols, desc->eps);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_ngram_embed_gate_fp32");
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  if (guard.err != cudaSuccess) return onecat::detail::check_cuda(guard.err, __func__);
+  const auto cu = onecat::detail::unwrap_stream(stream);
+  const dim3 grid(p.num_tokens, 4);
+  if (full) v41_engram_gate_fp32_kernel<false><<<grid, 256, 0, cu>>>(p);
+  else if (pack) v41_engram_gate_fp32_kernel<true><<<p.num_tokens, 256, 0, cu>>>(p);
+  else v41_engram_apply<<<grid, 256, 0, cu>>>(p);
+  return onecat::detail::check_cuda(cudaGetLastError(), __func__);
 }
 
 OnecatStatus onecat_tensor_slice_copy_fp16(const OnecatSliceCopyDesc* desc,

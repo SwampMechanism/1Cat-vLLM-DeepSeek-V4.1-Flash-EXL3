@@ -1100,7 +1100,7 @@ impl ContinuousScheduler {
                 let kv_ok = extra_blocks.saturating_add(headroom_blocks) <= free_after_others
                     && (!self.kv_pool.has_hicache() || extra_blocks <= non_evictable_free);
                 if kv_ok && self.ensure_kv_slots(seq_id, start, need_tokens).is_ok() {
-                    let seq = self.running.remove(idx);
+                    let seq = self.remove_running(idx);
                     let target_lane_tokens =
                         self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
                     self.lane.jobs.push(LaneJob {

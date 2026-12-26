@@ -279,6 +279,60 @@ void check_rows(const Ctx& c, const RowShape& s, std::mt19937_64& rng) {
   if (different != 0) ++g_failures;
 }
 
+// Exact oracle independent of GemmEx and Lt: each weight row selects two
+// signed columns spanning different K partitions. Production additionally
+// requires equality to the real M1024 router for all loaded layers.
+void check_fixed_gate(const Ctx& c) {
+  constexpr int m = 256, n = 384, k = 5120, guard = 16;
+  constexpr float sentinel = -8192.0f;
+  std::vector<__half> x(m * k), w(n * k, __float2half_rn(0));
+  auto value = [](int i, int j) { return (i * 31 + j * 13 + i * (j % 17)) % 509 - 254; };
+  auto first = [](int j) { return j * 17 % (k / 2); };
+  auto last = [](int j) { return k - 1 - j * 37 % (k / 2); };
+  for (int i = 0; i < m; ++i)
+    for (int j = 0; j < k; ++j) x[i * k + j] = __float2half_rn(value(i, j));
+  for (int j = 0; j < n; ++j) {
+    w[j * k + first(j)] = __float2half_rn(2);
+    w[j * k + last(j)] = __float2half_rn(-1);
+  }
+  std::vector<float> poison(m * n + 2 * guard, sentinel), expected = poison;
+  for (int i = 0; i < m; ++i)
+    for (int j = 0; j < n; ++j)
+      expected[guard + i * n + j] = 2 * value(i, first(j)) - value(i, last(j));
+  DevBuf dx(c.sess, x.size() * sizeof(__half)), dw(c.sess, w.size() * sizeof(__half));
+  DevBuf dy(c.sess, poison.size() * sizeof(float));
+  upload(c, dx.ptr, x);
+  upload(c, dw.ptr, w);
+  OnecatGemmFp16Desc d{dx.ptr, dw.ptr, nullptr, static_cast<float*>(dy.ptr) + guard,
+                       m, n, k, 1.f, 0.f, true, true};
+  auto call = [&](int split, int check) {
+    return onecat_gemm_fp16_fixed(c.sess, &d, split, check, c.stream);
+  };
+  for (int rows : {m - 1, m + 1, 1024}) {
+    d.m = rows;
+    if (call(1, 1) != ONECAT_ERR_INVALID_ARG) ++g_failures;
+  }
+  d.m = m;
+  if (call(0, 1) != ONECAT_ERR_INVALID_ARG || call(6, 1) != ONECAT_ERR_INVALID_ARG ||
+      call(1, 2) != ONECAT_ERR_INVALID_ARG) ++g_failures;
+  int supported = 0;
+  for (int split = 1; split <= 5; ++split) {
+    upload(c, dy.ptr, poison);
+    const auto status = call(split, 1);
+    if (download<float>(c, dy.ptr, poison.size()) != poison) ++g_failures;
+    if (status == ONECAT_ERR_UNSUPPORTED) continue;
+    MUST_OK(status);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      upload(c, dy.ptr, poison);
+      MUST_OK(call(split, 0));
+      if (download<float>(c, dy.ptr, poison.size()) != expected) ++g_failures;
+    }
+    ++supported;
+  }
+  onecat_clear_error();
+  std::printf("FP32 gate fixed plans: %d/5 available; M256 N384 K5120\n", supported);
+}
+
 }  // namespace
 
 int main() {
@@ -296,7 +350,8 @@ int main() {
     for (const int m : kRows) check_shape(c, s, m, rng);
   }
   for (const RowShape& s : kRowShapes) check_rows(c, s, rng);
-  onecat_session_sync(c.sess);
+  check_fixed_gate(c);
+  MUST_OK(onecat_session_sync(c.sess));
   onecat_session_destroy(c.sess);
   if (g_failures != 0) {
     std::fprintf(stderr, "test_fp16_gemm_accuracy: %d failure(s)\n", g_failures);

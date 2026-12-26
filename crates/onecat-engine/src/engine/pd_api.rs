@@ -61,8 +61,7 @@ pub(super) fn intersect_captured_spec_ks(
     out
 }
 
-/// Boots the multi-node Pipeline-Parallel Stage 0 engine (`pp_size > 1`), attaching optional
-/// cross-cluster PD IB RDMA transport when `plan.scheduler.pd_role` is `Prefill` or `Decode`.
+/// Boots the colocated pipeline-parallel Stage 0 engine (`pp_size > 1`).
 pub(super) fn start_pp_engine(
     config: EngineConfig,
     model_cfg: ModelConfig,
@@ -80,7 +79,6 @@ pub(super) fn start_pp_engine(
             captured_buckets,
             graph_max_kv_len,
             has_vision_tower,
-            pd_transport,
         },
     ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
     plan.reconcile_context(&config, usable_kv_blocks)?;
@@ -123,7 +121,7 @@ pub(super) fn start_pp_engine(
         eos_token_ids.clone(),
         Arc::clone(&tokenizer),
         Arc::clone(&shared),
-        pd_transport,
+        None,
     );
 
     let coord_shared = Arc::clone(&shared);
@@ -205,7 +203,15 @@ pub(super) fn build_pp_scheduler(
         pd_role == PdRole::Decode && has_recurrent_prefix_state,
     );
 
-    if pd_role != PdRole::Decode
+    // The FP16 MLA window is part of the PP wire contract, not a generic
+    // FlashState slot. DSpark reconstructs its own context from the replay tail.
+    if plan.exl3_partition.is_some() {
+        scheduler = scheduler.with_pp_mla_windows(num_prefix_slots);
+        if plan.mtp_steps > 0 {
+            scheduler =
+                scheduler.with_prefix_replay(onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW);
+        }
+    } else if pd_role != PdRole::Decode
         && allow_prefix_reuse
         && has_recurrent_prefix_state
         && num_prefix_slots > 0
@@ -216,6 +222,25 @@ pub(super) fn build_pp_scheduler(
             .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
             .with_sparse_checkpoint_policy(policy);
     }
+    #[cfg(feature = "pp-tail-shadow")]
+    if pd_role == PdRole::Colocated
+        && plan.exl3_partition.as_ref().is_some_and(|p| !p.ep)
+        && plan.kv_codec == onecat_plan::KvCodecKind::Fp16
+        && plan.pp_size == 2
+        && plan.tp_size == 4
+        && plan.dcp_size == 1
+        && plan.block_size == 16
+        && plan.prefill_chunk == 1024
+        && plan.max_context == 262_144
+        && plan.mtp_steps == 5
+        && plan.spec_dynamic
+        && plan.enable_prefix_cache
+        && num_prefix_slots > 0
+    {
+        scheduler.enable_private_observation();
+    }
+    #[cfg(feature = "pp-dspark-tail")]
+    scheduler.configure_draft_tail(plan);
     scheduler.with_scheduler_policy_config(&plan.scheduler)
 }
 

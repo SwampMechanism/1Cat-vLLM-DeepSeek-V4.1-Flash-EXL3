@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Engram row storage, concurrent pread and RAM cache.
 
 use std::collections::HashMap;
@@ -8,33 +7,25 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_plan::model_config::ModelSources;
 use rayon::prelude::*;
 
-use super::engram_peer::EngramRamPool;
 use super::types::DSV41_ENGRAM_ROW_BYTES;
+
+#[path = "engram_1214.rs"]
+pub(super) mod split;
 
 pub(super) const DSV41_ENGRAM_CACHE_BITS: usize = 20;
 pub(super) const DSV41_ENGRAM_CACHE_SIZE: usize = 1 << DSV41_ENGRAM_CACHE_BITS;
+const CACHE_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Locate Engram sidecars shipped with the pack or model (or their `engram/`
 /// subdirectories), with an optional `ONECAT_ENGRAM_DIR` fallback.
-///
-/// `ONECAT_ENGRAM_DISABLE=1` is an explicit refuse-all switch for a stage that must not own
-/// an Engram layer (e.g. PP3 stage 2, layers 28-39): the fallback search below would
-/// otherwise pick up engram files that happen to sit next to the pack or model. A stage
-/// whose layer range does contain an Engram layer fails loudly here instead of reading disk.
 pub(super) fn engram_paths(
     sources: &ModelSources,
     layer: usize,
 ) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    if std::env::var_os("ONECAT_ENGRAM_DISABLE").is_some_and(|v| !v.is_empty() && v != "0") {
-        bail!(
-            "DeepSeek layer {layer} needs the Engram table but ONECAT_ENGRAM_DISABLE is set \
-             (a stage without Engram layers must not load one; check the pipeline layer split)"
-        );
-    }
     let filename = format!("engram-{layer:02}.rows");
     let model = &sources.model_dir;
     let pack = &sources.pack_dir;
@@ -51,36 +42,56 @@ pub(super) fn engram_paths(
         dirs.push(dir);
         dirs.push(sub);
     }
+    // Only the offline adapter's private index opts in. Never infer a revision from the
+    // presence of HF shards, or pair a split hash/projection bundle with legacy rows.
+    // A legacy packed bundle is not evidence of the 1214 revision. It must
+    // not shadow the authenticated view even when present beside the model.
+    let require_1214 = onecat_weights::is_exl3_stage(pack)?;
     let complete = |dir: &Path| {
-        dir.join("engram_hash.safetensors").is_file()
-            && dir.join("engram_small.safetensors").is_file()
+        dir.join(split::INDEX).is_file()
+            || (!require_1214
+                && dir.join(split::HASH).is_file()
+                && dir.join("engram_small.safetensors").is_file())
     };
     let root = dirs
         .iter()
         .find(|p| complete(p.as_path()))
         .with_context(|| {
+            if require_1214 {
+                return format!("EXL3 layer {layer} needs a verified engram1214 view; set ONECAT_ENGRAM_DIR");
+            }
             format!(
-                "DeepSeek layer {layer} requires engram_hash.safetensors and engram_small.safetensors together in {}, {}, or ONECAT_ENGRAM_DIR",
+                "DeepSeek layer {layer} requires packed Engram sidecars or a prepared engram1214 view in {}, {}, or ONECAT_ENGRAM_DIR",
                 model.display(),
                 pack.display()
             )
         })?
         .clone();
+    let index = root.join(split::INDEX);
+    if index.is_file() {
+        let table = split::TABLES
+            .iter()
+            .find(|t| t.layer == layer)
+            .context("unknown 1214 Engram layer")?;
+        ensure!(
+            !root.join("engram_small.safetensors").exists()
+                && !root.join("engram-01.rows").exists()
+                && !root.join("engram-14.rows").exists(),
+            "mixed packed and split Engram bundle: {}",
+            root.display()
+        );
+        let expected = serde_json::to_vec(&split::sidecar_index(&root)?)?;
+        ensure!(
+            index.metadata()?.len() == expected.len() as u64 && std::fs::read(&index)? == expected,
+            "stale or invalid 1214 Engram index {}; revalidate the immutable inputs",
+            index.display()
+        );
+        return Ok((root.join(split::HASH), index, root.join(table.name)));
+    }
     let file = dirs
         .iter()
         .map(|dir| dir.join(&filename))
         .find(|p| p.is_file())
-        .or_else(|| {
-            if super::engram_peer::has_full_peer_for_layer(layer) {
-                let json_name = format!("engram-{layer:02}.json");
-                dirs.iter()
-                    .map(|dir| dir.join(&json_name))
-                    .find(|p| p.is_file())
-                    .map(|p| p.with_extension("rows"))
-            } else {
-                None
-            }
-        })
         .with_context(|| {
             format!(
                 "DeepSeek layer {layer} requires {filename} and its .json metadata in {}, {}, or ONECAT_ENGRAM_DIR",
@@ -95,20 +106,72 @@ pub(super) fn engram_paths(
     ))
 }
 
+pub(super) enum EngramRows {
+    Packed(File),
+    Split(File, split::Table),
+}
+
+impl EngramRows {
+    pub(super) fn read(&self, id: u64, dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Packed(file) => {
+                let off = id
+                    .checked_mul(DSV41_ENGRAM_ROW_BYTES as u64)
+                    .context("Engram row offset overflow")?;
+                file.read_exact_at(dst, off)?;
+            }
+            Self::Split(file, t) => {
+                ensure!(id < t.rows, "Engram row {id} outside layer {}", t.layer);
+                let (codes, scales) = dst.split_at_mut(256);
+                file.read_exact_at(codes, t.codes + id * 256)?;
+                file.read_exact_at(scales, t.scales + id * 8)?;
+                // Hold unqualified exponents and NaNs before they reach the cache/GPU. The
+                // E4M3 decoder would otherwise interpret the two NaN encodings as finite.
+                ensure!(
+                    scales.iter().all(|s| (112..=133).contains(s))
+                        && !codes.iter().any(|b| b & 0x7f == 0x7f),
+                    "1214 Engram layer {} row {id}: invalid code or out-of-range zero-bias scale",
+                    t.layer
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn open_engram_rows(
     path: &Path,
     layer: usize,
     rows: u64,
-) -> Result<(Option<Arc<File>>, i32)> {
+) -> Result<(Arc<EngramRows>, i32)> {
+    if let Some(&t) = split::TABLES
+        .iter()
+        .find(|t| path.file_name().is_some_and(|name| name == t.name))
+    {
+        let file = File::open(path)?;
+        ensure!(
+            t.layer == layer && rows == t.rows,
+            "wrong 1214 Engram table for layer {layer} ({rows} rows)"
+        );
+        split::check_header(&file, t)?;
+        // Original split HF uses zero bias on BOTH the row and WKV sides. In particular,
+        // 133 - scale_max is the packed repacker's fallback, not the split HF bias.
+        return Ok((Arc::new(EngramRows::Split(file, t)), 0));
+    }
     let metadata = path.with_extension("json");
     let raw = std::fs::read(&metadata)
         .with_context(|| format!("missing Engram row metadata {}", metadata.display()))?;
     let meta: serde_json::Value =
         serde_json::from_slice(&raw).with_context(|| format!("invalid {}", metadata.display()))?;
-    if meta["layer"] != layer || meta["row_bytes"] != DSV41_ENGRAM_ROW_BYTES || meta["rows"] != rows
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    if meta["layer"] != layer
+        || meta["row_bytes"] != DSV41_ENGRAM_ROW_BYTES
+        || meta["rows"] != rows
+        || rows.checked_mul(DSV41_ENGRAM_ROW_BYTES as u64) != Some(file.metadata()?.len())
     {
         bail!(
-            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {}",
+            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {} and {}",
+            path.display(),
             metadata.display()
         );
     }
@@ -116,18 +179,7 @@ pub(super) fn open_engram_rows(
         .as_i64()
         .and_then(|n| i32::try_from(n).ok())
         .with_context(|| format!("missing or invalid row_bias in {}", metadata.display()))?;
-    if !path.is_file() && super::engram_peer::has_full_peer_for_layer(layer) {
-        return Ok((None, bias));
-    }
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    if rows.checked_mul(DSV41_ENGRAM_ROW_BYTES as u64) != Some(file.metadata()?.len()) {
-        bail!(
-            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {} and {}",
-            path.display(),
-            metadata.display()
-        );
-    }
-    Ok((Some(Arc::new(file)), bias))
+    Ok((Arc::new(EngramRows::Packed(file)), bias))
 }
 
 // Keep the CPU pool local to the stage. Each batch borrows its own buffers
@@ -148,10 +200,17 @@ impl EngramPreadPool {
         self.0.spawn(job);
     }
 
-    pub(super) fn read_rows(&self, file: &File, row_ids: &[u64], raw: &mut [u8]) -> Result<()> {
-        let read = |(dst, &id): (&mut [u8], &u64)| {
-            file.read_exact_at(dst, id * DSV41_ENGRAM_ROW_BYTES as u64)
-        };
+    pub(super) fn read_rows(
+        &self,
+        file: &EngramRows,
+        row_ids: &[u64],
+        raw: &mut [u8],
+    ) -> Result<()> {
+        ensure!(
+            row_ids.len().checked_mul(DSV41_ENGRAM_ROW_BYTES) == Some(raw.len()),
+            "wrong Engram row buffer size"
+        );
+        let read = |(dst, &id): (&mut [u8], &u64)| file.read(id, dst);
         if row_ids.len() <= 4 {
             raw.chunks_mut(DSV41_ENGRAM_ROW_BYTES)
                 .zip(row_ids)
@@ -167,11 +226,19 @@ impl EngramPreadPool {
     }
 }
 
+#[cfg(feature = "engram-assoc4")]
+#[path = "engram_assoc4.rs"]
+mod assoc4;
+#[cfg(feature = "engram-assoc4")]
+pub(super) use assoc4::EngramRowRamCache;
+
+#[cfg(not(feature = "engram-assoc4"))]
 pub(super) struct EngramRowRamCache {
     keys: Vec<u64>,
     data: Vec<u8>, // [DSV41_ENGRAM_CACHE_SIZE * DSV41_ENGRAM_ROW_BYTES]
 }
 
+#[cfg(not(feature = "engram-assoc4"))]
 impl EngramRowRamCache {
     pub(super) fn new() -> Self {
         Self {
@@ -182,7 +249,7 @@ impl EngramRowRamCache {
 
     #[inline]
     fn slot(row_id: u64) -> usize {
-        (row_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - DSV41_ENGRAM_CACHE_BITS)) as usize
+        (row_id.wrapping_mul(CACHE_MUL) >> (64 - DSV41_ENGRAM_CACHE_BITS)) as usize
     }
 
     #[inline]
@@ -208,8 +275,7 @@ impl EngramRowRamCache {
 pub(super) fn fill_engram_rows_cached(
     pread_pool: &EngramPreadPool,
     ram_cache_mu: &Mutex<EngramRowRamCache>,
-    ram_pool: &EngramRamPool,
-    file: Option<&Arc<File>>,
+    file: &EngramRows,
     row_ids: &[u64],
     dst: &mut [u8],
 ) -> Result<()> {
@@ -222,132 +288,7 @@ pub(super) fn fill_engram_rows_cached(
         return Ok(());
     }
 
-    let local_slab = ram_pool.local_slab.as_deref();
-
-    // Wait-free fast path (100% local RAM slab, zero mutex/HashMap/heap allocs).
-    if ram_pool.is_100pct_local()
-        && let Some(slab) = local_slab
-    {
-        if active_rows >= 2048 {
-            let dst_active = &mut dst[..active_bytes];
-            let all_hit = pread_pool.0.install(|| {
-                dst_active
-                    .par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
-                    .zip(row_ids.par_iter())
-                    .all(|(out, &rid)| {
-                        if let Some(hit) = slab.get_row(rid) {
-                            out.copy_from_slice(hit);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-            });
-            if all_hit {
-                return Ok(());
-            }
-        } else {
-            let mut all_hit = true;
-            for (idx, &rid) in row_ids.iter().enumerate() {
-                if let Some(hit) = slab.get_row(rid) {
-                    let off = idx * DSV41_ENGRAM_ROW_BYTES;
-                    dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
-                } else {
-                    all_hit = false;
-                    break;
-                }
-            }
-            if all_hit {
-                return Ok(());
-            }
-        }
-    }
-
-    // Fast path (steady-state 100% RAM + IB peer): overlap parallel 16-thread local RAM gather
-    // directly into `dst` with 4-stripe parallel IB peer fetch for `rid >= split_row`!
-    // Keep decode/verify batches (`active_rows < 4096`, incl. C=32 M=48 = 1152 rows) on the
-    // 264 MB `ram_cache` path so hot peer rows avoid repeated IB RTT stalls.
-    if active_rows >= 4096
-        && let Some(slab) = local_slab
-        && let Some(peer) = ram_pool.peer.as_deref()
-        && slab.is_fully_loaded()
-        && slab.covers_range(0, peer.split_row)
-    {
-        let split_row = peer.split_row;
-        let dst_active = &mut dst[..active_bytes];
-        let (_, (peer_ids, peer_refs, mut peer_raw, peer_misses)) = pread_pool.0.join(
-            || {
-                dst_active
-                    .par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
-                    .zip(row_ids.par_iter())
-                    .for_each(|(out, &rid)| {
-                        if rid < split_row
-                            && let Some(hit) = slab.get_row(rid)
-                        {
-                            out.copy_from_slice(hit);
-                        }
-                    });
-            },
-            || {
-                let mut peer_map: HashMap<u64, usize> = HashMap::with_capacity(active_rows / 2);
-                let mut peer_ids: Vec<u64> = Vec::with_capacity(active_rows / 2);
-                let mut peer_refs: Vec<(usize, usize)> = Vec::with_capacity(active_rows / 2);
-                for (idx, &rid) in row_ids.iter().enumerate() {
-                    if rid >= split_row {
-                        let u_idx = match peer_map.entry(rid) {
-                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let id = peer_ids.len();
-                                e.insert(id);
-                                peer_ids.push(rid);
-                                id
-                            }
-                        };
-                        peer_refs.push((idx, u_idx));
-                    }
-                }
-                let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-                let peer_misses = if peer_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    peer.fetch_rows(&peer_ids, &mut peer_raw)
-                };
-                (peer_ids, peer_refs, peer_raw, peer_misses)
-            },
-        );
-        if !peer_misses.is_empty() {
-            let local_file = file.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Engram peer missed {} rows with no local .rows backing file",
-                    peer_misses.len()
-                )
-            })?;
-            let mut disk_pos: Vec<(usize, u64)> = peer_misses
-                .into_iter()
-                .map(|p_idx| (p_idx, peer_ids[p_idx]))
-                .collect();
-            disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
-            let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
-            let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-            pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
-            for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
-                let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
-                let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
-                peer_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
-                    .copy_from_slice(&disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
-            }
-        }
-        for &(dst_idx, p_idx) in &peer_refs {
-            let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
-            let dst_off = dst_idx * DSV41_ENGRAM_ROW_BYTES;
-            dst_active[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
-                .copy_from_slice(&peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
-        }
-        return Ok(());
-    }
-
-    // 1. Tier 0 (wait-free local 44 GiB RAM slab) -> Tier 1 (1M direct-mapped gap cache),
-    //    deduplicating remaining unique misses.
+    // 1. Check the RAM cache and deduplicate misses.
     let mut miss_positions: Vec<(usize, u64)> = Vec::new();
     let mut unique_map: HashMap<u64, usize> = HashMap::new();
     let mut unique_ids: Vec<u64> = Vec::new();
@@ -356,12 +297,7 @@ pub(super) fn fill_engram_rows_cached(
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
         for (idx, &rid) in row_ids.iter().enumerate() {
-            if let Some(slab) = local_slab
-                && let Some(hit) = slab.get_row(rid)
-            {
-                let off = idx * DSV41_ENGRAM_ROW_BYTES;
-                dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
-            } else if let Some(hit) = cache.get(rid) {
+            if let Some(hit) = cache.get(rid) {
                 let off = idx * DSV41_ENGRAM_ROW_BYTES;
                 dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
             } else {
@@ -378,74 +314,25 @@ pub(super) fn fill_engram_rows_cached(
         return Ok(());
     }
 
-    // 2. Split unique misses into Tier 2 (remote IB peer RAM slab) and Tier 3 (disk pread).
-    let mut miss_raw = vec![0u8; unique_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-    let mut disk_pos: Vec<(usize, u64)> = Vec::new();
-    let mut peer_pos: Vec<usize> = Vec::new();
-    let mut peer_ids: Vec<u64> = Vec::new();
-
-    if let Some(peer) = ram_pool.peer.as_deref() {
-        for (u_idx, &rid) in unique_ids.iter().enumerate() {
-            if rid >= peer.split_row {
-                peer_pos.push(u_idx);
-                peer_ids.push(rid);
-            } else {
-                disk_pos.push((u_idx, rid));
-            }
-        }
-        if !peer_ids.is_empty() {
-            let mut peer_raw = vec![0u8; peer_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-            let peer_misses = peer.fetch_rows(&peer_ids, &mut peer_raw);
-            let mut miss_iter = peer_misses.iter().copied().peekable();
-            let mut cache = ram_cache_mu
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
-            for (p_idx, &u_idx) in peer_pos.iter().enumerate() {
-                if miss_iter.peek().copied() == Some(p_idx) {
-                    miss_iter.next();
-                    disk_pos.push((u_idx, peer_ids[p_idx]));
-                } else {
-                    let src_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
-                    let row_bytes = &peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
-                    cache.put(peer_ids[p_idx], row_bytes);
-                    let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-                    miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
-                }
-            }
-        }
-    } else {
-        disk_pos.reserve(unique_ids.len());
-        for (u_idx, &rid) in unique_ids.iter().enumerate() {
-            disk_pos.push((u_idx, rid));
-        }
+    // 2. Sort unique missing row_ids ascending for optimal OS page-cache / NFS read-ahead.
+    unique_ids.sort_unstable();
+    for (pos, &rid) in unique_ids.iter().enumerate() {
+        unique_map.insert(rid, pos);
     }
 
-    // 3. Tier 3: Sort remaining disk misses ascending for optimal OS/SSD read-ahead, then
-    //    populate Tier 1 RAM cache ONLY with disk-read rows (reserving it for the ~6% gap!).
-    if !disk_pos.is_empty() {
-        let local_file = file.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Engram peer missed {} rows with no local .rows backing file",
-                disk_pos.len()
-            )
-        })?;
-        disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
-        let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
-        let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-        pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
+    let mut miss_raw = vec![0u8; unique_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+    pread_pool.read_rows(file, &unique_ids, &mut miss_raw)?;
+
+    // 3. Populate RAM cache and scatter into destination buffer.
+    {
         let mut cache = ram_cache_mu
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;
-        for (d_idx, &(u_idx, rid)) in disk_pos.iter().enumerate() {
-            let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
-            let row_bytes = &disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES];
-            cache.put(rid, row_bytes);
-            let dst_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
-            miss_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(row_bytes);
+        for (u_idx, &rid) in unique_ids.iter().enumerate() {
+            let src_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
+            cache.put(rid, &miss_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
         }
     }
-
-    // 4. Scatter resolved rows into destination buffer.
     for &(dst_idx, rid) in &miss_positions {
         let u_idx = unique_map[&rid];
         let src_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
@@ -454,4 +341,48 @@ pub(super) fn fill_engram_rows_cached(
             .copy_from_slice(&miss_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_pread_preserves_codes_scales_order_and_rejects_unknowns() -> Result<()> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("onecat-split-{}", std::process::id()));
+        let mut f = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(path)?;
+        let table = split::Table {
+            rows: 6,
+            codes: 16,
+            scales: 16 + 6 * 256,
+            ..split::TABLES[0]
+        };
+        f.write_all(&[0; 16])?;
+        for code in [0x80, 0x01, 0xfe, 0x7f, 0xff, 0] {
+            f.write_all(&[code; 256])?;
+        }
+        for scale in [112, 128, 133, 122, 120, 134] {
+            f.write_all(&[scale; 8])?;
+        }
+        let rows = EngramRows::Split(f, table);
+        let pool = EngramPreadPool::new(2)?;
+        let mut dst = [0; 5 * 264];
+        pool.read_rows(&rows, &[2, 0, 1, 2, 1], &mut dst)?;
+        let expected = [(0xfe, 133), (0x80, 112), (1, 128), (0xfe, 133), (1, 128)];
+        for (row, (code, scale)) in dst.chunks_exact(264).zip(expected) {
+            assert_eq!(row[..256], [code; 256]);
+            assert_eq!(row[256..], [scale; 8]);
+        }
+        for id in [3, 4, 5, 6, u64::MAX] {
+            assert!(pool.read_rows(&rows, &[id], &mut dst[..264]).is_err());
+        }
+        assert!(pool.read_rows(&rows, &[0], &mut dst[..263]).is_err());
+        Ok(())
+    }
 }

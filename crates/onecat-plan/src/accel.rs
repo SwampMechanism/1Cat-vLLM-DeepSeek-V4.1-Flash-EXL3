@@ -91,6 +91,10 @@ pub enum MoeAccelPolicy {
     SkinnyFp8Qpn8Hcx,
     SkinnyNvfp4Qpn2Hcx,
     Mxfp4QpnOverlap,
+    #[serde(rename = "exl3_mul1_v1")]
+    Exl3Mul1,
+    #[serde(rename = "exl3_mul1_v1_warp")]
+    Exl3Mul1Warp,
     MoeWna16Hmma,
     MoeGgufDp4a,
     FusedFp8,
@@ -104,6 +108,8 @@ impl MoeAccelPolicy {
             Self::SkinnyFp8Qpn8Hcx => "skinny_fp8_qpn8_hcx",
             Self::SkinnyNvfp4Qpn2Hcx => "skinny_nvfp4_qpn2_hcx",
             Self::Mxfp4QpnOverlap => "mxfp4_qpn_overlap",
+            Self::Exl3Mul1 => "exl3_mul1_v1",
+            Self::Exl3Mul1Warp => "exl3_mul1_v1_warp",
             Self::MoeWna16Hmma => "moe_wna16_hmma",
             Self::MoeGgufDp4a => "moe_gguf_dp4a",
             Self::FusedFp8 => "fused_fp8",
@@ -311,10 +317,9 @@ impl AccelerationRegistry {
         let first = selected_hw.first().copied().and_then(cc);
         let is_native = matches!(first, Some(ArchBackend::Sm70 | ArchBackend::Sm86))
             && selected_hw.iter().all(|h| cc(h) == first);
-        let arch = if first == Some(ArchBackend::Sm86) {
-            "SM86"
-        } else {
-            "SM70"
+        let arch = match first {
+            Some(ArchBackend::Sm86) => "SM86",
+            _ => "SM70",
         };
         let is_sm70_hcx = is_native && first == Some(ArchBackend::Sm70);
 
@@ -400,6 +405,9 @@ fn resolve_gemm(
             GemmAccelPolicy::Fp8Qpn8,
             format!("{a} FP8 block-128 QPN8 decode GEMM + cuBLASLt FP16 prefill"),
         ),
+        QuantScheme::Exl3Mul1 => {
+            AccelDecision::active(GemmAccelPolicy::Fp8Qpn8, "FP8 block-32 MLA/shared")
+        }
         QuantScheme::Mxfp4 => AccelDecision::active(
             GemmAccelPolicy::Fp8Qpn8,
             format!(
@@ -453,11 +461,8 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
             "non-SM70 GPU; SM70 fused MoE fast paths disabled",
         );
     }
-    let (e, k, a) = (
-        model_cfg.num_experts,
-        model_cfg.num_experts_per_tok,
-        ctx.arch,
-    );
+    let (e, k) = (model_cfg.num_experts, model_cfg.num_experts_per_tok);
+    let a = ctx.arch;
     match (model_cfg.family, model_cfg.quant_scheme) {
         (ModelFamily::Qwen4Moe, QuantScheme::Fp8Block) if ctx.is_tp4_nvlink && ctx.is_sm70_hcx => {
             AccelDecision::active(
@@ -477,6 +482,18 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
             MoeAccelPolicy::FusedNvfp4,
             format!("{a} fused NVFP4 QPN2/VEC4 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
         ),
+        #[cfg(feature = "experimental-exl3-warp-read")]
+        (ModelFamily::DeepseekV41, QuantScheme::Exl3Mul1)
+            if ctx.is_tp4_nvlink && ctx.is_sm70_hcx =>
+        {
+            AccelDecision::active(
+                MoeAccelPolicy::Exl3Mul1Warp,
+                "experimental SM70 K2/K3/K4 warp reads; scalar K2.5/K5",
+            )
+        }
+        (_, QuantScheme::Exl3Mul1) => {
+            AccelDecision::active(MoeAccelPolicy::Exl3Mul1, "EXL3 MUL1 routed experts")
+        }
         (_, QuantScheme::Mxfp4) => AccelDecision::active(
             MoeAccelPolicy::Mxfp4QpnOverlap,
             format!("{a} MXFP4 UE8M0 QPN MoE ({e}E top-{k}) + overlapped FP8 shared expert"),
@@ -508,14 +525,6 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
     }
 }
 
-fn spec_draft_label(spec_policy: SpecAccelPolicy) -> &'static str {
-    match spec_policy {
-        SpecAccelPolicy::DFlash2Parallel => "DFlash2",
-        SpecAccelPolicy::MtpAutoregressive => "MTP",
-        _ => "speculative",
-    }
-}
-
 fn resolve_lm_head(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
@@ -530,11 +539,14 @@ fn resolve_lm_head(
             "non-SM70 GPU; using standard FP16 LM head",
         );
     }
-    let draft_label = spec_draft_label(spec_policy);
+    let (draft_label, verify_draft) = match spec_policy {
+        SpecAccelPolicy::DFlash2Parallel => ("DFlash2", spec_active),
+        SpecAccelPolicy::MtpAutoregressive => ("MTP", spec_active),
+        _ => ("speculative", false),
+    };
     match model_cfg.family {
         ModelFamily::Qwen35Dense if !ctx.is_llama_qwen => {
-            // A DFlash2 pack with the candidate selector drafts through the full-vocabulary Top-K
-            // and the selector (`SpecCandidateSelector::select_greedy`), not the hot-vocabulary head.
+            // CandidateSelector drafts through full-vocabulary Top-K, not the hot head.
             let selector_draft =
                 has_dflash2_selector && spec_policy == SpecAccelPolicy::DFlash2Parallel;
             let draft_desc = if selector_draft {
@@ -542,14 +554,7 @@ fn resolve_lm_head(
             } else {
                 format!("HotVocab NVFP4 QPN2 {draft_label} draft")
             };
-            if ctx.vocab_owned
-                && spec_active
-                && matches!(
-                    spec_policy,
-                    SpecAccelPolicy::MtpAutoregressive | SpecAccelPolicy::DFlash2Parallel
-                )
-                && model_cfg.hidden_size.is_multiple_of(512)
-            {
+            if ctx.vocab_owned && verify_draft && model_cfg.hidden_size.is_multiple_of(512) {
                 AccelDecision::active(
                     LmHeadAccelPolicy::BoundedW8A8,
                     format!("lossless W8A8 __dp4a bounded Target Verify + {draft_desc}"),
@@ -580,11 +585,7 @@ fn resolve_lm_head(
         }
         ModelFamily::Qwen4Moe => {
             if ctx.vocab_owned
-                && spec_active
-                && matches!(
-                    spec_policy,
-                    SpecAccelPolicy::DFlash2Parallel | SpecAccelPolicy::MtpAutoregressive
-                )
+                && verify_draft
                 && model_cfg.hidden_size > 0
                 && model_cfg.hidden_size.is_multiple_of(128)
                 && model_cfg.vocab_size.is_multiple_of(32)

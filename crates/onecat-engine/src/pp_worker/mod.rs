@@ -1,31 +1,55 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Multi-Node Pipeline-Parallel (PP4 x TP4) Stage Coordinator & Worker.
 //
 // Coordinates TCP per-link ncclUniqueId rendezvous + full-duplex non-blocking step dispatch +
 // double-buffered `[2]` rank-0 IB NCCL P2P activation handoff + local NVLink P2P TP4 broadcast
 // across 4 cluster nodes over 56G FDR IB.
 
+#[cfg(feature = "pp-adaptive-b1")]
+mod adaptive_b1;
 mod adaptive_verify;
-mod block_table_sync;
+mod admission;
+#[cfg(feature = "pp-c1-timing")]
+mod c1_timing;
 mod coordinator;
+mod decode_b1;
 mod dspark;
-mod frame_maintenance;
+mod dspark_launch;
+#[cfg(feature = "engram-early-anchor")]
+mod early_anchor;
+#[cfg(feature = "pp-greedy-next")]
+mod greedy_next;
+#[cfg(feature = "pp-sparse-q")]
+mod group_draft;
 mod ib_ring;
-pub(crate) mod pd_ctrl;
-mod pd_xfer;
+mod paired_rows;
+#[cfg(feature = "pp-c4-target")]
+mod paired_tail;
+pub mod pd_ctrl;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
-mod prefill_pipe;
+#[cfg(feature = "pp-proposal-shadow")]
+mod proposal_shadow;
+#[cfg(feature = "pp-proposal-shadow")]
+mod proposal_stats;
+mod q_layout;
+#[cfg(feature = "pp-q-profile")]
+mod q_profile;
 mod radix_sync;
-mod stage_cmd_bus;
+#[cfg(feature = "pp-sparse-q")]
+mod sparse_q;
 mod stage_sparse_state;
 mod stage_step;
 mod stage_step_pack;
 mod stage_step_spec;
 mod stage_worker;
 mod stage_worker_init;
+mod step_gate;
+mod stream_prefill;
+#[cfg(feature = "pp-tail-shadow")]
+mod tail_receipt;
+mod verify_contract;
 mod wire;
 mod wire_codec;
 mod wire_ext;
@@ -36,23 +60,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
 use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use tracing::{error, info, warn};
+use onecat_plan::{EngineConfig, ModelConfig};
+use tracing::{error, info};
 
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
-pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
+pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta};
 
-use crate::engine::teardown_watchdog::TeardownWatchdog;
-
-use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
-    TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
+    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY,
+    TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
 };
 
 // ============================================================================
@@ -61,13 +81,12 @@ use self::wire::{
 
 /// Entrypoint for non-zero PP stage worker nodes (`--pp > 1 --pp-stage <1..PP-1> --pp-master <ip:port>`).
 pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
-    run_pp_worker_with_scheduler_config(config, onecat_plan::SchedulerPolicyConfig::default())
+    run_pp_worker_with_scheduler_config(config, Default::default())
 }
 
-/// Entrypoint for non-zero PP stage worker nodes with explicit [`onecat_plan::SchedulerPolicyConfig`].
 pub fn run_pp_worker_with_scheduler_config(
     config: EngineConfig,
-    scheduler_policy: onecat_plan::SchedulerPolicyConfig,
+    policy: onecat_plan::SchedulerPolicyConfig,
 ) -> Result<()> {
     let t_total = Instant::now();
     let t_boot = Instant::now();
@@ -87,32 +106,27 @@ pub fn run_pp_worker_with_scheduler_config(
     let abi = verify_abi_version()?;
     let hw_infos = probe_all_devices()?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
-        &config,
-        &hw_infos,
-        &model_cfg,
-        model_cfg.dcp_enabled,
-        scheduler_policy,
-    )?;
+    let plan =
+        crate::resolve_execution_plan_with_scheduler(&config, &hw_infos, &model_cfg, policy)?;
     plan.print_manifest();
-    let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
     info!(
         abi_version = abi,
         pp_stage = config.pp_stage,
         pp_size = config.pp_size,
         master = %master_str,
-        pm_qos_c0 = _dma_latency_guard.is_active(),
         "booting multi-node PP worker"
     );
 
+    let contract = admission::Admission::local(&config, &model_cfg, &plan)?;
     let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
     let _ = master.set_nodelay(true);
 
-    let mut hello = WireWriter::with_capacity(12);
+    let mut hello = WireWriter::with_capacity(192);
     hello.u32(config.pp_stage as u32);
     hello.u32(config.tp_size as u32);
     hello.u32(config.pp_size as u32);
-    write_frame(&mut master, TAG_HELLO, &hello.buf)?;
+    contract.append(&mut hello);
+    write_frame(&mut master, contract.tag(), &hello.buf)?;
 
     let num_links = config.pp_size - 1;
     let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
@@ -133,24 +147,6 @@ pub fn run_pp_worker_with_scheduler_config(
     if ctag != TAG_CLUSTER_READY {
         bail!("expected TAG_CLUSTER_READY from master, got tag {ctag}");
     }
-    let _ = set_tcp_busy_poll(&master, 500);
-
-    let pd_ctrl_handle = if plan.scheduler.pd_role.is_disaggregated() {
-        let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {
-            anyhow::anyhow!(
-                "PP stage {} missing PdStageXferPool in {:?} mode",
-                config.pp_stage,
-                plan.scheduler.pd_role
-            )
-        })?;
-        Some(pd_ctrl::spawn_stage_pd_ctrl_worker(
-            config.pp_stage,
-            master_str,
-            xfer_pool,
-        )?)
-    } else {
-        None
-    };
 
     let pp_stage = config.pp_stage;
     let is_last_stage = pp_stage + 1 == config.pp_size;
@@ -182,7 +178,8 @@ pub fn run_pp_worker_with_scheduler_config(
     } else {
         None
     };
-    let master_wake = master.try_clone().ok();
+    // A flag alone cannot wake the TCP reader blocked on the next frame.
+    let failure_socket = master.try_clone().context("cloning PP failure socket")?;
     let (pending_tx, pending_rx) = std_mpsc::channel::<u32>();
     let worker_failed = Arc::new(AtomicBool::new(false));
     let failed_c = Arc::clone(&worker_failed);
@@ -190,11 +187,19 @@ pub fn run_pp_worker_with_scheduler_config(
         .name(format!("onecat-pp{pp_stage}-reply"))
         .spawn(move || {
             while let Ok(mb_id) = pending_rx.recv() {
-                match collector.collect_next() {
+                // One writer for hints, replies and errors. Hints do not complete a rank.
+                match collector.collect_with(
+                    #[cfg(feature = "engram-early-anchor")]
+                    |h| {
+                        let sock = master_tx.as_mut().context("anchor from non-final stage")?;
+                        write_frame(sock, early_anchor::HINT, &h.encode()).inspect_err(|_| {
+                            let _ = sock.shutdown(std::net::Shutdown::Both);
+                        })
+                    },
+                ) {
                     Ok(reply) => {
                         if let Some(ref mut sock) = master_tx
-                            && let Err(e) =
-                                write_frame(sock, TAG_TOKENS, &reply.encode_tagged(mb_id))
+                            && let Err(e) = paired_rows::write_reply(sock, mb_id, reply)
                         {
                             error!(
                                 pp_stage,
@@ -204,9 +209,6 @@ pub fn run_pp_worker_with_scheduler_config(
                             failed_c.store(true, Ordering::Release);
                             if let Some(ref shared) = reply_shared {
                                 shared.abort(&e.to_string());
-                            }
-                            if let Some(ref wake) = master_wake {
-                                let _ = wake.shutdown(std::net::Shutdown::Both);
                             }
                             break;
                         }
@@ -225,20 +227,18 @@ pub fn run_pp_worker_with_scheduler_config(
                             w.buf.extend_from_slice(msg.as_bytes());
                             let _ = write_frame(sock, TAG_TOKENS, &w.buf);
                         }
-                        if let Some(ref wake) = master_wake {
-                            let _ = wake.shutdown(std::net::Shutdown::Both);
-                        }
                         break;
                     }
                 }
+            }
+            if failed_c.load(Ordering::Acquire) {
+                let _ = failure_socket.shutdown(std::net::Shutdown::Both);
             }
         })
         .with_context(|| format!("failed spawning PP stage {pp_stage} reply collector thread"))?;
 
     let mut reader_aborted = false;
     let mut loop_err: Option<anyhow::Error> = None;
-    let mut bt_rx_sync = SlotBlockTableSync::default();
-    let block_size = plan.block_size.max(1);
     loop {
         if worker_failed.load(Ordering::Acquire) {
             break;
@@ -246,28 +246,46 @@ pub fn run_pp_worker_with_scheduler_config(
         let (tag, payload) = match read_frame(&mut master) {
             Ok(f) => f,
             Err(e) => {
-                warn!(pp_stage, error = %e, "PP master connection closed; exiting");
+                // The only graceful exit after readiness is TAG_SHUTDOWN.
                 reader_aborted = true;
+                loop_err = Some(e.context("PP master connection lost before shutdown"));
                 break;
             }
+        };
+        #[cfg(feature = "engram-early-anchor")]
+        let (tag, early) = if tag == early_anchor::REQUEST
+            && plan.exl3_partition.is_some()
+            && plan.mtp_steps > 0
+            && is_last_stage
+            && model_cfg.vocab_size == early_anchor::VOCAB as usize
+        {
+            (TAG_STEP, true)
+        } else {
+            (tag, false)
         };
         match tag {
             TAG_SHUTDOWN => {
                 info!(pp_stage, "received TAG_SHUTDOWN from PP master");
                 break;
             }
-            TAG_STEP => match PpWireFrame::decode_with_bt_deltas(&payload).and_then(
-                |(mut decoded, bt_deltas)| {
-                    bt_rx_sync.apply_or_record(&mut decoded.step.input, &bt_deltas, block_size)?;
-                    Ok(decoded)
-                },
-            ) {
+            TAG_STEP => match PpWireFrame::decode(&payload) {
                 Ok(decoded) => {
                     let frame = Arc::new(decoded);
-                    match pool.submit_local_step(frame) {
+                    #[cfg(feature = "engram-early-anchor")]
+                    if early && !early_anchor::eligible(&frame) {
+                        reader_aborted = true;
+                        loop_err = Some(anyhow::anyhow!("invalid early anchor request"));
+                        break;
+                    }
+                    match pool.submit_with(
+                        frame,
+                        #[cfg(feature = "engram-early-anchor")]
+                        early,
+                    ) {
                         Ok(mb_id) => {
                             if pending_tx.send(mb_id).is_err() {
                                 reader_aborted = true;
+                                loop_err = Some(anyhow::anyhow!("PP reply collector disconnected"));
                                 break;
                             }
                         }
@@ -295,25 +313,23 @@ pub fn run_pp_worker_with_scheduler_config(
         }
     }
 
+    // Bound a stuck peer send or reply collector on both disconnect and clean stop.
     let abnormal_exit =
         reader_aborted || loop_err.is_some() || worker_failed.load(Ordering::Acquire);
-    // Bound teardown on BOTH abnormal exit (5s) and TAG_SHUTDOWN (10s) so an in-flight
-    // peer IB send (`ncclSend` -> dead downstream stage) can never hang `pool.shutdown()`.
-    let _stays_armed = TeardownWatchdog::for_exit(pp_stage, abnormal_exit);
+    let watchdog =
+        crate::engine::teardown_watchdog::TeardownWatchdog::for_exit(pp_stage, abnormal_exit);
     if reader_aborted {
         pool.abort_ib_recv("PP worker reader stopped");
     }
     drop(pending_tx);
-    let _ = reply_handle.join();
-    if let Some(h) = pd_ctrl_handle {
-        let _ = h.join();
-    }
+    let reply = reply_handle.join();
     pool.shutdown();
+    watchdog.disarm();
     if let Some(e) = loop_err {
         return Err(e);
     }
-    if worker_failed.load(Ordering::Acquire) {
-        bail!("PP stage {pp_stage} worker exited after step execution error");
+    if reply.is_err() || worker_failed.load(Ordering::Acquire) {
+        bail!("PP stage {pp_stage} reply worker failed");
     }
     Ok(())
 }

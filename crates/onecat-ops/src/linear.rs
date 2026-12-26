@@ -47,6 +47,59 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
     Ok(())
 }
 
+/// Fixed Lt algorithm 21, tile 64x64, FP32 output and partial sums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Fp16SplitK {
+    One = 1,
+    Two = 2,
+    Three = 3,
+    Four = 4,
+    Five = 5,
+}
+
+/// Synchronous admission only. An old backend or unsupported configuration
+/// is a miss here, never on the execution path. No GPU work is submitted.
+pub fn supports_gemm_fp16_fixed(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    split: Fp16SplitK,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let status = unsafe { ffi::onecat_gemm_fp16_fixed(sess.raw(), desc, split as i32, 1, stream) };
+    if status == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
+}
+
+/// Submit one previously admitted 256x384x5120 FP16 -> FP32 projection.
+/// Session compute stream only, same buffer lifetime as [`gemm_fp16`].
+/// Never retry a failed submission, even on ERR_UNSUPPORTED.
+#[inline]
+pub fn gemm_fp16_fixed(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    split: Fp16SplitK,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_fixed(sess.raw(), desc, split as i32, 0, stream) })?;
+    Ok(())
+}
+
+/// Startup qualification only: surface asynchronous failures before TopK.
+/// Never synchronize the live collective or a graph capture.
+pub fn gemm_fp16_fixed_sync(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    split: Fp16SplitK,
+    stream: OnecatStream,
+) -> Result<()> {
+    gemm_fp16_fixed(sess, desc, split, stream)?;
+    crate::mem::stream_sync(stream)
+}
+
 /// Has cuBLAS load the code that [`gemm_fp16`] needs, which it otherwise does in the middle of a pass:
 /// there a rank that loads and one that spins in an exchange would wait for each other. For every rank,
 /// before the first exchange.
@@ -64,6 +117,28 @@ pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStre
 #[inline]
 pub fn gemm_fp8(sess: &Session, desc: &OnecatGemmFp8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Eager, bias-free QPN8 (32×32 blocks) for M=1024 and (N,K)=(8192,1280) or (5120,2048).
+/// Use an explicit stream on the session device outside CUDA graph capture. All five device
+/// buffers must be non-null, disjoint and 16-byte aligned.
+/// `desc.workspace` is the caller's dedicated FP16 `[K,N]` page of exactly `2*N*K` bytes.
+/// `reuse=false` fills it and runs GEMM; `true` only reads it for GEMM. Codes and scales
+/// must still be supplied. There is no fallback or internal page lookup.
+///
+/// The owner must match the device, shape and weight/scale generation to a successful fill,
+/// order reads after it (same stream or event), and serialize BLAS work on the session.
+/// Success means queued, not complete. Keep buffers live and the page immutable until all
+/// readers finish. On error invalidate the page; already queued work can still be in flight.
+#[inline]
+pub fn gemm_fp8_cached(
+    sess: &Session,
+    desc: &OnecatGemmFp8Desc,
+    reuse: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp8_cached(sess.raw(), desc, i32::from(reuse), stream) })?;
     Ok(())
 }
 
@@ -294,6 +369,49 @@ pub fn dense_fp8_qpn8_qkv_chain_tp8_m8(
             args.block_k,
             args.norm_eps,
             stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// TP4 only. Publish P1 on `stream` before running the local projection on
+/// `side`. Keep the private workspace live until joining that stream.
+#[inline]
+pub fn dense_fp8_qpn8_qkv_chain_sharded_fork(
+    sess: &Session,
+    comm: &Comm,
+    args: &DenseFp8Qpn8QkvChainArgs,
+    stream: OnecatStream,
+    ready: &onecat_sys::Event,
+    side: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_fp8_qpn8_qkv_chain_sharded_fork(
+            sess.raw(),
+            comm.raw(),
+            args.x_fp16.as_ptr(),
+            args.wqa_codes.as_ptr(),
+            args.wqa_scales.as_typed_ptr::<f32>(),
+            args.wkv_codes.as_ptr(),
+            args.wkv_scales.as_typed_ptr::<f32>(),
+            args.q_norm_w_fp16.as_ptr(),
+            args.wqb_codes.as_ptr(),
+            args.wqb_scales.as_typed_ptr::<f32>(),
+            args.idx_codes.as_ptr(),
+            args.idx_scales.as_typed_ptr::<f32>(),
+            args.q_lat_fp16.as_mut_ptr(),
+            args.kv_lat_fp16.as_mut_ptr(),
+            args.q_out_fp16.as_mut_ptr(),
+            args.idx_out_fp16.as_mut_ptr(),
+            args.ws_part_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_bytes,
+            args.m,
+            args.block_n,
+            args.block_k,
+            args.norm_eps,
+            stream,
+            ready.raw(),
+            side,
         )
     })?;
     Ok(())

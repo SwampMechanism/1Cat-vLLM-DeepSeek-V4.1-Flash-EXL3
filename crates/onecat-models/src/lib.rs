@@ -10,6 +10,8 @@ mod linear_weight;
 pub mod llama_qwen;
 pub mod mistral5;
 pub mod muse_glimmer;
+#[path = "deepseek_v41/pp_timing.rs"]
+pub mod pp_timing;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;

@@ -292,6 +292,7 @@ fn render_deepseek_chat(
     messages: &[TemplateMessage],
     opts: &RenderOptions<'_>,
     tags: DsmlRenderTags,
+    mut record: impl FnMut(std::ops::Range<usize>),
 ) -> (String, Vec<usize>) {
     let plan = plan_positional_tool_alignment(messages);
     let (thinking, budget, drop_thinking) = resolve_deepseek_thinking(opts);
@@ -353,10 +354,16 @@ fn render_deepseek_chat(
     }
 
     let mut out = String::with_capacity(256 + messages.len() * 64);
-    out.push_str("<｜begin▁of▁sentence｜>");
+    // Only structural controls, never examples in the tool preamble, arguments or results.
+    let mut control = |out: &mut String, word: &str| {
+        let start = out.len();
+        out.push_str(word);
+        record(start..out.len());
+    };
+    control(&mut out, "<｜begin▁of▁sentence｜>");
 
     if has_system_header {
-        out.push_str("<｜System｜>");
+        control(&mut out, "<｜System｜>");
         if thinking && tags.use_v41_tool_result {
             let _ = write!(
                 out,
@@ -389,23 +396,23 @@ fn render_deepseek_chat(
 
         match turn {
             MergedTurn::System(content) => {
-                out.push_str("<｜System｜>");
+                control(&mut out, "<｜System｜>");
                 out.push_str(content);
                 if (is_last && opts.add_generation_prompt) || next_is_asst || next_is_reminder {
                     let open_think =
                         thinking && (!effective_drop || last_user_turn.is_none_or(|lu| ti >= lu));
-                    out.push_str("<｜Assistant｜>");
-                    out.push_str(if open_think { "<think>" } else { "</think>" });
+                    control(&mut out, "<｜Assistant｜>");
+                    control(&mut out, if open_think { "<think>" } else { "</think>" });
                     opened_think_for_next_asst = open_think;
                     emitted_asst_header_for_next = true;
                 }
             }
             MergedTurn::LatestReminder(content) => {
-                out.push_str("<｜latest_reminder｜>");
+                control(&mut out, "<｜latest_reminder｜>");
                 out.push_str(content);
             }
             MergedTurn::User { blocks, .. } => {
-                out.push_str("<｜User｜>");
+                control(&mut out, "<｜User｜>");
                 if tags.use_v41_tool_result {
                     for (bi, blk) in blocks.iter().enumerate() {
                         if bi > 0 {
@@ -445,8 +452,8 @@ fn render_deepseek_chat(
                 if (is_last && opts.add_generation_prompt) || next_is_asst || next_is_reminder {
                     let open_think =
                         thinking && (!effective_drop || last_user_turn.is_none_or(|lu| ti >= lu));
-                    out.push_str("<｜Assistant｜>");
-                    out.push_str(if open_think { "<think>" } else { "</think>" });
+                    control(&mut out, "<｜Assistant｜>");
+                    control(&mut out, if open_think { "<think>" } else { "</think>" });
                     opened_think_for_next_asst = open_think;
                     emitted_asst_header_for_next = true;
                 }
@@ -455,21 +462,21 @@ fn render_deepseek_chat(
                 if !emitted_asst_header_for_next {
                     let open_think =
                         thinking && (!effective_drop || last_user_turn.is_none_or(|lu| ti > lu));
-                    out.push_str("<｜Assistant｜>");
-                    out.push_str(if open_think { "<think>" } else { "</think>" });
+                    control(&mut out, "<｜Assistant｜>");
+                    control(&mut out, if open_think { "<think>" } else { "</think>" });
                     opened_think_for_next_asst = open_think;
                 }
                 if opened_think_for_next_asst {
                     if let Some(ref r) = m.reasoning_content {
                         out.push_str(r);
                     }
-                    out.push_str("</think>");
+                    control(&mut out, "</think>");
                 }
                 out.push_str(&m.content);
                 if let Some(ref calls) = m.tool_calls {
                     push_dsml_tool_calls(&mut out, calls, tags);
                 }
-                out.push_str("<｜end▁of▁sentence｜>");
+                control(&mut out, "<｜end▁of▁sentence｜>");
                 opened_think_for_next_asst = false;
                 emitted_asst_header_for_next = false;
             }
@@ -479,8 +486,8 @@ fn render_deepseek_chat(
     let only_empty_or_sys = turns.is_empty() || (turns.len() == 1 && leading_sys);
     drop(turns);
     if opts.add_generation_prompt && only_empty_or_sys {
-        out.push_str("<｜Assistant｜>");
-        out.push_str(if thinking { "<think>" } else { "</think>" });
+        control(&mut out, "<｜Assistant｜>");
+        control(&mut out, if thinking { "<think>" } else { "</think>" });
     }
     (out, plan.order)
 }
@@ -493,8 +500,9 @@ fn render_deepseek_chat(
 pub(crate) fn render_deepseek_v41_chat(
     messages: &[TemplateMessage],
     opts: &RenderOptions<'_>,
+    record: impl FnMut(std::ops::Range<usize>),
 ) -> (String, Vec<usize>) {
-    render_deepseek_chat(messages, opts, V41_RENDER_TAGS)
+    render_deepseek_chat(messages, opts, V41_RENDER_TAGS, record)
 }
 
 /// DeepSeek-V3.2 / V4 DSML prompt renderer:
@@ -504,5 +512,5 @@ pub(crate) fn render_deepseek_v32_chat(
     messages: &[TemplateMessage],
     opts: &RenderOptions<'_>,
 ) -> (String, Vec<usize>) {
-    render_deepseek_chat(messages, opts, V32_RENDER_TAGS)
+    render_deepseek_chat(messages, opts, V32_RENDER_TAGS, |_| {})
 }

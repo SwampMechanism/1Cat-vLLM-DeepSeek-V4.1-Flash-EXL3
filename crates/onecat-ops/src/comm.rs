@@ -195,6 +195,20 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// Rank-zero weight replication. All ranks must join, even with no shared bytes.
+/// This coordinated startup operation must not be called inside a graph.
+pub fn broadcast_weights(
+    comm: &Comm,
+    buf: DeviceMutPtr,
+    nbytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_broadcast_weights(comm.raw(), buf.as_mut_ptr(), nbytes, stream)
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,

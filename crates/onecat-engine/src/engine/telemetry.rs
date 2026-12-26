@@ -116,8 +116,9 @@ impl ResidentKvSummary {
             graph_padding_blocks_excluded: 1,
             effective_max_context: plan.max_context,
             configured_max_concurrency: plan.max_concurrency,
-            kv_full_ctx_slots: usable_kv_capacity_tokens
-                .checked_div(plan.max_context)
+            // The last partial page belongs to one sequence; it cannot be shared.
+            kv_full_ctx_slots: usable_kv_blocks
+                .checked_div(plan.max_context.div_ceil(plan.block_size.max(1)))
                 .unwrap_or(0),
             usable_gdn_slots,
             prefix_gdn_slots,

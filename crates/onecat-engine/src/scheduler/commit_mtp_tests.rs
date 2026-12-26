@@ -324,6 +324,9 @@ fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
     );
 }
 
+#[path = "pp_commit_tests.rs"]
+mod pp_commit_tests;
+
 #[test]
 fn rsi_0049_draft_proposed_accepted_delivered_and_cancelled_seq_accounting() {
     let tok = mtp_test_tokenizer();

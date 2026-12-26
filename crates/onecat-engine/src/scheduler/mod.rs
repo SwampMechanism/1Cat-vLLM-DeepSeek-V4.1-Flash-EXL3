@@ -6,6 +6,7 @@
 
 mod adaptive_spec;
 mod batch;
+mod cache_transfers;
 mod commit;
 mod decode_snapshot;
 mod detokenizer;
@@ -17,6 +18,10 @@ mod lane;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
+mod pp_lookahead;
+#[cfg(feature = "pp-tail-shadow")]
+mod pp_tail;
+mod pp_turns;
 mod preempt;
 pub(crate) mod prefix;
 mod prefix_boundaries;
@@ -31,9 +36,8 @@ use std::time::Instant;
 
 use anyhow::{Result, bail};
 use onecat_kv::{
-    HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
-    L2StateCache, L2StateMetrics, PagedKvPool, RadixEvictionPolicy, StateL2DemoteOp,
-    StateL2PromoteOp,
+    HiCacheEvictOp, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache, L2StateCache,
+    PagedKvPool, RadixEvictionPolicy, StateL2DemoteOp, StateL2PromoteOp,
 };
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
@@ -320,6 +324,17 @@ pub struct ContinuousScheduler {
     pub(super) uses_ngram_prefix_seed: bool,
     /// Native shifted-MTP KV is part of each hybrid checkpoint's physical block payload.
     pub(super) mtp_prefix_next: bool,
+    /// Uncached tail needed to reconstruct a drafter context not in Radix KV.
+    pub(super) prefix_replay_tokens: usize,
+    /// Active MLA rings and prefix snapshots have separate slot namespaces.
+    pub(super) pp_mla_windows: bool,
+    #[cfg(feature = "pp-dspark-tail")]
+    draft_tail: prefix::DraftTailBank,
+    pp_turn: pp_turns::DecodeTurn,
+    #[cfg(feature = "pp-tail-shadow")]
+    tail: pp_tail::Continuation,
+    /// Next isolated prefill turn; never reorder `running` (also used by decode and preemption).
+    pp_prefill_cursor: usize,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
@@ -403,6 +418,14 @@ impl ContinuousScheduler {
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
             mtp_prefix_next: false,
+            prefix_replay_tokens: 1,
+            pp_mla_windows: false,
+            #[cfg(feature = "pp-dspark-tail")]
+            draft_tail: prefix::DraftTailBank::default(),
+            pp_turn: pp_turns::DecodeTurn::default(),
+            #[cfg(feature = "pp-tail-shadow")]
+            tail: pp_tail::Continuation::default(),
+            pp_prefill_cursor: 0,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
@@ -502,6 +525,20 @@ impl ContinuousScheduler {
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
         self
+    }
+
+    pub(crate) fn with_prefix_replay(mut self, tokens: usize) -> Self {
+        self.prefix_replay_tokens = tokens.max(1);
+        self
+    }
+
+    /// The KV lookup and sparse checkpoint APIs already reserve one token for logits.
+    pub(super) fn prefix_search_len(&self, len: usize) -> usize {
+        len.saturating_sub(self.prefix_replay_tokens - 1)
+    }
+
+    pub(super) fn reusable_prompt_blocks(&self, len: usize) -> usize {
+        self.prefix_search_len(len).saturating_sub(1) / self.kv_pool.block_size().max(1)
     }
 
     /// Enables cached prompt-history seeding for model-free N-gram lookup drafters on prefix hits.
@@ -655,95 +692,6 @@ impl ContinuousScheduler {
         self.kv_pool.l2_cached_blocks()
     }
 
-    /// Enables decoupled Premix L2 CPU warm state tier (`l2_state_slots` bounded capacity).
-    /// Also narrows L1 session soft-protection to 1 newest turn so turn `T-1` demotes smoothly
-    /// to CPU L2 rather than occupying scarce GPU L1 slots (2x active session concurrency).
-    pub fn with_l2_state_cache(mut self, l2_state_slots: usize) -> Self {
-        if l2_state_slots > 0
-            && let Some(ref mut hc) = self.hybrid_cache
-        {
-            hc.set_session_soft_protect_turns(1);
-            self.l2_state_cache = Some(L2StateCache::new(l2_state_slots));
-        }
-        self
-    }
-
-    #[inline]
-    pub fn l2_state_metrics(&self) -> L2StateMetrics {
-        self.l2_state_cache
-            .as_ref()
-            .map_or_else(L2StateMetrics::default, L2StateCache::metrics)
-    }
-
-    pub fn take_state_l2_ops(&mut self) -> (Vec<StateL2DemoteOp>, Vec<StateL2PromoteOp>) {
-        (
-            std::mem::take(&mut self.pending_state_l2_demotes),
-            std::mem::take(&mut self.pending_state_l2_promotes),
-        )
-    }
-
-    pub fn requeue_state_l2_ops(
-        &mut self,
-        demotes: &[StateL2DemoteOp],
-        promotes: &[StateL2PromoteOp],
-    ) {
-        if !demotes.is_empty() {
-            let mut r = Vec::with_capacity(demotes.len() + self.pending_state_l2_demotes.len());
-            r.extend_from_slice(demotes);
-            r.append(&mut self.pending_state_l2_demotes);
-            self.pending_state_l2_demotes = r;
-        }
-        if !promotes.is_empty() {
-            let mut r = Vec::with_capacity(promotes.len() + self.pending_state_l2_promotes.len());
-            r.extend_from_slice(promotes);
-            r.append(&mut self.pending_state_l2_promotes);
-            self.pending_state_l2_promotes = r;
-        }
-    }
-
-    #[inline]
-    pub fn hicache_metrics(&self) -> HiCacheMetrics {
-        self.kv_pool.hicache_metrics()
-    }
-
-    pub fn take_hicache_evict_ops(&mut self) -> Vec<HiCacheEvictOp> {
-        self.kv_pool.take_evict_ops()
-    }
-
-    pub fn take_hicache_prefetch_ops(&mut self) -> Vec<HiCachePrefetchOp> {
-        let mut ops = std::mem::take(&mut self.pending_hicache_prefetch);
-        ops.extend(self.kv_pool.take_prefetch_ops());
-        ops
-    }
-
-    /// Re-queues released GDN slots that were drained into a step consumed locally via
-    /// OverlapScheduler v2 lookahead without dispatching a `WorkerCmd::Step`.
-    pub fn requeue_released_gdn_slots(&mut self, slots: &[i32]) {
-        if !slots.is_empty() {
-            let mut restored =
-                Vec::with_capacity(slots.len() + self.pending_released_gdn_slots.len());
-            restored.extend_from_slice(slots);
-            restored.append(&mut self.pending_released_gdn_slots);
-            self.pending_released_gdn_slots = restored;
-        }
-    }
-
-    /// Re-queues drained HiCache DMA ops that were not dispatched to GPU workers.
-    pub fn requeue_hicache_ops(
-        &mut self,
-        evict_ops: &[HiCacheEvictOp],
-        prefetch_ops: &[HiCachePrefetchOp],
-    ) {
-        self.kv_pool.requeue_evict_ops(evict_ops);
-        if !prefetch_ops.is_empty() {
-            let mut restored =
-                Vec::with_capacity(prefetch_ops.len() + self.pending_hicache_prefetch.len());
-            restored.extend_from_slice(prefetch_ops);
-            restored.append(&mut self.pending_hicache_prefetch);
-            self.pending_hicache_prefetch = restored;
-        }
-    }
-
     /// Returns the number of generated tokens for an active sequence (`None` if finished/absent).
     #[inline]
     pub fn active_generated_len(&self, seq_id: u64) -> Option<usize> {
@@ -751,6 +699,58 @@ impl ContinuousScheduler {
             .iter()
             .find(|s| s.req.id == seq_id)
             .map(|s| s.generated_tokens.len())
+    }
+
+    /// Called after building a prefill step but before commit. The last window
+    /// is measured from the *end* of this chunk, not prompt_processed alone.
+    pub(crate) fn pp_prompt_tail_visible(&self, meta: &ScheduledSeqMeta) -> bool {
+        const WINDOW: usize = onecat_models::deepseek_v41::DSPARK_CONTEXT_WINDOW;
+        self.running
+            .iter()
+            .find(|s| s.req.id == meta.seq_id)
+            .is_none_or(|s| {
+                s.req
+                    .prompt_tokens
+                    .len()
+                    .saturating_sub(s.prompt_processed + meta.chunk_tokens)
+                    < WINDOW
+            })
+    }
+
+    /// Cross-round speculation cannot run detokenization ahead of the scheduler.
+    /// Keep ordinary verification enabled even when prelaunch would be unsafe.
+    pub(crate) fn pp_may_continue(&self, meta: &ScheduledSeqMeta, accepted: &[i32]) -> bool {
+        if accepted.is_empty()
+            || meta.cancel.is_cancelled()
+            || meta.token_mask.is_some()
+            || !meta.sampling.stop_strings.is_empty()
+            || accepted.iter().any(|t| {
+                (!meta.sampling.ignore_eos && self.eos_token_ids.contains(t))
+                    || meta.sampling.stop_token_ids.contains(t)
+            })
+        {
+            return false;
+        }
+        self.running
+            .iter()
+            .find(|s| s.req.id == meta.seq_id)
+            .is_some_and(|seq| {
+                !seq.req.tx.is_closed()
+                    // A mask may be unconstrained for the current step, not the next.
+                    && seq.req.token_mask.is_none()
+                    && seq.generated_tokens.len() + accepted.len() < meta.sampling.max_tokens
+                    && seq.all_tokens.len() + accepted.len() < self.max_context
+                    && (meta.sampling.ignore_eos
+                        || !loop_guard::stops_in_suffix(&seq.generated_tokens, accepted))
+            })
+    }
+
+    /// Keep the next logical PP turn stable when earlier rows finish or are preempted.
+    fn remove_running(&mut self, idx: usize) -> ActiveSequence {
+        if idx < self.pp_prefill_cursor {
+            self.pp_prefill_cursor -= 1;
+        }
+        self.running.remove(idx)
     }
 
     #[inline]
@@ -970,11 +970,11 @@ impl ContinuousScheduler {
             return false;
         };
         let bs = self.kv_pool.block_size();
-        let prompt_len = w.req.prompt_tokens.len();
-        if !self.allow_prefix_reuse || bs == 0 || prompt_len <= bs {
+        let replay_blocks = self.reusable_prompt_blocks(w.req.prompt_tokens.len());
+        if !self.allow_prefix_reuse || self.disable_local_prefill_prefix_reuse || replay_blocks == 0
+        {
             return false;
         }
-        let replay_blocks = (prompt_len - 1) / bs;
         let replay_end = replay_blocks * bs;
 
         let resident = self.peek_resident_hashes(
@@ -1035,6 +1035,7 @@ impl ContinuousScheduler {
         while i < self.waiting.len() {
             if self.waiting[i].req.cancel.is_cancelled() || self.waiting[i].req.tx.is_closed() {
                 if let Some(entry) = self.waiting.remove(i) {
+                    self.fail_pending_pd_hold(entry.req.id, "request cancelled during admission");
                     self.detok_states.remove(&entry.req.id);
                     self.promote_prefix_leader_followers(entry.req.id);
                 }
@@ -1081,6 +1082,8 @@ impl ContinuousScheduler {
         }
 
         // 2. SGLang LPM / FCFS admission with AdmissionWatermark and anti-starvation aging.
+        #[cfg(feature = "pp-tail-shadow")]
+        self.expire_private_tail();
         let mut admitted_any = false;
         while self.running.len() + self.lane_active_jobs() < self.max_concurrency
             && !self.free_gdn_slots.is_empty()
@@ -1131,12 +1134,11 @@ impl ContinuousScheduler {
             } = entry;
             let seq_id = req.id;
             let is_readmit = self.detok_states.contains_key(&seq_id);
-            let plan = match self.register_admitted_prefix(
-                seq_id,
-                &req.prompt_tokens,
-                &req.vision_images,
-                req.lora_hash(),
-            ) {
+            #[cfg(feature = "pp-tail-shadow")]
+            let continuation = self.take_private_tail(&req, !preempted_generated_tokens.is_empty());
+            #[cfg(not(feature = "pp-tail-shadow"))]
+            let continuation: Option<prefix::AdmittedPrefixPlan> = None;
+            let plan = match continuation.map_or_else(|| self.register_request_prefix(&req), Ok) {
                 Ok(res) => res,
                 Err(e) => {
                     warn!(seq_id, error = %e, "failed to register KV sequence");
@@ -1200,6 +1202,8 @@ impl ContinuousScheduler {
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
+            #[cfg(feature = "pp-tail-shadow")]
+            self.begin_private_candidate(&req, gdn_slot, !preempted_generated_tokens.is_empty());
             self.running.push(ActiveSequence {
                 req,
                 gdn_slot,
@@ -1254,8 +1258,22 @@ impl ContinuousScheduler {
         work
     }
 
+    // PP prompts share the same prefix cache regardless of sampling parameters.
+    fn isolated_pp_prefill(&self) -> bool {
+        cfg!(feature = "pp-isolated-rows") && self.pp_mla_windows
+    }
+
     fn schedule_next_inner(&mut self) -> Option<ScheduledWork> {
+        let active = self.running.len();
         self.evict_cancelled();
+        if self.isolated_pp_prefill() && self.running.is_empty() {
+            self.pp_prefill_cursor = 0;
+            self.pp_turn = pp_turns::DecodeTurn::default();
+        } else if active != self.running.len() || !self.waiting.is_empty() {
+            // A saturated queue may stay nonempty indefinitely. Interrupt only
+            // the timed extension, not the decode owed after a mixed prefill.
+            self.pp_turn.cancel_extra();
+        }
         self.admit_waiting();
 
         if self.running.is_empty() {
@@ -1267,25 +1285,38 @@ impl ContinuousScheduler {
         let any_prefilling = self.running.iter().any(|s| s.is_prefilling());
         if any_prefilling {
             let mixed = self.running.iter().any(|s| !s.is_prefilling());
-            if mixed
-                && self.decoders_fit()
-                && self
-                    .policy
-                    .decode_due(&self.running, self.prefill_chunk, Instant::now())
-            {
+            let fair = self.pp_fair_turns();
+            let can_decode = mixed && self.decoders_fit();
+            let due = can_decode
+                && if fair {
+                    self.pp_turn.take(&self.running)
+                } else {
+                    self.policy
+                        .decode_due(&self.running, self.prefill_chunk, Instant::now())
+                };
+            if due {
                 if let Some(work) = self.next_decode() {
                     self.policy.prefill_yields += 1;
-                    self.policy.after_decode_yield();
+                    if !fair {
+                        self.policy.after_decode_yield();
+                    }
                     return Some(work);
                 }
                 self.policy.clear_prefill_turn();
-            } else if mixed && !self.decoders_fit() {
+            } else if mixed && !can_decode {
                 self.policy.clear_prefill_turn();
             }
-            let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
+            self.pp_turn = pp_turns::DecodeTurn::default();
+            // Keep the decode turn, but don't let measured decode stalls resize a solo chunk.
+            let budget = self
+                .policy
+                .prefill_budget(self.prefill_chunk, mixed && !self.isolated_pp_prefill());
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
+                if fair && mixed {
+                    self.pp_turn = pp_turns::DecodeTurn::single(&step);
+                }
                 self.policy
                     .after_prefill(mixed, produces_output, active_decoders, Instant::now());
                 return Some(ScheduledWork::Standard(step));
@@ -1321,6 +1352,7 @@ impl ContinuousScheduler {
             }
         }
         self.policy.clear_prefill_turn();
+        self.pp_turn = pp_turns::DecodeTurn::default();
         if let Some(jf_step) = self.build_jump_forward_step() {
             return Some(ScheduledWork::Standard(jf_step));
         }
@@ -1353,3 +1385,6 @@ mod prefix_share_tests;
 mod short_prompt_chunking_tests;
 #[cfg(test)]
 mod state_tier_tests;
+
+#[cfg(test)]
+mod pp_window_tests;

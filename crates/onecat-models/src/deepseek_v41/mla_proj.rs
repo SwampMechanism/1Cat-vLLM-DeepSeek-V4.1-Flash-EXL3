@@ -1,179 +1,216 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Parallel Q/KV & Grouped `wo_a` Projections (Volta 80-SM Overlap).
 
 use anyhow::Result;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatDenseLinearExDesc, OnecatDtype, OnecatQuantLayout,
-    OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatSliceCopyDesc,
+    OnecatStream, Session,
 };
 
 use crate::LinearWeight;
 
 use super::DeepseekV41Rank;
-use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
+use super::b1_graphs::Paths;
+use super::index_select::IndexPolicy;
+use super::types::{
+    CompressorWeights, DSV41_RMS_EPS, DeepseekV41Layer, is_qpn8_direct, linear_forward_fast,
+};
 
-#[inline]
-fn qpn8_fp8(w: &LinearWeight) -> Option<(DevicePtr, DevicePtr, i32, i32, i32, i32)> {
-    match *w {
-        LinearWeight::Fp8 {
-            codes,
-            scales,
-            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-            block_n,
-            block_k,
-            n,
-            k,
-        } => Some((codes, scales, block_n, block_k, n, k)),
-        _ => None,
+#[path = "mla_collectives.rs"]
+mod collectives;
+#[cfg(feature = "hc-row-prefill")]
+#[path = "hc_rows.rs"]
+mod hc_rows;
+#[cfg(feature = "mla-compressor-overlap")]
+#[path = "mla_overlap.rs"]
+mod overlap;
+#[cfg(feature = "tp4-projections")]
+#[path = "mla_tp4.rs"]
+mod tp4;
+
+const PREFILL_M: usize = 1024;
+
+/// Frozen at stage init, never inferred from a single rank's launch result.
+#[derive(Default)]
+pub(super) struct MlaCollectives {
+    comm: usize,
+    stream: OnecatStream,
+    qkv: bool,
+    c2: bool,
+    qkv_rows: bool,
+    #[cfg(feature = "hc-row-prefill")]
+    hc_rows: bool,
+    pub(super) index_rows: bool,
+    #[cfg(any(feature = "gate-row-prefill", feature = "c2-row-prefill"))]
+    pub(super) rows: super::moe::prefill_rows::RowPlan,
+}
+
+impl MlaCollectives {
+    pub(super) fn bound<'a>(
+        &self,
+        comm: Option<&'a Comm>,
+        stream: OnecatStream,
+    ) -> Result<&'a Comm> {
+        let tp = crate::blocks::require_comm(comm, "MLA projection group")?;
+        anyhow::ensure!(
+            self.comm == tp.raw().addr() && self.stream == stream,
+            "MLA collective changed group or stream after preflight"
+        );
+        Ok(tp)
+    }
+}
+
+/// Only the local and row-sharded paths leave normalized Q in d_q_latent.
+/// A short TP4 chain may omit index Q altogether; that is not a valid
+/// invitation to run a separate projection on the raw latent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IndexQuery {
+    NormalizedLatent,
+    #[cfg(feature = "tp4-projections")]
+    Projected,
+    Unused,
+}
+
+#[cfg(feature = "tp4-projections")]
+impl IndexQuery {
+    fn sharded(has_index: bool, ratio: i32, max_kv_len: i32) -> Self {
+        // The admitted index has topk=512. sampled_score_stride never
+        // pads an all-visible stripe. Use the graph horizon, not a live row.
+        if has_index && max_kv_len > 512 * ratio {
+            Self::Projected
+        } else {
+            Self::Unused
+        }
+    }
+}
+
+#[cfg(feature = "tp4-projections")]
+#[test]
+fn sharded_index_query_respects_the_all_visible_boundary() {
+    for ratio in [1, 2] {
+        let last = 512 * ratio;
+        assert_eq!(IndexQuery::sharded(true, ratio, last), IndexQuery::Unused);
+        assert_eq!(
+            IndexQuery::sharded(true, ratio, last + 1),
+            IndexQuery::Projected
+        );
+        assert_eq!(
+            IndexQuery::sharded(false, ratio, 262144),
+            IndexQuery::Unused
+        );
+    }
+}
+
+#[cfg(feature = "mla-qkv-row-prefill")]
+fn prefill_frame(seqs: i32, m: i32, sampled: bool, verify: bool, images: bool) -> bool {
+    (seqs, m) == (1, PREFILL_M as i32) && !sampled && !verify && !images
+}
+
+#[cfg(feature = "mla-qkv-row-prefill")]
+#[test]
+fn qkv_row_shard_is_only_for_full_single_text_prefill() {
+    assert!(prefill_frame(1, 1024, false, false, false));
+    for m in [6, 24, 256, 512, 1023, 1025, 2048] {
+        assert!(!prefill_frame(1, m, false, false, false));
+    }
+    assert!(!prefill_frame(2, 1024, false, false, false));
+    assert!(!prefill_frame(1, 1024, true, false, false));
+    assert!(!prefill_frame(1, 1024, false, true, false));
+    assert!(!prefill_frame(1, 1024, false, false, true));
+}
+
+/// Per-forward decisions. Never carry a fill or mailbox binding into another pass.
+pub(super) struct AttentionPass<'a> {
+    pub comm: Option<&'a Comm>,
+    pub index: IndexPolicy,
+    #[cfg(feature = "hc-row-prefill")]
+    pub hc: Option<hc_rows::Rows<'a>>,
+    #[cfg(any(feature = "gate-row-prefill", feature = "c2-row-prefill"))]
+    pub rows: super::moe::prefill_rows::RowPlan,
+    #[cfg(feature = "target12-reuse")]
+    pub reuse: Option<super::reuse::Pass>,
+    #[cfg(feature = "target12-fused")]
+    pub push: Option<super::target12::WoBPush<'a>>,
+    pub paths: Paths,
+}
+
+impl AttentionPass<'_> {
+    // Both sums are complete before these hooks. The precomputed attention
+    // belongs to the successor, while expand-only belongs to the current layer.
+    pub(super) fn transition_to_ffn(
+        &self,
+        rank: &DeepseekV41Rank,
+        layer: &DeepseekV41Layer,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        #[cfg(feature = "hc-row-prefill")]
+        if let Some(rows) = self.hc.filter(|_| hc_rows::local(layer.global_id)) {
+            return rows.to_ffn(rank, layer, stream);
+        }
+        rank.run_mhc_transition(
+            DevicePtr::from_buf(&rank.d_block_out_fp16),
+            DevicePtr::from_buf(&rank.d_pre_b),
+            layer.ffn_norm,
+            &layer.hc_ffn,
+            DeviceMutPtr::from_buf(&rank.d_pre_a),
+            m,
+            false,
+            stream,
+        )
+    }
+
+    pub(super) fn transition_to_attn(
+        &self,
+        rank: &DeepseekV41Rank,
+        next: &DeepseekV41Layer,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        #[cfg(feature = "hc-row-prefill")]
+        if let Some(rows) = self.hc.filter(|_| hc_rows::local(next.global_id)) {
+            return rows.to_attn(rank, next, stream);
+        }
+        onecat_ops::mhc::hc_transition_fp32(&rank.post_ffn_desc(next, m), stream)
+    }
+
+    pub(super) fn expand_ffn(
+        &self,
+        rank: &DeepseekV41Rank,
+        _layer: &DeepseekV41Layer,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        #[cfg(feature = "hc-row-prefill")]
+        if let Some(rows) = self.hc.filter(|_| hc_rows::local(_layer.global_id)) {
+            return rows.expand_and_restore(rank, stream);
+        }
+        onecat_ops::mhc::hc_expand_fp32(&rank.post_ffn_expand_desc(m), stream)
     }
 }
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
-    /// When `wq_a` and `wkv` are both FP8-QPN8 with matching `block_n/block_k` and `M <= 512`,
-    /// executes them as ONE fused Multi-Weight/Multi-Out SM70 HMMA884 kernel (zero `shared_stream`
-    /// fork/join events, 2x activation reuse, full 128-CTA V100 occupancy!).
+    /// With direct SM70 QPN8 HMMA884 (`M <= 64`, no cuBLAS, disjoint scratch),
+    /// fork `wkv` (`N=512`, 16 CTAs) onto `shared_stream` in parallel with
+    /// `wq_a -> q_norm -> wq_b` on `stream` (100% disjoint outputs & CUDA-Graph capturable).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mla_qkv_proj(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
         wq_a: &LinearWeight,
         q_norm: DevicePtr,
         wq_b: &LinearWeight,
         wkv: &LinearWeight,
-        idx_wq_b: Option<&LinearWeight>,
         num_tokens: i32,
         stream: OnecatStream,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
-
-        // Wave-10c/11f TP4/TP8-sharded QKV Chain (`M <= 24` TP4, `M <= 8` TP8):
-        let is_tp4_qkv =
-            self.tp_size == 4 && comm.is_some_and(|c| c.world_size() == 4 && c.has_nvlink_p2p());
-        let qkv_max_m = if is_tp4_qkv { 24 } else { 8 };
-        let wqb_n_exp = if is_tp4_qkv { 8192 } else { 4096 };
-        if (1..=qkv_max_m).contains(&num_tokens)
-            && self.q_lora_rank == 1280
-            && let (
-                Some((wqa_c, wqa_s, bn, bk, 1280, 5120)),
-                Some((wkv_c, wkv_s, kv_bn, kv_bk, 512, 5120)),
-                Some((wqb_c, wqb_s, qb_bn, qb_bk, wqb_n, 1280)),
-            ) = (qpn8_fp8(wq_a), qpn8_fp8(wkv), qpn8_fp8(wq_b))
-            && wqb_n == wqb_n_exp
-            && bn == kv_bn
-            && bn == qb_bn
-            && bk == kv_bk
-            && bk == qb_bk
-            && (bn & 31) == 0
-            && (bk & 15) == 0
-            && (80 % (bk >> 4)) == 0
-            && (!is_tp4_qkv || (32 % (bk >> 4)) == 0)
-        {
-            let idx_spec = match idx_wq_b {
-                None => Some((
-                    DevicePtr::null(),
-                    DevicePtr::null(),
-                    DeviceMutPtr::null(),
-                    false,
-                )),
-                Some(w) => match qpn8_fp8(w) {
-                    Some((ic, isc, ibn, ibk, 1024, 1280)) if ibn == bn && ibk == bk => {
-                        Some((ic, isc, DeviceMutPtr::from_buf(&self.d_idx_q), true))
-                    }
-                    _ => None,
-                },
-            };
-            if let Some((idx_codes, idx_scales, idx_out_fp16, idx_ok)) = idx_spec {
-                let qkv_args = ops_linear::DenseFp8Qpn8QkvChainArgs {
-                    x_fp16: DevicePtr::from_buf(&self.d_block_in),
-                    wqa_codes: wqa_c,
-                    wqa_scales: wqa_s,
-                    wkv_codes: wkv_c,
-                    wkv_scales: wkv_s,
-                    q_norm_w_fp16: q_norm,
-                    wqb_codes: wqb_c,
-                    wqb_scales: wqb_s,
-                    idx_codes,
-                    idx_scales,
-                    q_lat_fp16: DeviceMutPtr::from_buf(&self.d_q_latent),
-                    kv_lat_fp16: DeviceMutPtr::from_buf(&self.d_kv_latent),
-                    q_out_fp16: DeviceMutPtr::from_buf(&self.d_q_full),
-                    idx_out_fp16,
-                    ws_part_fp32: ws_ptr,
-                    ws_bytes,
-                    m: num_tokens,
-                    block_n: bn,
-                    block_k: bk,
-                    norm_eps: DSV41_RMS_EPS,
-                };
-                let ok_sharded = comm
-                    .filter(|c| matches!(c.world_size(), 4 | 8) && c.has_nvlink_p2p())
-                    .is_some_and(|c| {
-                        ops_linear::dense_fp8_qpn8_qkv_chain_tp8_m8(sess, c, &qkv_args, stream)
-                            .is_ok()
-                    });
-                if ok_sharded
-                    || (!is_tp4_qkv
-                        && ops_linear::dense_fp8_qpn8_qkv_chain_m8(sess, &qkv_args, stream).is_ok())
-                {
-                    return Ok(idx_ok);
-                }
-            }
-        }
-
-        let fused_q_kv = match (qpn8_fp8(wq_a), qpn8_fp8(wkv)) {
-            (Some((qc, qs, qbn, qbk, qn, qk)), Some((kvc, kvs, kvbn, kvbk, kvn, kvk)))
-                if num_tokens <= 512
-                    && qk == kvk
-                    && (qk % 128) == 0
-                    && qbn == kvbn
-                    && qbk == kvbk
-                    && (qbn % 32) == 0
-                    && (qbk % 16) == 0
-                    && (qn % 32) == 0
-                    && (kvn % 32) == 0 =>
-            {
-                let w_codes = [qc.as_ptr(), kvc.as_ptr()];
-                let w_scales = [qs.as_ptr(), kvs.as_ptr()];
-                let w_n = [qn, kvn];
-                let outputs = [self.d_q_latent.as_mut_ptr(), self.d_kv_latent.as_mut_ptr()];
-                ops_linear::dense_linear_ex(
-                    sess,
-                    &OnecatDenseLinearExDesc {
-                        a_fp16: self.d_block_in.as_ptr(),
-                        w_codes: w_codes.as_ptr(),
-                        w_scales: w_scales.as_ptr(),
-                        outputs: outputs.as_ptr(),
-                        w_n_list: w_n.as_ptr(),
-                        out_n_list: w_n.as_ptr(),
-                        workspace: ws_ptr.as_mut_ptr(),
-                        workspace_bytes: ws_bytes,
-                        num_weights: 2,
-                        num_outs: 2,
-                        m: num_tokens,
-                        k: qk,
-                        block_n: qbn,
-                        block_k: qbk,
-                        weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
-                        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
-                true
-            }
-            _ => false,
-        };
-
-        let parallel_kv = !fused_q_kv
-            && is_qpn8_direct(wkv, num_tokens)
+        let parallel_kv = is_qpn8_direct(wkv, num_tokens)
             && is_qpn8_direct(wq_a, num_tokens)
             && is_qpn8_direct(wq_b, num_tokens);
 
@@ -193,178 +230,21 @@ impl DeepseekV41Rank {
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
         }
 
-        if !fused_q_kv {
-            linear_forward_fast(
-                wq_a,
-                sess,
-                DevicePtr::from_buf(&self.d_block_in),
-                DeviceMutPtr::from_buf(&self.d_q_latent),
-                num_tokens,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
-        }
-        let (fused_qnorm_wqb, idx_q_precomputed) = if num_tokens <= 8 && self.q_lora_rank == 1280 {
-            match (qpn8_fp8(wq_b), idx_wq_b.and_then(qpn8_fp8)) {
-                (Some((qbc, qbs, qbn, qbk, qn, 1280)), Some((ic, isc, ibn, ibk, inn, 1280)))
-                    if qbn == ibn
-                        && qbk == ibk
-                        && (qbn % 32) == 0
-                        && (qbk % 16) == 0
-                        && (qn % 32) == 0
-                        && (inn % 32) == 0 =>
-                {
-                    let w_codes = [qbc.as_ptr(), ic.as_ptr()];
-                    let w_scales = [qbs.as_ptr(), isc.as_ptr()];
-                    let w_n = [qn, inn];
-                    let outputs = [self.d_q_full.as_mut_ptr(), self.d_idx_q.as_mut_ptr()];
-                    ops_linear::dense_linear_ex_rmsnorm(
-                        sess,
-                        &OnecatDenseLinearExDesc {
-                            a_fp16: self.d_q_latent.as_ptr(),
-                            w_codes: w_codes.as_ptr(),
-                            w_scales: w_scales.as_ptr(),
-                            outputs: outputs.as_ptr(),
-                            w_n_list: w_n.as_ptr(),
-                            out_n_list: w_n.as_ptr(),
-                            workspace: ws_ptr.as_mut_ptr(),
-                            workspace_bytes: ws_bytes,
-                            num_weights: 2,
-                            num_outs: 2,
-                            m: num_tokens,
-                            k: 1280,
-                            block_n: qbn,
-                            block_k: qbk,
-                            weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
-                            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                            ..Default::default()
-                        },
-                        q_norm,
-                        DSV41_RMS_EPS,
-                        stream,
-                    )?;
-                    (true, true)
-                }
-                (Some((qbc, qbs, qbn, qbk, qn, 1280)), None)
-                    if idx_wq_b.is_none()
-                        && (qbn % 32) == 0
-                        && (qbk % 16) == 0
-                        && (qn % 32) == 0 =>
-                {
-                    let w_codes = [qbc.as_ptr()];
-                    let w_scales = [qbs.as_ptr()];
-                    let w_n = [qn];
-                    let outputs = [self.d_q_full.as_mut_ptr()];
-                    ops_linear::dense_linear_ex_rmsnorm(
-                        sess,
-                        &OnecatDenseLinearExDesc {
-                            a_fp16: self.d_q_latent.as_ptr(),
-                            w_codes: w_codes.as_ptr(),
-                            w_scales: w_scales.as_ptr(),
-                            outputs: outputs.as_ptr(),
-                            w_n_list: w_n.as_ptr(),
-                            out_n_list: w_n.as_ptr(),
-                            workspace: ws_ptr.as_mut_ptr(),
-                            workspace_bytes: ws_bytes,
-                            num_weights: 1,
-                            num_outs: 1,
-                            m: num_tokens,
-                            k: 1280,
-                            block_n: qbn,
-                            block_k: qbk,
-                            weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
-                            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                            ..Default::default()
-                        },
-                        q_norm,
-                        DSV41_RMS_EPS,
-                        stream,
-                    )?;
-                    (true, false)
-                }
-                _ => (false, false),
-            }
-        } else {
-            (false, false)
-        };
-        let mut idx_q_precomputed = idx_q_precomputed;
-        if !fused_qnorm_wqb {
-            ops_norm::rms_norm_fp16(
-                &OnecatRmsNormDesc {
-                    input: self.d_q_latent.as_ptr(),
-                    weight: q_norm.as_ptr(),
-                    output: self.d_q_latent.as_mut_ptr(),
-                    num_tokens,
-                    hidden_size: self.q_lora_rank,
-                    eps: DSV41_RMS_EPS,
-                    gemma_style: false,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            let fused_wq_b_idx = match (qpn8_fp8(wq_b), idx_wq_b.and_then(qpn8_fp8)) {
-                (Some((qc, qs, qbn, qbk, qn, qk)), Some((ic, isc, ibn, ibk, in_, ik)))
-                    if num_tokens <= 512
-                        && qk == ik
-                        && (qk % 128) == 0
-                        && qbn == ibn
-                        && qbk == ibk
-                        && (qbn % 32) == 0
-                        && (qbk % 16) == 0
-                        && (qn % 32) == 0
-                        && (in_ % 32) == 0 =>
-                {
-                    let w_codes = [qc.as_ptr(), ic.as_ptr()];
-                    let w_scales = [qs.as_ptr(), isc.as_ptr()];
-                    let w_n = [qn, in_];
-                    let outputs = [self.d_q_full.as_mut_ptr(), self.d_idx_q.as_mut_ptr()];
-                    ops_linear::dense_linear_ex(
-                        sess,
-                        &OnecatDenseLinearExDesc {
-                            a_fp16: self.d_q_latent.as_ptr(),
-                            w_codes: w_codes.as_ptr(),
-                            w_scales: w_scales.as_ptr(),
-                            outputs: outputs.as_ptr(),
-                            w_n_list: w_n.as_ptr(),
-                            out_n_list: w_n.as_ptr(),
-                            workspace: ws_ptr.as_mut_ptr(),
-                            workspace_bytes: ws_bytes,
-                            num_weights: 2,
-                            num_outs: 2,
-                            m: num_tokens,
-                            k: qk,
-                            block_n: qbn,
-                            block_k: qbk,
-                            weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
-                            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                            ..Default::default()
-                        },
-                        stream,
-                    )?;
-                    true
-                }
-                _ => false,
-            };
-            if fused_wq_b_idx {
-                idx_q_precomputed = true;
-            } else {
-                linear_forward_fast(
-                    wq_b,
-                    sess,
-                    DevicePtr::from_buf(&self.d_q_latent),
-                    DeviceMutPtr::from_buf(&self.d_q_full),
-                    num_tokens,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
-            }
-        }
+        linear_forward_fast(
+            wq_a,
+            sess,
+            DevicePtr::from_buf(&self.d_block_in),
+            DeviceMutPtr::from_buf(&self.d_q_latent),
+            num_tokens,
+            ws_ptr,
+            ws_bytes,
+            stream,
+        )?;
+        self.project_normalized_q(sess, q_norm, wq_b, num_tokens, stream)?;
 
         if parallel_kv {
             ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
-        } else if !fused_q_kv {
+        } else {
             linear_forward_fast(
                 wkv,
                 sess,
@@ -376,7 +256,239 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
-        Ok(idx_q_precomputed)
+        Ok(())
+    }
+
+    #[inline]
+    fn normalize_q_latent(
+        &self,
+        q_norm: DevicePtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: self.d_q_latent.as_ptr(),
+                weight: q_norm.as_ptr(),
+                output: self.d_q_latent.as_mut_ptr(),
+                num_tokens,
+                hidden_size: self.q_lora_rank,
+                eps: DSV41_RMS_EPS,
+                gemma_style: false,
+                ..Default::default()
+            },
+            stream,
+        )
+    }
+
+    #[inline]
+    fn project_normalized_q(
+        &self,
+        sess: &Session,
+        q_norm: DevicePtr,
+        wq_b: &LinearWeight,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.normalize_q_latent(q_norm, num_tokens, stream)?;
+        let x = DevicePtr::from_buf(&self.d_q_latent);
+        let y = DeviceMutPtr::from_buf(&self.d_q_full);
+        #[cfg(feature = "mla-prefill-loan")]
+        if self.loan_projection(sess, wq_b, x, y, num_tokens, stream)? {
+            return Ok(());
+        }
+        linear_forward_fast(
+            wq_b,
+            sess,
+            x,
+            y,
+            num_tokens,
+            DeviceMutPtr::from_buf(&self.d_workspace),
+            self.d_workspace.len(),
+            stream,
+        )
+    }
+
+    /// Target only. Projected means d_idx_q holds the *unrotated* index Q.
+    /// The draft and all other users keep the original local projection API.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_target_qkv(
+        &self,
+        sess: &Session,
+        pass: &AttentionPass<'_>,
+        layer: &DeepseekV41Layer,
+        seqs: i32,
+        m: i32,
+        max_kv_len: i32,
+        kv_only: bool,
+        stream: OnecatStream,
+    ) -> Result<IndexQuery> {
+        #[cfg(feature = "mla-qkv-row-prefill")]
+        let row_projection = self.mla_collectives.qkv_rows
+            && prefill_frame(
+                seqs,
+                m,
+                pass.index.sampled,
+                self.verify_save_c2,
+                !self.step_image_runs.is_empty(),
+            );
+        #[cfg(feature = "hc-row-prefill")]
+        if pass.hc.is_some() && hc_rows::local(layer.global_id) {
+            anyhow::ensure!(
+                row_projection && !kv_only && layer.compressor.is_none() && layer.indexer.is_none(),
+                "local mHC input requires row QKV as its sole reader"
+            );
+        }
+        if kv_only {
+            // Prompt-only tail or history rebuild. No Q consumer and no QKV collective.
+            linear_forward_fast(
+                &layer.wkv,
+                sess,
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_kv_latent),
+                m,
+                DeviceMutPtr::from_buf(&self.d_workspace),
+                self.d_workspace.len(),
+                stream,
+            )?;
+            return Ok(IndexQuery::Unused);
+        }
+        #[cfg(feature = "mla-qkv-row-prefill")]
+        if row_projection {
+            let tp = self.mla_collectives.bound(pass.comm, stream)?;
+            self.project_prefill_rows(sess, tp, layer, stream)?;
+            return Ok(IndexQuery::NormalizedLatent);
+        }
+        #[cfg(feature = "tp4-projections")]
+        if self.mla_collectives.qkv && tp4::qkv_rows(m) {
+            let tp = self.mla_collectives.bound(pass.comm, stream)?;
+            let query = IndexQuery::sharded(layer.indexer.is_some(), layer.ratio, max_kv_len);
+            self.project_tp4_qkv(sess, tp, layer, query == IndexQuery::Projected, m, stream)?;
+            return Ok(query);
+        }
+        let _ = (pass, seqs, max_kv_len);
+        self.run_mla_qkv_proj(
+            sess,
+            &layer.wq_a,
+            layer.q_norm,
+            &layer.wq_b,
+            &layer.wkv,
+            m,
+            stream,
+        )?;
+        Ok(IndexQuery::NormalizedLatent)
+    }
+
+    #[cfg(feature = "mla-qkv-row-prefill")]
+    fn project_prefill_rows(
+        &self,
+        sess: &Session,
+        tp: &Comm,
+        layer: &DeepseekV41Layer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        use onecat_ops::{OnecatDtype, comm};
+
+        // PP0: owned quarter (other rows may be stale with mHC). d_q_full is dead
+        // until WQB. Each out-of-place gather consumes this private slice
+        // before the next GEMM reuses it on the same stream. Keep the entire
+        // normal GEMM workspace; M256 may dispatch differently from M1024.
+        const ROWS: usize = PREFILL_M / 4;
+        let x = DevicePtr::from_buf(&self.d_block_in).elem_add::<u16>(self.rank * ROWS * 5120);
+        let local = DeviceMutPtr::from_buf(&self.d_q_full);
+        for (w, dst, cols) in [
+            (&layer.wq_a, &self.d_q_latent, 1280),
+            (&layer.wkv, &self.d_kv_latent, 512),
+        ] {
+            linear_forward_fast(
+                w,
+                sess,
+                x,
+                local,
+                ROWS as i32,
+                DeviceMutPtr::from_buf(&self.d_workspace),
+                self.d_workspace.len(),
+                stream,
+            )?;
+            comm::all_gather(
+                tp,
+                local.as_const(),
+                DeviceMutPtr::from_buf(dst),
+                ROWS * cols,
+                OnecatDtype::ONECAT_DTYPE_FP16,
+                stream,
+            )?;
+        }
+        // WQB is already head-sharded, and index Q needs every normalized row.
+        self.project_normalized_q(sess, layer.q_norm, &layer.wq_b, PREFILL_M as i32, stream)
+    }
+
+    pub(super) fn project_c2(
+        &self,
+        sess: &Session,
+        pass: &AttentionPass<'_>,
+        comp: &CompressorWeights,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let comm = pass.comm;
+        #[cfg(feature = "c2-row-prefill")]
+        if pass.rows.c2 {
+            let tp = self.mla_collectives.bound(comm, stream)?;
+            return self.project_prefill_c2(sess, tp, comp, stream);
+        }
+        #[cfg(feature = "tp4-projections")]
+        if self.mla_collectives.c2 && tp4::c2_rows(m) {
+            let tp = self.mla_collectives.bound(comm, stream)?;
+            return self.project_tp4_c2(sess, tp, comp, m, stream);
+        }
+        let _ = comm;
+        let kv = OnecatGemmFp16Desc {
+            a: self.d_block_in.as_ptr(),
+            b: comp.wkv_weight.as_ptr(),
+            bias: std::ptr::null(),
+            c: self.d_c2_kv_fp32.as_mut_ptr(),
+            m,
+            n: 512,
+            k: self.hidden_size,
+            alpha: 1.0,
+            beta: 0.0,
+            out_fp32: true,
+            accumulate_fp32: true,
+        };
+        super::pair_math::gemm_fp16(sess, &kv, stream)?;
+        let gate = comp
+            .wgate_weight
+            .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires wgate"))?;
+        let score = OnecatGemmFp16Desc {
+            b: gate.as_ptr(),
+            c: self.d_c2_score_fp32.as_mut_ptr(),
+            ..kv
+        };
+        super::pair_math::gemm_fp16(sess, &score, stream)
+    }
+
+    /// C16 reads the two contiguous groups directly. M1, paired C4, prefill
+    /// and draft keep G3's projection and shared-stream join.
+    pub(super) fn project_target_wo_a(
+        &self,
+        sess: &Session,
+        #[cfg(feature = "chain13")] pass: &mut AttentionPass<'_>,
+        wo_a: &LinearWeight,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        #[cfg(feature = "chain13")]
+        if pass.reuse.is_some() && matches!(m, 5 | 6) {
+            let LinearWeight::Fp8 { codes, scales, .. } = *wo_a else {
+                anyhow::bail!("wo_a changed after preflight");
+            };
+            let input = &self.d_attn_out;
+            onecat_ops::mla::grouped13(stream, input, codes, scales, &self.d_o_mid, m)?;
+            pass.paths.grouped13 += 1;
+            return Ok(());
+        }
+        self.run_grouped_wo_a(sess, wo_a, m, stream)
     }
 
     /// Runs grouped low-rank output projection `wo_a`.
@@ -529,8 +641,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf_offset(&self.d_attn_out, (g_in as usize) * 2),
                 DeviceMutPtr::from_buf_offset(&self.d_o_mid, (g_out as usize) * 2),
                 1,
-                DeviceMutPtr::from_buf(&self.d_shared_workspace),
-                self.d_shared_workspace.len(),
+                DeviceMutPtr::null(),
+                0,
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
@@ -540,8 +652,8 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_attn_out),
                 DeviceMutPtr::from_buf(&self.d_o_mid),
                 1,
-                ws_ptr,
-                ws_bytes,
+                DeviceMutPtr::null(),
+                0,
                 stream,
             )?;
             ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
@@ -605,152 +717,5 @@ impl DeepseekV41Rank {
             }
         }
         Ok(())
-    }
-
-    /// Wave-10 Mega-Fusion (`M <= 8` TP8 `local_o_groups <= 1`, or `M <= 24` TP4 2-group
-    /// `local_o_groups == 2`): runs `wo_a -> wo_b` without `shared_stream` events or `concat2`.
-    pub(super) fn try_run_fused_wo_ab(
-        &self,
-        sess: &Session,
-        wo_a: &LinearWeight,
-        wo_b: &LinearWeight,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<bool> {
-        let is_tp4_2grp = self.local_o_groups == 2
-            && self.local_q_heads == 16
-            && self.o_lora_rank == 1024
-            && self.wo_a_in_dim == 4096;
-        let max_m = if is_tp4_2grp { 24 } else { 8 };
-        if (self.local_o_groups > 1 && !is_tp4_2grp) || num_tokens <= 0 || num_tokens > max_m {
-            return Ok(false);
-        }
-        let (Some((c1, s1, bn1, bk1, n1, k1)), Some((c2, s2, bn2, bk2, n2, k2))) =
-            (qpn8_fp8(wo_a), qpn8_fp8(wo_b))
-        else {
-            return Ok(false);
-        };
-        let shape_ok = if is_tp4_2grp {
-            n1 == 2048 && k1 == 4096 && k2 == 2048 && (16 % (bk1 >> 4)) == 0
-        } else {
-            n1 == k2 && (k1 & 511) == 0 && (n1 & 31) == 0 && n1 <= 1024
-        };
-        if !shape_ok
-            || bn1 != bn2
-            || bk1 != bk2
-            || (n2 & 31) != 0
-            || (bn1 & 31) != 0
-            || (bk1 & 15) != 0
-        {
-            return Ok(false);
-        }
-        Ok(ops_linear::dense_fp8_qpn8_chain2_m8(
-            sess,
-            &ops_linear::DenseFp8Qpn8Chain2Args {
-                a_fp16: DevicePtr::from_buf(&self.d_attn_out),
-                w1_codes: c1,
-                w1_scales: s1,
-                w2_codes: c2,
-                w2_scales: s2,
-                mid_fp16: DeviceMutPtr::from_buf(&self.d_o_mid),
-                out_fp16: DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-                ws_part_fp32: DeviceMutPtr::from_buf(&self.d_workspace),
-                ws_bytes: self.d_workspace.len(),
-                m: num_tokens,
-                k1,
-                n1,
-                n2,
-                block_n: bn1,
-                block_k: bk1,
-            },
-            stream,
-        )
-        .is_ok())
-    }
-
-    /// Fuses DSpark5's `main_norm` (optional, `M <= 8, K = 5120`) + 3 per-layer `wkv` FP8-QPN8
-    /// projections (`[count, 5120] -> 3 x [count, 512]`) into ONE Multi-Weight/Multi-Out kernel!
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_run_dspark_fused_3wkv(
-        &self,
-        sess: &Session,
-        wkv: [&LinearWeight; 3],
-        out_ptrs: [DeviceMutPtr; 3],
-        norm_weight: Option<DevicePtr>,
-        count: i32,
-        ws_offset: usize,
-        stream: OnecatStream,
-    ) -> Result<bool> {
-        if count <= 0 || count > 512 || ws_offset >= self.d_workspace.len() {
-            return Ok(false);
-        }
-        let mut w_codes = [std::ptr::null(); 3];
-        let mut w_scales = [std::ptr::null(); 3];
-        let mut w_n = [0i32; 3];
-        let mut common_k = 0i32;
-        let mut common_bn = 0i32;
-        let mut common_bk = 0i32;
-        for (i, w) in wkv.iter().enumerate() {
-            match *w {
-                LinearWeight::Fp8 {
-                    codes,
-                    scales,
-                    layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                    block_n,
-                    block_k,
-                    n,
-                    k,
-                } if (*n % 32) == 0
-                    && (*k % 128) == 0
-                    && (*block_n % 32) == 0
-                    && (*block_k % 16) == 0 =>
-                {
-                    if i == 0 {
-                        common_k = *k;
-                        common_bn = *block_n;
-                        common_bk = *block_k;
-                    } else if *k != common_k || *block_n != common_bn || *block_k != common_bk {
-                        return Ok(false);
-                    }
-                    w_codes[i] = codes.as_ptr();
-                    w_scales[i] = scales.as_ptr();
-                    w_n[i] = *n;
-                }
-                _ => return Ok(false),
-            }
-        }
-        let outputs = [
-            out_ptrs[0].as_mut_ptr(),
-            out_ptrs[1].as_mut_ptr(),
-            out_ptrs[2].as_mut_ptr(),
-        ];
-        let desc = OnecatDenseLinearExDesc {
-            a_fp16: self.d_block_in.as_ptr(),
-            w_codes: w_codes.as_ptr(),
-            w_scales: w_scales.as_ptr(),
-            outputs: outputs.as_ptr(),
-            w_n_list: w_n.as_ptr(),
-            out_n_list: w_n.as_ptr(),
-            workspace: DeviceMutPtr::from_buf_offset(&self.d_workspace, ws_offset).as_mut_ptr(),
-            workspace_bytes: self.d_workspace.len() - ws_offset,
-            num_weights: 3,
-            num_outs: 3,
-            m: count,
-            k: common_k,
-            block_n: common_bn,
-            block_k: common_bk,
-            weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
-            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-            ..Default::default()
-        };
-        if let Some(nw) = norm_weight {
-            if count <= 8 && common_k == 5120 {
-                ops_linear::dense_linear_ex_rmsnorm(sess, &desc, nw, DSV41_RMS_EPS, stream)?;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        ops_linear::dense_linear_ex(sess, &desc, stream)?;
-        Ok(true)
     }
 }

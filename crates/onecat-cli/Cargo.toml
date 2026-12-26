@@ -9,6 +9,9 @@ license-file.workspace = true
 name = "onecat"
 path = "src/main.rs"
 
+[features]
+experimental-exl3-warp-read = ["onecat-plan/experimental-exl3-warp-read"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

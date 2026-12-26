@@ -15,6 +15,12 @@ use onecat_sys::{Session, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 use onecat_sys::DeviceBuffer;
 
+/// This query reads a build constant and never initializes a device.
+pub fn markov_has_groups() -> bool {
+    // SAFETY: takes no arguments and touches no caller-owned memory.
+    unsafe { ffi::onecat_spec_markov_has_groups() }
+}
+
 // ============================================================================
 // Token Sampler
 // ============================================================================
@@ -497,6 +503,40 @@ pub fn spec_rejection_sample_topk(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_spec_rejection_sample_topk(desc, stream) })?;
+    Ok(())
+}
+
+/// One complete integer-mass proposal support per transition. The caller
+/// owns the buffer until all work on `stream` has finished.
+#[inline]
+pub fn spec_rejection_sample_sparse(
+    desc: &OnecatSpecRejectionTopkDesc,
+    proposal: &onecat_sys::DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        proposal.len() == 5 * 16 * 2 * size_of::<u32>(),
+        "bad proposal allocation"
+    );
+    let ptr = DevicePtr::from_buf(proposal).as_typed_ptr::<u32>();
+    check(unsafe { ffi::onecat_spec_rejection_sample_sparse(desc, ptr, stream) })?;
+    Ok(())
+}
+
+/// Like [`spec_rejection_sample_sparse`], with exactly 5 × 32 (ID, mass) pairs
+/// (320 `u32` words). Keep the buffer alive until `stream` has finished.
+#[inline]
+pub fn spec_rejection_sample_sparse_wide(
+    desc: &OnecatSpecRejectionTopkDesc,
+    proposal: &onecat_sys::DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        proposal.len() == 5 * 32 * 2 * size_of::<u32>(),
+        "bad wide proposal allocation"
+    );
+    let ptr = DevicePtr::from_buf(proposal).as_typed_ptr::<u32>();
+    check(unsafe { ffi::onecat_spec_rejection_sample_sparse_wide(desc, ptr, stream) })?;
     Ok(())
 }
 

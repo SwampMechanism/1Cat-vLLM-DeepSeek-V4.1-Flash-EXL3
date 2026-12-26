@@ -25,6 +25,40 @@ int main() {
   failing.world_size = 2;
   failing.p2p_group = group;
 
+  // Exercise error propagation with ranks entering the next generation
+  // immediately. Neither a previous error nor a late reader may leak across it.
+  auto rounds = [&](int r) {
+    bool valid = true;
+    for (uint64_t i = 0; i < 96; ++i) {
+      cudaError_t status = i % 3 == static_cast<uint64_t>(r) ? cudaErrorInvalidValue : cudaSuccess;
+      uint64_t generation = UINT64_MAX;
+      const bool arrived = group->bcast_barrier.arrive_and_wait(2, &generation, &status);
+      const auto expected = i % 3 == 2 ? cudaSuccess : cudaErrorInvalidValue;
+      if (!arrived || generation != i || status != expected) valid = false;
+    }
+    return valid;
+  };
+  auto peer = std::async(std::launch::async, rounds, 1);
+  const bool local_ok = rounds(0);
+  if (!peer.get() || !local_ok) {
+    group->abort_word = nullptr;
+    std::fprintf(stderr, "[FAIL] inconsistent broadcast generation or CUDA status\n");
+    return 1;
+  }
+
+  // Simulate a missing rank after control-plane admission. A failed CUDA
+  // vote must not admit readers, and abort must drain existing pins.
+  cudaError_t bad = cudaErrorMemoryAllocation;
+  if (!group->bcast_barrier.begin_reads(1, bad) || bad != cudaErrorMemoryAllocation ||
+      group->bcast_barrier.readers != 0) {
+    group->abort_word = nullptr;
+    return 1;
+  }
+  cudaError_t good = cudaSuccess;
+  if (!group->bcast_barrier.begin_reads(1, good) || group->bcast_barrier.readers != 1) {
+    group->abort_word = nullptr;
+    return 1;
+  }
   auto& barrier = group->copy_path.barrier;
   std::promise<int32_t> agreed;
   std::future<int32_t> result = agreed.get_future();
@@ -39,13 +73,17 @@ int main() {
   }
 
   const OnecatStatus status = onecat_comm_abort(&failing);
+  group->bcast_barrier.end_reads(true);
   const bool woken = result.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
   if (!woken) barrier.abort(failing.rank);  // release the thread so that the test can end
   waiter.join();
   const int32_t rank = result.get();
   group->abort_word = nullptr;  // not from cudaHostAlloc: the group must not free it
 
-  if (status != ONECAT_OK || !woken || rank != 1 || abort_word != 1u) {
+  if (status != ONECAT_OK || !woken || rank != 1 || abort_word != 1u ||
+      group->bcast_barrier.begin_reads(1, good) || group->bcast_barrier.readers != 0 ||
+      !group->ll_aborted ||
+      group->ordered_push.result.load() != -2) {
     std::fprintf(stderr, "[FAIL] status=%d woken=%d agreed_rank=%d abort_word=%u\n",
                  static_cast<int>(status), static_cast<int>(woken), rank, abort_word);
     return 1;

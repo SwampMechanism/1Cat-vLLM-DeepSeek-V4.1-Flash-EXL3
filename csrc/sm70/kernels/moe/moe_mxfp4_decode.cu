@@ -513,10 +513,11 @@ __global__ __launch_bounds__(256, (XCH <= 4) ? 3 : 2) void moe_qpn_w13_swiglu_k5
 // Expert-Striped Zero-Barrier High-Occupancy W2 + Fused Route Sum + Optional
 // Shared Expert Fold (T <= 64, S <= 384, I in {288, 576, 640}):
 //   - 160 CTAs (2 CTAs/SM) x NW in {12, 16} warps/CTA = 24..32 warps/SM!
-//   - Each warp streams ALL K-groups of its own disjoint experts contiguously
-//     with 1-deep 2-group __ldcs prefetch -> 100% DRAM row-buffer locality,
-//     9x fewer SMEM atomics, ZERO K-split barriers, 63-70 regs, lmem == 0B!
-template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP>
+//   - Each warp streams ALL K-groups (36 for I=576, 40 for I=640) of its own
+//     disjoint experts contiguously with 1-deep 2-group __ldcs prefetch ->
+//     100% DRAM row-buffer locality, 9x fewer SMEM atomics, ZERO K-split
+//     barriers, 63-70 regs, lmem == 0B!
+template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP, bool OrderedTop3 = false>
 __global__ __launch_bounds__(NW * 32, 2) void
 moe_qpn_w2_route_zb_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -530,7 +531,11 @@ moe_qpn_w2_route_zb_kernel(
   constexpr int SG = G >> 1;
   static_assert((K & 31) == 0);
 
-  __shared__ float acc[MAX_TOK][33];
+  // Each valid route owns one slot in perm, including repeated expert IDs.
+  // For top-3 keep the products separate until the final CTA barrier: adding
+  // three FP32 values in warp arrival order can change a seeded proposal.
+  constexpr int kSlots = OrderedTop3 ? 3 : 1;
+  __shared__ float acc[MAX_TOK * kSlots][33];
   __shared__ int32_t sgoff[MAX_GRP + 1];
   __shared__ int32_t sgid[MAX_GRP];
   __shared__ int32_t s_ngroups;
@@ -547,7 +552,8 @@ moe_qpn_w2_route_zb_kernel(
   const int lane_r0 = (lane & ~3) | (lane & 1);
   const int lane_r2 = lane_r0 | 2;
 
-  for (int i = tid; i < tokens * 32; i += NW * 32) {
+  // Invalid routes do not appear in perm. Leave their contribution at zero.
+  for (int i = tid; i < tokens * kSlots * 32; i += NW * 32) {
     acc[i >> 5][i & 31] = 0.0f;
   }
   for (int i = tid; i <= ngroups_max; i += NW * 32) {
@@ -588,7 +594,7 @@ moe_qpn_w2_route_zb_kernel(
     for (int base = 0; base < cnt; base += MMAX) {
       const int rows = min(MMAX, cnt - base);
       const int my_slot = (r < rows) ? __ldg(perm + beg + base + r) : -1;
-      const int my_tok = (my_slot >= 0) ? fast_div_tok(my_slot) : -1;
+      const int dst_row = OrderedTop3 ? my_slot : (my_slot >= 0 ? fast_div_tok(my_slot) : -1);
       const half* const xr =
           (my_slot >= 0) ? (act_slots + static_cast<size_t>(my_slot) * K)
                          : nullptr;
@@ -667,21 +673,28 @@ moe_qpn_w2_route_zb_kernel(
         }
       }
 
-      const int tok0 = __shfl_sync(0xFFFFFFFFu, my_tok, lane_r0);
-      const int tok2 = __shfl_sync(0xFFFFFFFFu, my_tok, lane_r2);
-      if (row0 < rows && tok0 >= 0) {
-        float* const dst0 = &acc[tok0][col0];
-        atomicAdd(dst0 + 0, c[0] * ep_sc);
-        atomicAdd(dst0 + 1, c[1] * ep_sc);
-        atomicAdd(dst0 + 4, c[4] * ep_sc);
-        atomicAdd(dst0 + 5, c[5] * ep_sc);
+      const int dst0 = __shfl_sync(0xFFFFFFFFu, dst_row, lane_r0);
+      const int dst2 = __shfl_sync(0xFFFFFFFFu, dst_row, lane_r2);
+      auto store = [](float* dst, float value) {
+        if constexpr (OrderedTop3) {
+          *dst = value;
+        } else {
+          atomicAdd(dst, value);
+        }
+      };
+      if (row0 < rows && dst0 >= 0) {
+        float* const dst = &acc[dst0][col0];
+        store(dst + 0, c[0] * ep_sc);
+        store(dst + 1, c[1] * ep_sc);
+        store(dst + 4, c[4] * ep_sc);
+        store(dst + 5, c[5] * ep_sc);
       }
-      if (row2 < rows && tok2 >= 0) {
-        float* const dst2 = &acc[tok2][col0];
-        atomicAdd(dst2 + 0, c[2] * ep_sc);
-        atomicAdd(dst2 + 1, c[3] * ep_sc);
-        atomicAdd(dst2 + 4, c[6] * ep_sc);
-        atomicAdd(dst2 + 5, c[7] * ep_sc);
+      if (row2 < rows && dst2 >= 0) {
+        float* const dst = &acc[dst2][col0];
+        store(dst + 0, c[2] * ep_sc);
+        store(dst + 1, c[3] * ep_sc);
+        store(dst + 4, c[6] * ep_sc);
+        store(dst + 5, c[7] * ep_sc);
       }
     }
   }
@@ -690,7 +703,11 @@ moe_qpn_w2_route_zb_kernel(
   for (int t = tid; t < tokens * 32; t += NW * 32) {
     const int tok = t >> 5;
     const int col = t & 31;
-    float v = acc[tok][col];
+    float v = acc[tok * kSlots][col];
+    if constexpr (OrderedTop3) {
+      v = __fadd_rn(v, acc[tok * kSlots + 1][col]);
+      v = __fadd_rn(v, acc[tok * kSlots + 2][col]);
+    }
     if (shared_fp16 != nullptr) {
       v += __half2float(
           shared_fp16[static_cast<size_t>(tok) * N + tile * 32 + col]);
@@ -865,7 +882,13 @@ OnecatStatus launch_moe_qpn_decode_fused(
 
     const size_t w13_part_bytes = align_up_size(
         static_cast<size_t>(5) * S * 2 * I * sizeof(float), 256u);
-    if (M <= 24 && S <= 144 && H == 5120 && (I & 31) == 0 &&
+#if defined(ONECAT_ATLAS_MOE)
+    // Both newer branches change the W13 summation order or scale point.
+    const bool keep_w13 = E == 128 && top_k == 3 && H == 5120 && I == 576;
+#else
+    constexpr bool keep_w13 = false;
+#endif
+    if (!keep_w13 && M <= 24 && S <= 144 && H == 5120 && (I & 31) == 0 &&
         ws_bytes >= need + w13_part_bytes) {
       auto* part_gu = reinterpret_cast<float*>(ws + need);
       const dim3 grid_w13(static_cast<unsigned>(I >> 5),
@@ -881,7 +904,7 @@ OnecatStatus launch_moe_qpn_decode_fused(
           part_gu, expert_weights, act_slots, I, S, swiglu_limit);
       st = check_kernel_launch("moe_qpn_w13_ks5_swiglu_reduce_kernel");
       if (st != ONECAT_OK) return st;
-    } else if (M <= 48 && S <= 288 && H == 5120 && (I & 31) == 0) {
+    } else if (!keep_w13 && M <= 48 && S <= 288 && H == 5120 && (I & 31) == 0) {
       const dim3 grid_w13(static_cast<unsigned>(I >> 5),
                           static_cast<unsigned>(ngroups_max));
       if (M <= 16) {
@@ -925,6 +948,14 @@ OnecatStatus launch_moe_qpn_decode_fused(
       if (st != ONECAT_OK) return st;
     }
 
+    // Includes all 5-row draft buckets through B4. One launch, no HBM
+    // partials. Bound both the activation slots and group metadata by 96.
+    if (I == 576 && top_k == 3 && M <= 32) {
+      moe_qpn_w2_route_zb_kernel<576, 16, 32, 96, true><<<w2_blocks, 512, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
+          shared_fp16, out_f32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,top3>");
+    }
     const bool use_nw12 = (M <= 12 && S <= 96);
     auto launch_w2_zb = [&]<int KD>() -> OnecatStatus {
       if (M <= 8 && S <= 64) {

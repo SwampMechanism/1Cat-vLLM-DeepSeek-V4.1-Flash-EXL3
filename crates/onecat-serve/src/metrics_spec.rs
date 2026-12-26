@@ -4,8 +4,65 @@
 
 use std::fmt::Write;
 
+use onecat_engine::engine::RollingThroughput;
 use onecat_engine::{L2StateMetrics, SchedulerMetricsSnapshot, SpecTelemetryStats};
 use serde_json::{Value, json};
+
+pub(super) fn build_rolling_status(r: &RollingThroughput) -> Value {
+    json!({
+        "window_seconds": RollingThroughput::WINDOW_SECONDS,
+        "coverage_seconds": r.coverage_seconds,
+        "prefill_tps": r.prefill_tps,
+        "decode_tps": r.decode_tps,
+        "spec_batch_rounds": r.spec_batch_rounds,
+        "spec_seq_rounds": r.spec_seq_rounds,
+        "spec_ms_per_batch_round": r.spec_ms_per_batch_round,
+        "spec_tokens_per_batch_round": r.spec_tokens_per_batch_round,
+        "spec_tokens_per_seq_round": r.spec_tokens_per_seq_round,
+    })
+}
+
+pub(super) fn append_rolling_telemetry(out: &mut String, escaped: &str, r: &RollingThroughput) {
+    let _ = writeln!(
+        out,
+        "# HELP onecat_rolling_window_seconds Target wall window for rolling engine gauges.\n\
+         # TYPE onecat_rolling_window_seconds gauge\n\
+         onecat_rolling_window_seconds{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_rolling_coverage_seconds Wall seconds since engine readiness capped at the rolling window, including idle time.\n\
+         # TYPE onecat_rolling_coverage_seconds gauge\n\
+         onecat_rolling_coverage_seconds{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_prefill_tokens_per_second Committed uncached engine prefill tokens per wall second over rolling coverage, including idle time.\n\
+         # TYPE onecat_rolling_prefill_tokens_per_second gauge\n\
+         onecat_rolling_prefill_tokens_per_second{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_decode_tokens_per_second Committed engine decode tokens (regular and speculative, excluding prefill first tokens) per wall second over rolling coverage, including idle time.\n\
+         # TYPE onecat_rolling_decode_tokens_per_second gauge\n\
+         onecat_rolling_decode_tokens_per_second{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_spec_batch_rounds Physical speculative batch rounds in the rolling window.\n\
+         # TYPE onecat_rolling_spec_batch_rounds gauge\n\
+         onecat_rolling_spec_batch_rounds{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_rolling_spec_seq_rounds Speculative sequence-rounds in the rolling window.\n\
+         # TYPE onecat_rolling_spec_seq_rounds gauge\n\
+         onecat_rolling_spec_seq_rounds{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_rolling_spec_ms_per_batch_round Rolling mean coordinator wall milliseconds per speculative batch round, excluding idle and prefill; zero without rounds.\n\
+         # TYPE onecat_rolling_spec_ms_per_batch_round gauge\n\
+         onecat_rolling_spec_ms_per_batch_round{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_spec_tokens_per_batch_round Rolling mean speculative output tokens delivered after trimming across all sequences per batch round; zero without rounds.\n\
+         # TYPE onecat_rolling_spec_tokens_per_batch_round gauge\n\
+         onecat_rolling_spec_tokens_per_batch_round{{model=\"{escaped}\"}} {:.6}\n\
+         # HELP onecat_rolling_spec_tokens_per_seq_round Rolling mean speculative output tokens delivered after trimming per sequence-round; zero without rounds.\n\
+         # TYPE onecat_rolling_spec_tokens_per_seq_round gauge\n\
+         onecat_rolling_spec_tokens_per_seq_round{{model=\"{escaped}\"}} {:.6}",
+        RollingThroughput::WINDOW_SECONDS,
+        r.coverage_seconds,
+        r.prefill_tps,
+        r.decode_tps,
+        r.spec_batch_rounds,
+        r.spec_seq_rounds,
+        r.spec_ms_per_batch_round,
+        r.spec_tokens_per_batch_round,
+        r.spec_tokens_per_seq_round,
+    );
+}
 
 /// Builds the `/v1/1cat/status` `prefix_cache.l2_state` JSON payload when Premix L2 state tiering is active.
 pub(crate) fn build_prefix_state_l2_status(m: &L2StateMetrics) -> Option<Value> {

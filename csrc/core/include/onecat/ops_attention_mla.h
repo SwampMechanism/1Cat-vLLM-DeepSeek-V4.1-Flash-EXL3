@@ -12,6 +12,46 @@
 extern "C" {
 #endif
 
+// ---- FP16 window and striped compressed history ----
+// max_position sentinel for MLA D512 prep/invrope and tail64: FP32 tables
+// by step row, not absolute position. Only offsets 0 and -1 are supported.
+#define ONECAT_MLA_ROPE_STEP (-1)
+// window[N,64] at pos; compressed[2,N,64] at pos and max(0,pos-1).
+OnecatStatus onecat_rope_init_step(float* window, float* compressed,
+                                   const int32_t* positions, int32_t num_tokens,
+                                   OnecatStream stream);
+
+// Zero = unsharded FP16. For 4 shards, offset i of each 8/16-row page lives
+// at peer i%4, row i/4 in [blocks,page_rows/4,row_bytes]. packed=0: FP16;
+// packed=1: FP4 + scales (512-D: 256+32 E4M3 bytes; 128-D: 64+4 UE8M0).
+// Order writes before peer reads; keep buffers and mappings through replay.
+typedef struct OnecatMlaHistory {
+  uint64_t peers[4];  // Device base addresses by rank; peers[rank] is local.
+  int32_t shards, rank, packed;
+  int32_t blocks;  // Physical page count per peer.
+} OnecatMlaHistory;
+
+// stride=0: legacy pages. Otherwise keep the slot map and FP16 ring
+// [slots,stride,512] alive through replay. Index by state_slots[seq] and position % stride.
+typedef struct OnecatMlaWindow {
+  const int32_t* state_slots;  // Device map: sequence -> slot in [0, slots).
+  int32_t stride;              // Rows per slot.
+  int32_t slots;
+} OnecatMlaWindow;
+
+typedef struct OnecatPagedLatentWriteDesc {
+  const void* src_fp16;
+  void* kv_cache_fp16;
+  const int32_t* block_table;
+  const int32_t* token_to_seq;
+  const int32_t* positions;
+  int32_t num_tokens, max_blocks_per_seq, block_size;
+  int32_t ratio, dim;
+  OnecatMlaHistory history;
+} OnecatPagedLatentWriteDesc;
+OnecatStatus onecat_attn_paged_latent_write_fp16(
+    const OnecatPagedLatentWriteDesc* desc, OnecatStream stream);
+
 // ---- Sliding Window FP16 Ring Prep & Prefill Tail Commit ----
 
 typedef struct OnecatMlaRingPrepDesc {

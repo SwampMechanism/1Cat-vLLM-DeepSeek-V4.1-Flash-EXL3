@@ -6,6 +6,7 @@
 
 pub mod auto_pack;
 pub mod cache;
+mod exl3;
 pub mod format;
 pub mod gguf;
 pub mod gguf_dequant;
@@ -24,6 +25,7 @@ pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
 mod pack_dsv41_dspark;
+mod pack_dsv41_exl3;
 mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
@@ -52,10 +54,12 @@ mod st_reader;
 mod stream_writer;
 
 pub use auto_pack::{
-    HfPackOptions, PackSummary, pack_hf_safetensors_to_onecw, pack_hf_safetensors_with_options,
-    resolve_or_prepare_pack_dir, resolve_or_prepare_pack_dir_with_options,
+    HfPackOptions, PackSummary, is_exl3_source, pack_hf_safetensors_to_onecw,
+    pack_hf_safetensors_with_options, resolve_or_prepare_pack_dir,
+    resolve_or_prepare_pack_dir_with_options,
 };
 pub use cache::{PackCache, PackCacheKey, TempPackDir};
+pub use exl3::{EXL3_MUL1_LAYOUT, exl3_tp_slice, is_exl3_stage, validate_exl3_mul1_v1};
 pub use format::{
     ONECW_DATA_ALIGN, ONECW_FLAG_QPN2_PREPACKED, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES,
     ONECW_MAGIC, ONECW_TENSOR_ALIGN, ONECW_VERSION, OnecwHeader, OnecwManifest, OnecwTensorMeta,
@@ -92,8 +96,11 @@ pub use pack_dflash2::{
 };
 pub use pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, compute_stage_layer_range, pack_deepseek_v41_dspark,
-    pack_deepseek_v41_stage, resolve_pp_partition,
+    pack_deepseek_v41_exl3_ep, pack_deepseek_v41_exl3_ep_profiled, pack_deepseek_v41_stage,
+    resolve_pp_partition,
 };
+pub use pack_dsv41_dspark::{DSPARK_MAX_LOCAL_INTER, paired_dspark_dir};
+pub use pack_dsv41_exl3::{EXL3_TOP6_MAX_BYTES, pack_exl3_1214_bank};
 pub use pack_engram::{
     ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,
 };

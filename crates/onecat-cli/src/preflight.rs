@@ -14,8 +14,8 @@ use onecat_plan::{
     EngineConfig, ModelConfig, QsaIndexer, SM70ExecutionPlan, SchedulerPolicyConfig,
 };
 use onecat_weights::{
-    ExternalDraftKind, SourceFormat, WeightArena, probe_source_qsa_indexer,
-    synthesize_gguf_config_json, validate_mmproj_for_model, validate_onecw_pack_for_plan,
+    ExternalDraftKind, SourceFormat, WeightArena, is_exl3_source, is_exl3_stage,
+    probe_source_qsa_indexer, synthesize_gguf_config_json, validate_mmproj_for_model,
     validate_overlays_for_source,
 };
 
@@ -28,8 +28,8 @@ pub(crate) struct PreflightInput<'a> {
     pub(crate) tp: usize,
     pub(crate) pp: usize,
     pub(crate) pp_stage: usize,
-    /// `false` for `plan` (no `--pp-stage` CLI flag), `true` for `serve`/`bench`.
-    pub(crate) strict_stage: bool,
+    /// `plan` may use stock configuration alone, but cannot prepare a missing stage.
+    pub(crate) plan_only: bool,
     pub(crate) overlays: &'a PackOverlayArgs,
 }
 
@@ -40,6 +40,40 @@ pub(crate) struct PreflightModel {
     pub(crate) existing_pack_dir: PathBuf,
     pub(crate) model_cfg: ModelConfig,
     pub(crate) external_dflash2: bool,
+    /// Only raw stock inputs on the coordinator use the pre-pack VRAM estimate.
+    pub(crate) estimate_before_pack: bool,
+}
+
+const EXL3_PACK_REQUIRED: &str = "raw routed EXL3 requires a matching .1cw stage for planning; \
+    run `onecat pack` first and pass --pack-dir with the matching --pp-stage";
+
+/// Only a genuinely weightless stock directory may fall back to a config estimate.
+/// Do not hide a scan error, broken weight link, or incomplete stage as config-only.
+fn plan_source_format(path: &Path) -> Result<Option<SourceFormat>> {
+    let error = match SourceFormat::detect(path) {
+        Ok(fmt) => return Ok(Some(fmt)),
+        Err(error) => error,
+    };
+    if error.is::<std::io::Error>()
+        || !path.is_dir()
+        || !(path.join("config.json").is_file() || path.join("params.json").is_file())
+    {
+        return Err(error);
+    }
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == "exl3_moe_plan.json" {
+            bail!(EXL3_PACK_REQUIRED);
+        }
+        if matches!(name.as_str(), "stage_info.json" | "pack_meta.json")
+            || [".1cw", ".safetensors", ".safetensors.index.json", ".gguf"]
+                .iter()
+                .any(|&suffix| name.ends_with(suffix))
+        {
+            return Err(error);
+        }
+    }
+    Ok(None)
 }
 
 /// Performs deterministic, read-only model/pack/overlay preflight validation.
@@ -51,6 +85,9 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
     }
     if input.pp == 0 {
         bail!("pp_size must be >= 1 (got 0)");
+    }
+    if input.pp_stage >= input.pp {
+        bail!("--pp-stage {} is outside --pp {}", input.pp_stage, input.pp);
     }
     if let Some(mmproj) = input.overlays.mmproj.as_deref() {
         validate_mmproj_for_model(input.model, input.pack_dir, mmproj)?;
@@ -86,17 +123,30 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             ..EngineConfig::default()
         };
         let model_cfg = ModelConfig::from_engine_config(&cfg)?;
+        // An explicit stock pack must not turn a known EXL3 target into MXFP4.
+        if (input.model.join("config.json").is_file() || input.model.is_file())
+            && !is_exl3_stage(pack_dir)?
+            && plan_source_format(input.model)? == Some(SourceFormat::Safetensors)
+            && is_exl3_source(input.model)?
+        {
+            bail!(EXL3_PACK_REQUIRED);
+        }
         return Ok(PreflightModel {
             effective_model_dir,
             existing_pack_dir: pack_dir.to_path_buf(),
             model_cfg,
             external_dflash2: false,
+            estimate_before_pack: false,
         });
     }
 
-    let fmt = SourceFormat::detect(input.model)?;
+    let fmt = if input.plan_only {
+        plan_source_format(input.model)?
+    } else {
+        Some(SourceFormat::detect(input.model)?)
+    };
     match fmt {
-        SourceFormat::Onecw => {
+        Some(SourceFormat::Onecw) => {
             let pack_dir = if input.model.is_file() {
                 input
                     .model
@@ -126,9 +176,10 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 existing_pack_dir: pack_dir,
                 model_cfg,
                 external_dflash2: false,
+                estimate_before_pack: false,
             })
         }
-        SourceFormat::Safetensors => {
+        Some(SourceFormat::Safetensors) | None => {
             let model_dir = if input.model.is_file() {
                 input
                     .model
@@ -153,15 +204,26 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 Some(model_cfg.hidden_size),
             )?;
             let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
-            model_cfg.qsa_indexer = probe_qsa_indexer(&model_dir, fmt, &model_cfg);
+            if let Some(format) = fmt {
+                model_cfg.qsa_indexer = probe_qsa_indexer(&model_dir, format, &model_cfg);
+            }
+            // Routed widths and local arena sizes come from validated packed ranks,
+            // never the stock HF quantization. Runtime can defer; read-only plan cannot.
+            let raw_exl3 = fmt.is_some()
+                && (input.plan_only || input.pp_stage == 0)
+                && is_exl3_source(input.model)?;
+            if input.plan_only && raw_exl3 {
+                bail!(EXL3_PACK_REQUIRED);
+            }
             Ok(PreflightModel {
                 effective_model_dir: model_dir,
                 existing_pack_dir: PathBuf::new(),
                 model_cfg,
                 external_dflash2,
+                estimate_before_pack: input.pp_stage == 0 && !raw_exl3,
             })
         }
-        SourceFormat::Gguf => {
+        Some(format @ SourceFormat::Gguf) => {
             let cfg_val = synthesize_gguf_config_json(input.model, input.tp)?;
             let mut model_cfg = ModelConfig::from_json_value(&cfg_val)?;
             let validated = validate_overlays_for_source(
@@ -173,12 +235,13 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 Some(model_cfg.hidden_size),
             )?;
             let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
-            model_cfg.qsa_indexer = probe_qsa_indexer(input.model, fmt, &model_cfg);
+            model_cfg.qsa_indexer = probe_qsa_indexer(input.model, format, &model_cfg);
             Ok(PreflightModel {
                 effective_model_dir: input.model.to_path_buf(),
                 existing_pack_dir: PathBuf::new(),
                 model_cfg,
                 external_dflash2,
+                estimate_before_pack: input.pp_stage == 0,
             })
         }
     }
@@ -217,24 +280,19 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
-    SM70ExecutionPlan::resolve_with_scheduler_config(
-        &cfg,
-        hw,
-        &pre.model_cfg,
-        pre.model_cfg.dcp_enabled,
-        scheduler_policy,
-    )
+    onecat_engine::resolve_execution_plan_with_scheduler(&cfg, hw, &pre.model_cfg, scheduler_policy)
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {
-    if pack_dir.join("rank0.diw").is_file() {
+    // Keep the explicit upstream DIW path, never as a bypass for a .1cw stage.
+    if input.pack_dir.is_some()
+        && pack_dir.join("rank0.diw").is_file()
+        && !pack_dir.join("rank0.1cw").exists()
+        && !is_exl3_stage(pack_dir)?
+    {
         return Ok(());
     }
-    if input.strict_stage {
-        WeightArena::validate_pack(pack_dir, input.tp, input.pp, input.pp_stage)
-    } else {
-        validate_onecw_pack_for_plan(pack_dir, input.tp, input.pp)
-    }
+    WeightArena::validate_pack(pack_dir, input.tp, input.pp, input.pp_stage)
 }
 
 /// Unreadable headers leave the question to packing and loading, which report the cause.
@@ -284,6 +342,8 @@ mod tests {
 
     use super::*;
     use crate::cache_cmd::resolve_auto_tp;
+
+    mod sources;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -480,7 +540,7 @@ mod tests {
             tp: auto_tp,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &no_overlays,
         })
         .unwrap();
@@ -506,7 +566,7 @@ mod tests {
             tp: 4,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &no_overlays,
         })
         .unwrap();
@@ -531,7 +591,7 @@ mod tests {
             tp: 4,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &no_overlays,
         })
         .err()
@@ -550,7 +610,7 @@ mod tests {
             tp: 4,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &absent_overlays,
         })
         .err()
@@ -614,7 +674,7 @@ mod tests {
             tp: 2,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &valid_df_overlay,
         })
         .err()
@@ -631,7 +691,7 @@ mod tests {
             tp: 4,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &valid_df_overlay,
         })
         .unwrap();
@@ -698,7 +758,7 @@ mod tests {
             tp: 2,
             pp: 1,
             pp_stage: 0,
-            strict_stage: false,
+            plan_only: true,
             overlays: &PackOverlayArgs::default(),
         })
         .unwrap();
@@ -718,7 +778,7 @@ mod tests {
                 tp: 2,
                 pp: 1,
                 pp_stage: 0,
-                strict_stage: false,
+                plan_only: true,
                 overlays: &bad_ov,
             })
             .is_err()

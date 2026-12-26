@@ -1,87 +1,112 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — PP Final-Stage Sparse Top-K Sampling, Penalties & Speculative Rejection.
 
 use std::ffi::c_void;
-use std::ops::Range;
 use std::ptr;
-use std::sync::Barrier;
 
 use anyhow::Result;
 use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 use onecat_models::{DeepseekV41Rank, ModelRunner};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatSampleDesc, Session, stream_sync};
-
-use crate::engine::sampler::{
-    Shortlist, covers_nucleus_for, full_vocab_chunks, match_spec_samples, shortlist_for,
+use onecat_ops::{
+    Comm, DeviceMutPtr, Event, OnecatSampleDesc, OnecatStream, Session, stream_sync,
+    stream_wait_event,
 };
+
 use crate::request::TokenLogprobInfo;
 
 use super::stage_sparse_state::{
-    B_ACNT, B_MINP, B_TEMP, B_TOPK, B_TOPP, SPARSE_K, SPARSE_PACK_STRIDE, StageSparseState,
-    build_step_csr, pinned_d2h, pinned_h2d, with_sparse_state,
+    B_ACNT, B_MINP, B_TEMP, B_TOPK, B_TOPP, SPARSE_K, StageSparseState, build_step_csr, d2h, h2d,
+    with_sparse_state,
 };
 pub(super) use super::stage_sparse_state::{
-    preinit_sparse_state_tls, record_output_tokens_tls, record_prompt_tokens_tls,
-    reset_sparse_slots_tls, seed_penalty_slots_tls,
+    record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
 };
 use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
     expand_row_temperatures, pack_pp_bias_csr, pack_pp_bitmask_batch,
 };
-use super::stage_worker::StageSamplerBufs;
-use super::wire::{PpStepWire, pad_slice};
+use super::stage_worker::{PinnedI32Buf, StageSamplerBufs};
+use super::wire::{PpStepWire, PpWireFrame, pad_slice};
+
+pub(super) fn can_stage_sample(frame: &PpWireFrame, pinned_len: usize) -> bool {
+    let step = &frame.step;
+    // b1_trial also checks the sampling policy, masks, bias, penalties and logprobs.
+    cfg!(all(
+        feature = "pp-fast-sample",
+        not(feature = "pp-proposal-shadow")
+    )) && frame.b1_trial()
+        && step.penalty_csr.is_none()
+        && step.seeds.len() == 1
+        && step.top_ps.len() == 1
+        && step.min_ps.len() == 1
+        && matches!(step.input.max_q_len, 5 | 6)
+        && step.input.token_ids.len() == step.input.max_q_len as usize
+        && pinned_len > step.input.token_ids.len()
+}
+
+pub(super) fn stage_sample(
+    sess: &Session,
+    world_size: usize,
+    step: &PpStepWire,
+    stream: OnecatStream,
+) -> Result<()> {
+    with_sparse_state(|guard| {
+        let k = step.input.token_ids.len();
+        let st = StageSparseState::ensure(guard, sess, world_size, 1, k, 0, 0, 0, 0)?;
+        h2d(st.d_draft_tokens, &step.input.token_ids, stream)?;
+        // Use frame-owned singletons, not temporary padded vectors. The
+        // worker retains the frame through the readback fence.
+        h2d(st.d_seq[B_TEMP], &step.temperatures, stream)?;
+        h2d(st.d_seeds, &step.seeds, stream)?;
+        h2d(st.d_seq[B_TOPP], &step.top_ps, stream)?;
+        h2d(st.d_seq[B_TOPK], &step.top_ks, stream)?;
+        h2d(st.d_seq[B_MINP], &step.min_ps, stream)
+    })
+}
+
+pub(super) struct StagedSample<'a> {
+    pub(super) gate: &'a super::step_gate::StepGate,
+    pub(super) ctx_count: usize,
+    pub(super) pinned: &'a mut PinnedI32Buf,
+    pub(super) verify_done: &'a Event,
+    pub(super) ready: &'a Event,
+}
+
+impl StagedSample<'_> {
+    fn readback(
+        self,
+        st: &StageSparseState,
+        sess: &Session,
+        runner: &DeepseekV41Rank,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        // B1: one count followed by all K token positions. Commit uses only the
+        // staged context rows, not the rejection outputs or the host decision.
+        let (counts, tokens) = self.pinned.as_mut_slice()[..=self.ctx_count].split_at_mut(1);
+        self.verify_done.record(stream)?;
+        runner.dspark_launch_sampled_ctx(sess, self.ctx_count, stream, || self.gate.wait())?;
+        let copy = sess.copy_stream();
+        stream_wait_event(copy, self.verify_done)?;
+        let transfer = (|| -> Result<()> {
+            d2h(counts, st.d_seq[B_ACNT], copy)?;
+            d2h(tokens, st.d_acc_tokens, copy)?;
+            self.ready.record(copy)?;
+            self.ready.sync()?;
+            Ok(())
+        })();
+        if let Err(error) = transfer {
+            // Even if the second copy or the event failed, retire the first DMA
+            // before releasing the pinned slice and the TLS device storage.
+            let _ = stream_sync(copy);
+            return Err(error);
+        }
+        Ok((counts.to_vec(), tokens.to_vec()))
+    }
+}
 
 pub(super) type VerifySampleOut = (Vec<i32>, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
-
-fn classify_step_shortlists(step: &PpStepWire, b: usize) -> (Vec<Shortlist>, bool, bool) {
-    let mut sl = Vec::with_capacity(b);
-    let mut any_full = false;
-    let mut any_check = false;
-    for s in 0..b {
-        let t = step.temperatures.get(s).copied().unwrap_or(0.0);
-        let p = step.top_ps.get(s).copied().unwrap_or(1.0);
-        let k = step.top_ks.get(s).copied().unwrap_or(-1);
-        let m = step.min_ps.get(s).copied().unwrap_or(0.0);
-        let mode = shortlist_for(t, p, k, m);
-        any_full |= mode == Shortlist::Full;
-        any_check |= mode == Shortlist::CheckNucleus;
-        sl.push(mode);
-    }
-    (sl, any_full, any_check)
-}
-
-fn uncovered_step_rows(
-    packed: &[f32],
-    step: &PpStepWire,
-    shortlists: &[Shortlist],
-    rows_per_seq: usize,
-) -> Vec<Range<usize>> {
-    let mut runs: Vec<Range<usize>> = Vec::new();
-    let rows = shortlists.len() * rows_per_seq;
-    for (s, &mode) in shortlists.iter().enumerate() {
-        if mode != Shortlist::CheckNucleus {
-            continue;
-        }
-        let temp = step.temperatures.get(s).copied().unwrap_or(0.0);
-        let top_p = step.top_ps.get(s).copied().unwrap_or(1.0);
-        let min_p = step.min_ps.get(s).copied().unwrap_or(0.0);
-        let start = s * rows_per_seq;
-        for row in start..start + rows_per_seq {
-            if covers_nucleus_for(packed, rows, row, temp, top_p, min_p) {
-                continue;
-            }
-            if let Some(last) = runs.last_mut().filter(|r| r.end == row) {
-                last.end += 1;
-            } else {
-                runs.push(row..row + 1);
-            }
-        }
-    }
-    runs
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_verify6_sparse_rejection(
@@ -89,415 +114,240 @@ pub(super) fn run_verify6_sparse_rejection(
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
-    tp_barrier: &Barrier,
     runner: &DeepseekV41Rank,
     step: &PpStepWire,
     verify_k: usize,
     vocab_size: i32,
     stream: onecat_ops::OnecatStream,
+    proposal: Option<&onecat_ops::DeviceBuffer>,
+    logit_row_offset: usize,
+    staged: Option<StagedSample<'_>>,
+    #[cfg(feature = "pp-proposal-shadow")] proposals: &mut super::proposal_shadow::Shadow,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
     let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
     let sharded = runner.lm_head_is_sharded();
-    let has_pen = step.has_penalties();
+    let record_history = step.penalty_csr.is_none() && step.has_penalties();
     let want_lp = step.requests_logprobs();
     let max_top_lp = step.max_top_logprobs();
     let total_verify = b * vk;
-    if total_verify == 0 {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
-    }
-    let temps = pad_slice(&step.temperatures, b, 0.0);
-    let (shortlists, any_full, any_check) = classify_step_shortlists(step, b);
-    let pure_bounded = !any_full && !any_check;
+    let temps = staged
+        .is_none()
+        .then(|| pad_slice(&step.temperatures, b, 0.0));
     let bias_csr = pack_pp_bias_csr(&step.logit_bias, b);
     let packed_masks = pack_pp_bitmask_batch(&step.token_mask_bitmasks, b, vk, vocab_size as usize);
     with_sparse_state(|guard| {
         let csr = build_step_csr(guard, step, b);
-        let st = StageSparseState::ensure(
-            guard,
-            sess,
-            world_size,
-            b,
-            total_verify,
-            csr.1.len(),
-            bias_csr.ids.len(),
-            packed_masks.num_masked_rows,
-            packed_masks.bitmask_words,
-            Some(tp_barrier),
-            Some(stream),
-        )?;
-        pinned_h2d(
-            st.d_draft_tokens,
-            &mut st.h_draft_tokens,
-            &step.input.token_ids[..total_verify],
-            stream,
-        )?;
+        let st = if staged.is_some() {
+            // No intervening sampler runs on this rank thread. Slot resets only
+            // touch history; never replace the pool containing the staged inputs.
+            guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing staged sampler"))?
+        } else {
+            let st = StageSparseState::ensure(
+                guard,
+                sess,
+                world_size,
+                b,
+                total_verify,
+                csr.ids.len(),
+                bias_csr.ids.len(),
+                packed_masks.num_masked_rows,
+                packed_masks.bitmask_words,
+            )?;
+            h2d(
+                st.d_draft_tokens,
+                &step.input.token_ids[..total_verify],
+                stream,
+            )?;
+            st
+        };
+        let mut logits = runner.logits_ptr();
+        if logit_row_offset != 0 {
+            anyhow::ensure!(
+                cfg!(feature = "pp-c4-target")
+                    && b == 1
+                    && vk == logit_row_offset
+                    && matches!(vk, 5 | 6)
+                    && sharded
+                    && world_size == 4
+                    && vocab_size == 129_280
+                    && !logits.is_null(),
+                "invalid paired logits extent"
+            );
+            logits =
+                logits.wrapping_byte_add(logit_row_offset * (vocab_size as usize / world_size) * 2);
+        }
         let gathered = st.run_penalties_and_topk_gather(
             rank,
             world_size,
             tp_comm,
-            runner.logits_ptr(),
+            logits,
             sharded,
             step,
-            &temps,
+            temps.as_deref(),
             &csr,
             &bias_csr,
             &packed_masks,
             total_verify,
             vk as i32,
             vocab_size,
-            !any_full,
+            true,
             stream,
         )?;
         let tp_size = if sharded { world_size as i32 } else { 1 };
         let emit_lp = rank == 0 && want_lp && total_verify > 0;
-        let top_n = total_verify * max_top_lp;
-
-        if pure_bounded {
-            if sharded || rank == 0 {
+        if sharded || rank == 0 {
+            if staged.is_none() {
                 st.upload_filter_params(step, b, stream)?;
-                ops_spec::spec_rejection_sample_topk(
-                    &OnecatSpecRejectionTopkDesc {
-                        gathered_packed: gathered,
-                        draft_tokens: st.d_draft_tokens as *const i32,
-                        temperatures: st.d_seq[B_TEMP] as *const f32,
-                        top_ps: st.d_seq[B_TOPP] as *const f32,
-                        top_ks: st.d_seq[B_TOPK] as *const i32,
-                        min_ps: st.d_seq[B_MINP] as *const f32,
-                        out_accepted_counts: st.d_seq[B_ACNT] as *mut i32,
-                        out_accepted_tokens: st.d_acc_tokens as *mut i32,
-                        out_accepted_logprobs: if emit_lp {
-                            st.d_out_logprobs as *mut f32
-                        } else {
-                            ptr::null_mut()
-                        },
-                        seeds: st.d_seeds.cast(),
-                        step_offset: step.step_offset,
-                        tp_size,
-                        num_seqs: b as i32,
-                        verify_k: vk as i32,
-                        k: SPARSE_K as i32,
-                        draft_row_stride: vk as i32,
-                        draft_col_offset: 1,
-                        ..OnecatSpecRejectionTopkDesc::default()
-                    },
-                    stream,
-                )?;
             }
-            if !sharded && world_size > 1 {
-                let c = tp_comm.ok_or_else(|| {
-                    anyhow::anyhow!("TP > 1 requires Comm for verify6 rejection broadcast")
-                })?;
-                ops_comm::broadcast(
-                    c,
-                    DeviceMutPtr::from_raw(st.d_seq[B_ACNT]),
-                    b * 4,
-                    0,
-                    stream,
-                )?;
-                ops_comm::broadcast(
-                    c,
-                    DeviceMutPtr::from_raw(st.d_acc_tokens),
-                    total_verify * 4,
-                    0,
-                    stream,
-                )?;
-            }
-            if emit_lp && max_top_lp > 0 {
-                let row_temps = expand_row_temperatures(&temps, vk);
-                pinned_h2d(st.d_spec_row_temps, &mut st.h_row_temps, &row_temps, stream)?;
-                let row_seeds: Vec<_> = step
-                    .seeds
-                    .iter()
-                    .flat_map(|&seed| std::iter::repeat_n(seed, vk))
-                    .collect();
-                pinned_h2d(st.d_seeds, &mut st.h_seeds, &row_seeds, stream)?;
-                ops_spec::tp_merge_topk_and_sample(
-                    &OnecatTpMergeSampleDesc {
-                        gathered_packed: gathered,
-                        temperatures: st.d_spec_row_temps as *const f32,
-                        out_token_ids: st.d_spec_scratch_tokens as *mut i32,
-                        out_top_logprob_vals: st.d_out_top_lp_vals as *mut f32,
-                        out_top_logprob_ids: st.d_out_top_lp_ids as *mut i32,
-                        seeds: st.d_seeds.cast(),
-                        step_offset: step.step_offset,
-                        tp_size,
-                        num_rows: total_verify as i32,
-                        k: SPARSE_K as i32,
-                        top_logprobs_n: max_top_lp as i32,
-                        ..OnecatTpMergeSampleDesc::default()
-                    },
-                    stream,
-                )?;
-                pinned_d2h(
-                    &mut st.h_top_vals,
-                    st.d_out_top_lp_vals as *const c_void,
-                    top_n,
-                    stream,
-                )?;
-                pinned_d2h(
-                    &mut st.h_top_ids,
-                    st.d_out_top_lp_ids as *const c_void,
-                    top_n,
-                    stream,
-                )?;
-            }
-            pinned_d2h(
-                &mut st.h_counts,
-                st.d_seq[B_ACNT] as *const c_void,
-                b,
-                stream,
-            )?;
-            pinned_d2h(
-                &mut st.h_tokens,
-                st.d_acc_tokens as *const c_void,
-                total_verify,
-                stream,
-            )?;
-            if emit_lp {
-                pinned_d2h(
-                    &mut st.h_lp_vals,
-                    st.d_out_logprobs as *const c_void,
-                    total_verify,
-                    stream,
-                )?;
-            }
-            stream_sync(stream)?;
-            let mut counts = st.h_counts[..b].to_vec();
-            let tokens = st.h_tokens[..total_verify].to_vec();
-            if packed_masks.num_masked_rows > 0 {
-                clamp_masked_verify_counts(step, &mut counts);
-            }
-            if has_pen {
-                st.hist
-                    .record_verify_accepts(&step.input.state_slots, &counts, &tokens, vk);
-            }
-            let logprobs = if emit_lp {
-                let top_vals = if max_top_lp > 0 {
-                    &st.h_top_vals[..top_n]
+            let desc = OnecatSpecRejectionTopkDesc {
+                gathered_packed: gathered,
+                draft_tokens: st.d_draft_tokens as *const i32,
+                temperatures: st.d_seq[B_TEMP] as *const f32,
+                top_ps: st.d_seq[B_TOPP] as *const f32,
+                top_ks: st.d_seq[B_TOPK] as *const i32,
+                min_ps: st.d_seq[B_MINP] as *const f32,
+                out_accepted_counts: st.d_seq[B_ACNT] as *mut i32,
+                out_accepted_tokens: st.d_acc_tokens as *mut i32,
+                out_accepted_logprobs: if emit_lp {
+                    st.d_out_logprobs as *mut f32
                 } else {
-                    &[]
-                };
-                let top_ids = if max_top_lp > 0 {
-                    &st.h_top_ids[..top_n]
-                } else {
-                    &[]
-                };
-                build_verify_accepted_logprobs(
-                    step,
-                    b,
-                    vk,
-                    &counts,
-                    &st.h_lp_vals[..total_verify],
-                    top_vals,
-                    top_ids,
-                    max_top_lp,
-                )
-            } else {
-                Vec::new()
+                    ptr::null_mut()
+                },
+                seeds: st.d_seeds.cast(),
+                step_offset: step.step_offset,
+                tp_size,
+                num_seqs: b as i32,
+                verify_k: vk as i32,
+                k: SPARSE_K as i32,
+                draft_row_stride: vk as i32,
+                draft_col_offset: 1,
+                ..OnecatSpecRejectionTopkDesc::default()
             };
-            return Ok((counts, tokens, logprobs));
-        }
-
-        // Exact full-vocabulary (and certified nucleus-shortlist) speculative verification:
-        // DSpark-5 proposes deterministic tokens, so independent target draws per position
-        // matched against drafts preserve the exact full-vocabulary target distribution.
-        let full_rows: Vec<Range<usize>> = if any_full {
-            std::iter::once(0..total_verify).collect()
-        } else if sharded || rank == 0 {
-            let ranks = if sharded { world_size } else { 1 };
-            let n_packed = ranks * total_verify * SPARSE_PACK_STRIDE;
-            pinned_d2h(
-                &mut st.h_gathered_packed,
-                gathered as *const c_void,
-                n_packed,
-                stream,
-            )?;
-            stream_sync(stream)?;
-            uncovered_step_rows(&st.h_gathered_packed[..n_packed], step, &shortlists, vk)
-        } else {
-            Vec::new()
-        };
-
-        if rank == 0 {
-            st.upload_verify_row_params(step, b, vk, stream)?;
-            if !any_full && full_rows.first() != Some(&(0..total_verify)) {
-                ops_spec::tp_merge_topk_and_sample(
-                    &OnecatTpMergeSampleDesc {
-                        gathered_packed: gathered,
-                        temperatures: st.d_spec_row_temps as *const f32,
-                        top_ps: st.d_spec_row_top_ps as *const f32,
-                        top_ks: st.d_spec_row_top_ks as *const i32,
-                        min_ps: st.d_spec_row_min_ps as *const f32,
-                        seeds: st.d_seeds.cast(),
-                        step_offset: step.step_offset,
-                        out_token_ids: st.d_spec_scratch_tokens as *mut i32,
-                        out_token_logprobs: if emit_lp {
-                            st.d_out_logprobs as *mut f32
-                        } else {
-                            ptr::null_mut()
-                        },
-                        out_top_logprob_vals: if emit_lp && max_top_lp > 0 {
-                            st.d_out_top_lp_vals as *mut f32
-                        } else {
-                            ptr::null_mut()
-                        },
-                        out_top_logprob_ids: if emit_lp && max_top_lp > 0 {
-                            st.d_out_top_lp_ids as *mut i32
-                        } else {
-                            ptr::null_mut()
-                        },
-                        top_logprobs_n: if emit_lp { max_top_lp as i32 } else { 0 },
-                        tp_size,
-                        num_rows: total_verify as i32,
-                        k: SPARSE_K as i32,
-                        ..OnecatTpMergeSampleDesc::default()
-                    },
-                    stream,
-                )?;
+            if let Some(q) = proposal {
+                #[cfg(feature = "pp-wide-q")]
+                ops_spec::spec_rejection_sample_sparse_wide(&desc, q, stream)?;
+                #[cfg(not(feature = "pp-wide-q"))]
+                ops_spec::spec_rejection_sample_sparse(&desc, q, stream)?;
+            } else {
+                ops_spec::spec_rejection_sample_topk(&desc, stream)?;
             }
         }
-
-        let chunk_cap = runner
-            .lm_head_max_full_logit_rows()
-            .max(1)
-            .min(total_verify.max(1));
-        for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_cap) {
-            let chunk_logits =
-                runner.gather_full_logits_range(tp_comm, row_start, chunk_rows, stream)?;
-            if rank == 0 {
-                let off4 = row_start * 4;
-                let off8 = row_start * 8;
-                let off_tlp = row_start * max_top_lp * 4;
-                ops_spec::sample_tokens(
-                    &OnecatSampleDesc {
-                        logits: chunk_logits,
-                        temperatures: DevicePtr::from_raw(st.d_spec_row_temps)
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        top_ps: DevicePtr::from_raw(st.d_spec_row_top_ps)
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        top_ks: DevicePtr::from_raw(st.d_spec_row_top_ks)
-                            .byte_add(off4)
-                            .as_typed_ptr::<i32>(),
-                        min_ps: DevicePtr::from_raw(st.d_spec_row_min_ps)
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        seeds: DevicePtr::from_raw(st.d_seeds)
-                            .byte_add(off8)
-                            .as_typed_ptr::<u64>(),
-                        step_offset: step.step_offset,
-                        out_token_ids: DeviceMutPtr::from_raw(st.d_spec_scratch_tokens)
-                            .byte_add(off4)
-                            .as_typed_mut_ptr::<i32>(),
-                        out_token_logprobs: if emit_lp {
-                            DeviceMutPtr::from_raw(st.d_out_logprobs)
-                                .byte_add(off4)
-                                .as_typed_mut_ptr::<f32>()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        out_top_logprob_vals: if emit_lp && max_top_lp > 0 {
-                            DeviceMutPtr::from_raw(st.d_out_top_lp_vals)
-                                .byte_add(off_tlp)
-                                .as_typed_mut_ptr::<f32>()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        out_top_logprob_ids: if emit_lp && max_top_lp > 0 {
-                            DeviceMutPtr::from_raw(st.d_out_top_lp_ids)
-                                .byte_add(off_tlp)
-                                .as_typed_mut_ptr::<i32>()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        batch_size: chunk_rows as i32,
-                        vocab_size,
-                        top_logprobs_n: if emit_lp { max_top_lp as i32 } else { 0 },
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
-            }
-        }
-
-        if world_size > 1 {
+        if !sharded && world_size > 1 {
             let c = tp_comm.ok_or_else(|| {
-                anyhow::anyhow!("TP > 1 requires Comm for full-vocab verify sample broadcast")
+                anyhow::anyhow!("TP > 1 requires Comm for verify6 rejection broadcast")
             })?;
             ops_comm::broadcast(
                 c,
-                DeviceMutPtr::from_raw(st.d_spec_scratch_tokens),
+                DeviceMutPtr::from_raw(st.d_seq[B_ACNT]),
+                b * 4,
+                0,
+                stream,
+            )?;
+            ops_comm::broadcast(
+                c,
+                DeviceMutPtr::from_raw(st.d_acc_tokens),
                 total_verify * 4,
                 0,
                 stream,
             )?;
         }
-        pinned_d2h(
-            &mut st.h_tokens,
-            st.d_spec_scratch_tokens as *const c_void,
-            total_verify,
-            stream,
-        )?;
-        if emit_lp {
-            pinned_d2h(
-                &mut st.h_lp_vals,
-                st.d_out_logprobs as *const c_void,
-                total_verify,
+        let mut lp_vals = if emit_lp {
+            vec![0.0f32; total_verify]
+        } else {
+            Vec::new()
+        };
+        let mut top_vals = if emit_lp && max_top_lp > 0 {
+            vec![0.0f32; total_verify * max_top_lp]
+        } else {
+            Vec::new()
+        };
+        let mut top_ids = if emit_lp && max_top_lp > 0 {
+            vec![-1i32; total_verify * max_top_lp]
+        } else {
+            Vec::new()
+        };
+        if emit_lp && max_top_lp > 0 {
+            let row_temps =
+                expand_row_temperatures(temps.as_deref().unwrap_or(&step.temperatures), vk);
+            h2d(st.d_spec_row_temps, &row_temps, stream)?;
+            let row_seeds: Vec<_> = step
+                .seeds
+                .iter()
+                .flat_map(|&seed| std::iter::repeat_n(seed, vk))
+                .collect();
+            h2d(st.d_seeds, &row_seeds, stream)?;
+            ops_spec::tp_merge_topk_and_sample(
+                &OnecatTpMergeSampleDesc {
+                    gathered_packed: gathered,
+                    temperatures: st.d_spec_row_temps as *const f32,
+                    out_token_ids: st.d_spec_scratch_tokens as *mut i32,
+                    out_top_logprob_vals: st.d_out_top_lp_vals as *mut f32,
+                    out_top_logprob_ids: st.d_out_top_lp_ids as *mut i32,
+                    seeds: st.d_seeds.cast(),
+                    step_offset: step.step_offset,
+                    tp_size,
+                    num_rows: total_verify as i32,
+                    k: SPARSE_K as i32,
+                    top_logprobs_n: max_top_lp as i32,
+                    ..OnecatTpMergeSampleDesc::default()
+                },
                 stream,
             )?;
-            if max_top_lp > 0 {
-                pinned_d2h(
-                    &mut st.h_top_vals,
-                    st.d_out_top_lp_vals as *const c_void,
-                    top_n,
-                    stream,
-                )?;
-                pinned_d2h(
-                    &mut st.h_top_ids,
-                    st.d_out_top_lp_ids as *const c_void,
-                    top_n,
-                    stream,
-                )?;
+            d2h(&mut top_vals, st.d_out_top_lp_vals as *const c_void, stream)?;
+            d2h(&mut top_ids, st.d_out_top_lp_ids as *const c_void, stream)?;
+        }
+        #[cfg(feature = "pp-proposal-shadow")]
+        let observed = rank == 0
+            && sharded
+            && world_size == 4
+            && b == 1
+            && proposals.enqueue(runner, vk, gathered, stream)?;
+        let (mut counts, tokens) = if let Some(staged) = staged {
+            let result = staged.readback(st, sess, runner, stream)?;
+            if rank == 0 {
+                use std::sync::atomic::{AtomicU8, Ordering};
+                static SEEN: AtomicU8 = AtomicU8::new(0);
+                let sparse = proposal.is_some();
+                let bit = 1 << (2 * (vk - 5) + usize::from(sparse));
+                if SEEN.load(Ordering::Relaxed) & bit == 0
+                    && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+                {
+                    tracing::info!(vk, sparse, "PP staged sampled readback completed");
+                }
             }
+            result
+        } else {
+            let mut counts = vec![0i32; b];
+            let mut tokens = vec![0i32; total_verify];
+            d2h(&mut counts, st.d_seq[B_ACNT], stream)?;
+            d2h(&mut tokens, st.d_acc_tokens, stream)?;
+            if emit_lp {
+                d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
+            }
+            stream_sync(stream)?;
+            (counts, tokens)
+        };
+        anyhow::ensure!(
+            proposal.is_none() || (counts.len() == 1 && (1..=vk as i32).contains(&counts[0])),
+            "invalid sparse q result"
+        );
+        #[cfg(feature = "pp-proposal-shadow")]
+        if observed {
+            proposals.after_sync(step, vocab_size);
         }
-        stream_sync(stream)?;
-
-        let draft_k = vk.saturating_sub(1);
-        let mut compact_drafts = Vec::with_capacity(b * draft_k);
-        for s in 0..b {
-            compact_drafts.extend_from_slice(&step.input.token_ids[s * vk + 1..(s + 1) * vk]);
-        }
-        let (mut counts, tokens) =
-            match_spec_samples(&compact_drafts, &st.h_tokens[..total_verify], b, vk);
         if packed_masks.num_masked_rows > 0 {
             clamp_masked_verify_counts(step, &mut counts);
         }
-        if has_pen {
+        if record_history {
             st.hist
                 .record_verify_accepts(&step.input.state_slots, &counts, &tokens, vk);
         }
         let logprobs = if emit_lp {
-            let top_vals = if max_top_lp > 0 {
-                &st.h_top_vals[..top_n]
-            } else {
-                &[]
-            };
-            let top_ids = if max_top_lp > 0 {
-                &st.h_top_ids[..top_n]
-            } else {
-                &[]
-            };
             build_verify_accepted_logprobs(
-                step,
-                b,
-                vk,
-                &counts,
-                &st.h_lp_vals[..total_verify],
-                top_vals,
-                top_ids,
-                max_top_lp,
+                step, b, vk, &counts, &lp_vals, &top_vals, &top_ids, max_top_lp,
             )
         } else {
             Vec::new()
@@ -512,7 +362,6 @@ pub(super) fn run_standard_sample(
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
-    tp_barrier: &Barrier,
     runner: &mut DeepseekV41Rank,
     sb: &StageSamplerBufs,
     step: &PpStepWire,
@@ -526,7 +375,7 @@ pub(super) fn run_standard_sample(
 
     let want_lp = step.requests_logprobs();
     let max_top_lp = step.max_top_logprobs();
-    let (shortlists, any_full, any_check) = classify_step_shortlists(step, b);
+    let use_sparse = step.sparse_batch();
     let temps = pad_slice(&step.temperatures, b, 0.0);
 
     let bias_csr = pack_pp_bias_csr(&step.logit_bias, b);
@@ -539,12 +388,10 @@ pub(super) fn run_standard_sample(
             world_size,
             b,
             b,
-            csr.1.len(),
+            csr.ids.len(),
             bias_csr.ids.len(),
             packed_masks.num_masked_rows,
             packed_masks.bitmask_words,
-            Some(tp_barrier),
-            Some(stream),
         )?;
         let gathered = st.run_penalties_and_topk_gather(
             rank,
@@ -553,40 +400,25 @@ pub(super) fn run_standard_sample(
             runner.logits_ptr(),
             sharded,
             step,
-            &temps,
+            Some(&temps),
             &csr,
             &bias_csr,
             &packed_masks,
             b,
             1,
             vocab_size,
-            !any_full,
+            use_sparse,
             stream,
         )?;
-        let full_rows: Vec<Range<usize>> = if any_full {
-            std::iter::once(0..b).collect()
-        } else if any_check && (sharded || rank == 0) {
-            let ranks = if sharded { world_size } else { 1 };
-            let n_packed = ranks * b * SPARSE_PACK_STRIDE;
-            pinned_d2h(
-                &mut st.h_gathered_packed,
-                gathered as *const c_void,
-                n_packed,
-                stream,
-            )?;
-            stream_sync(stream)?;
-            uncovered_step_rows(&st.h_gathered_packed[..n_packed], step, &shortlists, 1)
+        let full_logits = if use_sparse {
+            ptr::null()
         } else {
-            Vec::new()
+            runner.gather_full_logits(tp_comm, b_i32, stream)?
         };
-        let all_sparse = !any_full && full_rows.is_empty();
         let emit_lp = rank == 0 && want_lp && b > 0;
-        if rank == 0 || (need_all_ranks && sharded && all_sparse) {
+        if rank == 0 || (need_all_ranks && sharded && use_sparse) {
             st.upload_filter_params(step, b, stream)?;
-            if any_full {
-                pinned_h2d(st.d_seq[B_TEMP], &mut st.h_temps, &temps, stream)?;
-            }
-            if !any_full && full_rows.first() != Some(&(0..b)) {
+            if use_sparse {
                 ops_spec::tp_merge_topk_and_sample(
                     &OnecatTpMergeSampleDesc {
                         gathered_packed: gathered,
@@ -620,59 +452,34 @@ pub(super) fn run_standard_sample(
                     },
                     stream,
                 )?;
-            }
-        }
-        let chunk_cap = runner.lm_head_max_full_logit_rows().max(1).min(b.max(1));
-        for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_cap) {
-            let chunk_logits =
-                runner.gather_full_logits_range(tp_comm, row_start, chunk_rows, stream)?;
-            if rank == 0 {
-                let off4 = row_start * 4;
-                let off8 = row_start * 8;
-                let off_tlp = row_start * max_top_lp * 4;
+            } else {
+                h2d(st.d_seq[B_TEMP], &temps, stream)?;
                 ops_spec::sample_tokens(
                     &OnecatSampleDesc {
-                        logits: chunk_logits,
-                        temperatures: DevicePtr::from_raw(st.d_seq[B_TEMP])
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        top_ps: DevicePtr::from_raw(st.d_seq[B_TOPP])
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        top_ks: DevicePtr::from_raw(st.d_seq[B_TOPK])
-                            .byte_add(off4)
-                            .as_typed_ptr::<i32>(),
-                        min_ps: DevicePtr::from_raw(st.d_seq[B_MINP])
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        out_token_ids: DeviceMutPtr::from_buf_offset(&sb.d_out_tokens, off4)
-                            .as_typed_mut_ptr::<i32>(),
+                        logits: full_logits,
+                        temperatures: st.d_seq[B_TEMP] as *const f32,
+                        top_ps: st.d_seq[B_TOPP] as *const f32,
+                        top_ks: st.d_seq[B_TOPK] as *const i32,
+                        min_ps: st.d_seq[B_MINP] as *const f32,
+                        out_token_ids: sb.d_out_tokens.as_mut_ptr() as *mut i32,
                         out_token_logprobs: if emit_lp {
-                            DeviceMutPtr::from_raw(st.d_out_logprobs)
-                                .byte_add(off4)
-                                .as_typed_mut_ptr::<f32>()
+                            st.d_out_logprobs as *mut f32
                         } else {
                             ptr::null_mut()
                         },
                         out_top_logprob_vals: if emit_lp && max_top_lp > 0 {
-                            DeviceMutPtr::from_raw(st.d_out_top_lp_vals)
-                                .byte_add(off_tlp)
-                                .as_typed_mut_ptr::<f32>()
+                            st.d_out_top_lp_vals as *mut f32
                         } else {
                             ptr::null_mut()
                         },
                         out_top_logprob_ids: if emit_lp && max_top_lp > 0 {
-                            DeviceMutPtr::from_raw(st.d_out_top_lp_ids)
-                                .byte_add(off_tlp)
-                                .as_typed_mut_ptr::<i32>()
+                            st.d_out_top_lp_ids as *mut i32
                         } else {
                             ptr::null_mut()
                         },
-                        seeds: DevicePtr::from_raw(st.d_seeds)
-                            .byte_add(off8)
-                            .as_typed_ptr::<u64>(),
+                        seeds: st.d_seeds.cast(),
                         step_offset: step.step_offset,
-                        batch_size: chunk_rows as i32,
+                        batch_size: b_i32,
                         vocab_size,
                         top_logprobs_n: if emit_lp { max_top_lp as i32 } else { 0 },
                         ..Default::default()
@@ -681,7 +488,7 @@ pub(super) fn run_standard_sample(
                 )?;
             }
         }
-        if need_all_ranks && (!all_sparse || !sharded) && world_size > 1 {
+        if need_all_ranks && (!use_sparse || !sharded) && world_size > 1 {
             let c = tp_comm.ok_or_else(|| {
                 anyhow::anyhow!("TP > 1 requires Comm for sparse sample broadcast")
             })?;
@@ -694,47 +501,47 @@ pub(super) fn run_standard_sample(
             )?;
         }
         if emit_lp {
-            pinned_d2h(
-                &mut st.h_lp_vals,
-                st.d_out_logprobs as *const c_void,
-                b,
-                stream,
-            )?;
-            let top_n = b * max_top_lp;
+            let mut lp_vals = vec![0.0f32; b];
+            d2h(&mut lp_vals, st.d_out_logprobs as *const c_void, stream)?;
+            let mut top_vals = vec![0.0f32; b * max_top_lp];
+            let mut top_ids = vec![-1i32; b * max_top_lp];
             if max_top_lp > 0 {
-                pinned_d2h(
-                    &mut st.h_top_vals,
-                    st.d_out_top_lp_vals as *const c_void,
-                    top_n,
-                    stream,
-                )?;
-                pinned_d2h(
-                    &mut st.h_top_ids,
-                    st.d_out_top_lp_ids as *const c_void,
-                    top_n,
-                    stream,
-                )?;
+                d2h(&mut top_vals, st.d_out_top_lp_vals as *const c_void, stream)?;
+                d2h(&mut top_ids, st.d_out_top_lp_ids as *const c_void, stream)?;
             }
             stream_sync(stream)?;
-            let top_vals = if max_top_lp > 0 {
-                &st.h_top_vals[..top_n]
-            } else {
-                &[]
-            };
-            let top_ids = if max_top_lp > 0 {
-                &st.h_top_ids[..top_n]
-            } else {
-                &[]
-            };
             return Ok(build_standard_logprobs(
-                step,
-                b,
-                &st.h_lp_vals[..b],
-                top_vals,
-                top_ids,
-                max_top_lp,
+                step, b, &lp_vals, &top_vals, &top_ids, max_top_lp,
             ));
         }
         Ok(Vec::new())
     })
+}
+
+#[cfg(all(test, feature = "pp-sparse-q"))]
+#[test]
+fn staged_sample_requires_plain_trial_and_space_for_count() {
+    use crate::pp_worker::pipeline_tests::pipeline_b1_tests::sparse_frame;
+
+    let enabled = cfg!(feature = "pp-fast-sample") && !cfg!(feature = "pp-proposal-shadow");
+    for k in [5, 6] {
+        let mut f = sparse_frame(k, 512);
+        let capacity = k as usize + 1;
+        assert_eq!(can_stage_sample(&f, capacity), enabled);
+        assert!(!can_stage_sample(&f, capacity - 1));
+        f.proposal_q.clear();
+        assert_eq!(can_stage_sample(&f, capacity), enabled);
+        f.step.min_ps.clear();
+        assert!(!can_stage_sample(&f, capacity));
+        f.step.min_ps.push(0.0);
+        f.step.penalty_csr = Some(Default::default());
+        assert!(!can_stage_sample(&f, capacity));
+        f.step.penalty_csr = None;
+        f.step.want_logprobs = vec![true];
+        assert!(!can_stage_sample(&f, capacity));
+        f.step.want_logprobs.clear();
+        f.micro_batch_id = super::paired_rows::PAIR_ID;
+        assert!(!can_stage_sample(&f, capacity));
+    }
+    assert!(!can_stage_sample(&sparse_frame(4, 512), 7));
 }

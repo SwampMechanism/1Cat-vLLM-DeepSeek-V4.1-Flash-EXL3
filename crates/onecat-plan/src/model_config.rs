@@ -54,6 +54,9 @@ pub enum QuantScheme {
     Nvfp4,
     Fp8Block,
     Mxfp4,
+    /// Resolved packed format only; HF quantization metadata cannot select this.
+    #[serde(rename = "exl3_mul1_v1")]
+    Exl3Mul1,
     Awq,
     Gptq,
     W4A16,
@@ -68,6 +71,7 @@ impl QuantScheme {
             Self::Nvfp4 => "nvfp4_group16",
             Self::Fp8Block => "fp8_e4m3_block",
             Self::Mxfp4 => "mxfp4_ue8m0",
+            Self::Exl3Mul1 => "exl3_mul1_v1",
             Self::Awq => "awq_w4a16",
             Self::Gptq => "gptq_w4a16",
             Self::W4A16 => "w4a16",
@@ -243,20 +247,21 @@ impl ModelConfig {
     pub fn from_json_value(root: &Value) -> Result<Self> {
         let text = root.get("text_config").unwrap_or(root);
 
-        let architecture = root
-            .get("architectures")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .unwrap_or("Qwen3_5ForConditionalGeneration")
-            .to_string();
-
-        let model_type = text
+        let arch = root["architectures"].get(0).and_then(Value::as_str);
+        let mt = text
             .get("model_type")
             .or_else(|| root.get("model_type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen3_5_text")
-            .to_string();
+            .and_then(Value::as_str);
+        // The V4.1 packer accepts either identifier; don't fill its missing half with Qwen.
+        let defaults = if arch.is_some_and(|a| a.eq_ignore_ascii_case("DeepseekV41ForCausalLM"))
+            || matches!(mt, Some("deepseek_v41" | "deepseek_v41_text"))
+        {
+            ("DeepseekV41ForCausalLM", "deepseek_v41_text")
+        } else {
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5_text")
+        };
+        let architecture = arch.unwrap_or(defaults.0).to_owned();
+        let model_type = mt.unwrap_or(defaults.1).to_owned();
 
         let num_experts = get_usize(text, "num_experts", get_usize(text, "n_routed_experts", 0));
         let family = detect_family(&architecture, &model_type, num_experts);
@@ -438,7 +443,7 @@ impl ModelConfig {
             }
         }
 
-        let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text);
+        let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text, family);
 
         let bos_token_id = text
             .get("bos_token_id")
@@ -597,47 +602,37 @@ fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamil
     }
 }
 
-fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
+fn detect_quant_scheme(root: &Value, text: &Value, family: ModelFamily) -> (QuantScheme, f32) {
     let qc = root
         .get("quantization_config")
         .or_else(|| text.get("quantization_config"));
     let Some(qc) = qc else {
         return (QuantScheme::Fp16, 16.0);
     };
-    let method = qc
-        .get("quant_method")
-        .and_then(Value::as_str)
+    let method = qc["quant_method"]
+        .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bits = qc.get("bits").and_then(Value::as_u64);
-    let avg_bpw = qc
-        .get("avg_bits_per_weight")
-        .and_then(Value::as_f64)
+    let bits = qc["bits"].as_u64();
+    let avg_bpw = qc["avg_bits_per_weight"]
+        .as_f64()
         .map(|v| v as f32)
         .filter(|&v| v > 0.0);
 
-    match method.as_str() {
-        "gguf" => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
-        "awq" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Awq, 4.25)
-            };
+    match (method.as_str(), bits) {
+        ("gguf", _) => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
+        ("awq" | "gptq" | "gptq_v2" | "gptq_marlin", Some(8)) | ("w8a16", _) => {
+            return (QuantScheme::W8A16, 8.25);
         }
-        "gptq" | "gptq_v2" | "gptq_marlin" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Gptq, 4.25)
-            };
-        }
-        "w4a16" | "int4" => return (QuantScheme::W4A16, 4.25),
-        "w8a16" => return (QuantScheme::W8A16, 8.25),
+        ("awq", _) => return (QuantScheme::Awq, 4.25),
+        ("gptq" | "gptq_v2" | "gptq_marlin", _) => return (QuantScheme::Gptq, 4.25),
+        ("w4a16" | "int4", _) => return (QuantScheme::W4A16, 4.25),
         _ => {}
     }
 
     let s = qc.to_string().to_ascii_lowercase();
+    // Explicit NVFP4 wins even with UE8M0 scales. A generic V4.1 expert_dtype=fp4
+    // does not identify the backbone, and only validated rank files select EXL3.
     if s.contains("nvfp4") {
         let bpw = if detect_compressed_tensors_fp8(qc).is_some() {
             5.8
@@ -647,6 +642,13 @@ fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
         (QuantScheme::Nvfp4, bpw)
     } else if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
         (QuantScheme::Mxfp4, 4.5)
+    } else if family == ModelFamily::DeepseekV41
+        && method == "fp8"
+        && qc["expert_dtype"]
+            .as_str()
+            .is_some_and(|d| d.eq_ignore_ascii_case("fp4"))
+    {
+        (QuantScheme::Fp8Block, 8.16)
     } else if s.contains("fp4") {
         (QuantScheme::Nvfp4, 4.5)
     } else if s.contains("fp8") || s.contains("float8") {

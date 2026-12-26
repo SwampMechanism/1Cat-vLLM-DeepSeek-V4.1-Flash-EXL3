@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified: include sharded M5/M6 trials, inactive sample, and a fully masked row.
 // onecat_local_topk_fp16 against the exact CPU reference, on logits full of ties: the Top-K set and
 // its order (value descending, then index ascending), k_eff below K for rows with few finite
 // logits, NaN / +-inf / +-0, the exact local logsumexp (T = 1), the probe value, and the packed rows
@@ -64,8 +65,6 @@ class DevVec {
   void upload(const std::vector<T>& v) const {
     MUST(cudaMemcpy(ptr_, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess,
          "upload");
-    // A copy from pageable memory returns once the data is staged; the DMA may still be running
-    // while the call under test launches on the non-blocking session stream.
     MUST(cudaDeviceSynchronize() == cudaSuccess, "upload sync");
   }
   std::vector<T> download() const {
@@ -124,6 +123,10 @@ int check_sum_order(OnecatSession sess, const TopkCase& c, const TopkOutputs& o,
 void run_case(OnecatSession sess, OnecatStream stream, const std::string& dist, int vocab,
               int rows, int top_k) {
   TopkCase c{rows, vocab, top_k, make_logits(dist, rows, vocab, top_k), {}};
+  if (vocab == 32320) {
+    std::fill_n(c.logits.begin() + (rows - 2) * vocab, 4096, uint16_t{0xfc00});
+    std::fill_n(c.logits.begin() + (rows - 1) * vocab, vocab, uint16_t{0xfc00});
+  }
   Rng rng{0xC0FFEEull ^ static_cast<uint64_t>(vocab)};
   for (int r = 0; r < rows; ++r) c.probe_ids.push_back(static_cast<int32_t>(rng.next() % vocab));
   const size_t rk = static_cast<size_t>(rows) * top_k;
@@ -149,7 +152,7 @@ void run_case(OnecatSession sess, OnecatStream stream, const std::string& dist, 
   t.local_vocab_size = vocab;
   t.vocab_offset = 0;
   t.k = top_k;
-  t.rows_per_seq = 1;
+  t.rows_per_seq = vocab == 32320 ? rows : 1;
   MUST(onecat_local_topk_fp16(&t, stream) == ONECAT_OK, "launch");
   MUST(onecat_stream_sync(stream) == ONECAT_OK, "sync");
 
@@ -181,6 +184,13 @@ int main() {
         run_case(sess, stream, dist, vocab, 3, top_k);
         ++cases;
       }
+    }
+  }
+  for (int m : {5, 6}) {
+    for (const char* dist : {"gauss", "coarse", "equal", "special", "few",
+                             "crowd500", "crowd512", "crowd513", "crowd650"}) {
+      run_case(sess, stream, dist, 32320, m, 64);
+      ++cases;
     }
   }
   // The cut byte holds N candidates: 500 and 512 stay in shared memory (fast path), 513 to 650

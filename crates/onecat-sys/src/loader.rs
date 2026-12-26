@@ -16,7 +16,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::ffi::OnecatStatus;
+use crate::ffi::{OnecatBackendInfo, OnecatStatus};
 
 thread_local! {
     static MISSING_SYM_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -123,7 +123,8 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
 
     if let Some(explicit) = std::env::var_os("ONECAT_BACKEND_LIB").filter(|v| !v.is_empty()) {
-        push_unique(&mut out, PathBuf::from(explicit));
+        // A pinned binary pair must never silently fall through to another DSO.
+        return vec![PathBuf::from(explicit)];
     }
 
     let detected = detect_cuda_sm_lib().or_else(detect_accel_lib);
@@ -213,7 +214,32 @@ fn load_backend() -> std::result::Result<BackendHandle, String> {
             // Verify mandatory Tier-1 identity symbols exist before accepting the plugin.
             let abi_sym = unsafe { libc::dlsym(handle, c"onecat_abi_version".as_ptr()) };
             let info_sym = unsafe { libc::dlsym(handle, c"onecat_query_backend_info".as_ptr()) };
-            if !abi_sym.is_null() && !info_sym.is_null() {
+            let layout_sym = unsafe { libc::dlsym(handle, c"onecat_abi_layout_table".as_ptr()) };
+            if !abi_sym.is_null() && !info_sym.is_null() && !layout_sym.is_null() {
+                // Never publish a handle (or cache a descriptor-taking symbol)
+                // before checking the one layout-independent ABI entry point.
+                // Calling the dispatch wrapper here would recurse into BACKEND.
+                type AbiFn = unsafe extern "C" fn() -> u32;
+                let abi = unsafe { std::mem::transmute::<*mut c_void, AbiFn>(abi_sym) };
+                let actual = unsafe { abi() };
+                let expected = crate::ffi::ONECAT_ABI_VERSION;
+                if actual != expected {
+                    unsafe { libc::dlclose(handle) };
+                    return Err(format!(
+                        "{s}: ABI version mismatch: expected {expected}, backend reported {actual}"
+                    ));
+                }
+                type InfoFn = unsafe extern "C" fn(*mut OnecatBackendInfo) -> OnecatStatus;
+                let query = unsafe { std::mem::transmute::<*mut c_void, InfoFn>(info_sym) };
+                let mut info = OnecatBackendInfo::default();
+                let status = unsafe { query(&mut info) };
+                if status != OnecatStatus::ONECAT_OK || info.abi_version != expected {
+                    unsafe { libc::dlclose(handle) };
+                    return Err(format!(
+                        "{s}: invalid backend identity ({status:?}): ABI {}, expected {expected}",
+                        info.abi_version
+                    ));
+                }
                 return Ok(BackendHandle {
                     handle,
                     lib_label: s,
@@ -223,7 +249,7 @@ fn load_backend() -> std::result::Result<BackendHandle, String> {
                 let _ = libc::dlclose(handle);
             }
             errors.push(format!(
-                "{s}: missing mandatory symbols onecat_abi_version/onecat_query_backend_info"
+                "{s}: missing mandatory onecat_abi_version/onecat_query_backend_info/onecat_abi_layout_table"
             ));
         } else {
             let err = unsafe {

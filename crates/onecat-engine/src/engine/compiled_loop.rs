@@ -357,7 +357,22 @@ fn publish_dp_stats(
     decode_tps: f64,
 ) {
     let snap = scheduler.snapshot();
-    let mut st = shared.stats.write();
+    let mut published = shared.stats.write();
+    let mut spec = published.spec.clone();
+    let draft_accepted = snap.spec_accepted_tokens.saturating_sub(snap.spec_rounds);
+    spec.spec_batch_rounds = snap.decode_batch_steps;
+    spec.spec_seq_rounds = snap.spec_rounds;
+    spec.spec_round_wall_us = snap.decode_time_us;
+    spec.draft_proposed = snap.spec_draft_proposed;
+    spec.draft_accepted = draft_accepted;
+    spec.draft_delivered = draft_accepted;
+    spec.delivered_tokens = snap.spec_accepted_tokens;
+    spec.verified_tokens = snap.spec_draft_proposed.saturating_add(snap.spec_rounds);
+    let st = published.update_counters(
+        snap.total_prompt_tokens,
+        snap.total_completion_tokens,
+        &spec,
+    );
     st.running_reqs = snap.running_reqs;
     st.waiting_reqs = snap.waiting_reqs;
     st.kv_blocks_free = snap.kv_blocks_free;
@@ -367,8 +382,6 @@ fn publish_dp_stats(
     } else {
         0.0
     };
-    st.total_prompt_tokens = snap.total_prompt_tokens;
-    st.total_completion_tokens = snap.total_completion_tokens;
     if prefill_tps > 0.0 {
         st.last_prefill_tps = prefill_tps;
     }
@@ -384,15 +397,6 @@ fn publish_dp_stats(
     if snap.spec_rounds > 0 {
         st.avg_accept_len = snap.spec_accepted_tokens as f64 / snap.spec_rounds as f64;
     }
-    let draft_accepted = snap.spec_accepted_tokens.saturating_sub(snap.spec_rounds);
-    st.spec.spec_batch_rounds = snap.decode_batch_steps;
-    st.spec.spec_seq_rounds = snap.spec_rounds;
-    st.spec.spec_round_wall_us = snap.decode_time_us;
-    st.spec.draft_proposed = snap.spec_draft_proposed;
-    st.spec.draft_accepted = draft_accepted;
-    st.spec.draft_delivered = draft_accepted;
-    st.spec.delivered_tokens = snap.spec_accepted_tokens;
-    st.spec.verified_tokens = snap.spec_draft_proposed.saturating_add(snap.spec_rounds);
     st.last_queue_wait_ms = snap.last_queue_wait_ms;
     st.avg_queue_wait_ms = snap.avg_queue_wait_ms;
     let total_us = snap.prefill_time_us.saturating_add(snap.decode_time_us);

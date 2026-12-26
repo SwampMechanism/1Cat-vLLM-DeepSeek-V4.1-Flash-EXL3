@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::config::KvCodecKind;
-use crate::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
+use crate::{EngineConfig, ModelConfig, ModelFamily, QuantScheme, SM70ExecutionPlan};
 
 /// Pre-load KV context bounds distinguishing the conservative pre-load estimate from the
 /// provable hard upper bound that post-load `reconcile_context` can never exceed.
@@ -92,6 +92,54 @@ pub(crate) fn extra_mtp_kv_layers(
 }
 
 impl VramBudget {
+    pub(crate) fn validate_minimum_kv(
+        &self,
+        free: u64,
+        block_size: usize,
+        stage: Option<crate::exl3::StageBudget>,
+    ) -> Result<()> {
+        if self.num_kv_blocks < 16 {
+            let gib = crate::vram_budget::GIB as f64;
+            let total_gib = self.total_vram_bytes as f64 / gib;
+            let free_gib = free as f64 / gib;
+            let usable_gib = self.usable_vram_bytes as f64 / gib;
+            let weights_gib = self.estimated_weights_bytes as f64 / gib;
+            let scratch_gib = self.activation_workspace_bytes as f64 / gib;
+            let gdn_gib = self.gdn_state_bytes as f64 / gib;
+            let occupied_hint = if free_gib < total_gib * 0.8 {
+                format!(
+                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
+                     (another process may be occupying {:.2} GiB)",
+                    total_gib - free_gib
+                )
+            } else {
+                String::new()
+            };
+            let kv_hint = if stage.is_some() {
+                "a smaller --prefill-chunk"
+            } else {
+                "--kv-codec fp8/int8"
+            };
+            bail!(
+                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
+                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
+                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
+                 try {kv_hint}, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
+                self.num_kv_blocks,
+                self.kv_capacity_tokens,
+            );
+        }
+        if let Some(stage) = stage
+            && self.kv_capacity_tokens < block_size
+        {
+            bail!(
+                "{}: no usable KV after reserving DSpark staging",
+                stage.description()
+            );
+        }
+        Ok(())
+    }
+
     /// After loading the arena, count its bytes exactly once. Keep the pre-load limit even
     /// if other processes released memory, and never spend bytes a concurrent user took.
     pub fn for_loaded_rank(&self, arena: u64, free_after_load: u64, block_size: usize) -> Self {
@@ -127,9 +175,11 @@ impl VramBudget {
 
     /// Computes both the conservative pre-load KV token estimate and the provable hard upper bound
     /// on post-load usable KV tokens across all supported model families:
-    /// - `Qwen35Dense` / `Inkling2`: rank init caps KV bytes by `self.kv_cache_bytes` via
+    /// - `Qwen35Dense` / `Inkling2` / `MuseGlimmer`: rank init caps KV bytes by `self.kv_cache_bytes` via
     ///   `for_loaded_rank` and excludes 1 graph-padding block, so `self.kv_capacity_tokens` is exact.
-    /// - `DeepseekV41`: sizes INT8+DCP compressed KV directly to post-load free VRAM up to the
+    /// - `DeepseekV41` EXL3: the runner caps striped MLA pages at the admitted stage budget;
+    ///   its usable capacity already excludes the dummy page and all DSpark staging slots.
+    /// - Stock `DeepseekV41`: sizes INT8+DCP compressed KV directly to post-load free VRAM up to the
     ///   2,250,000-block virtual MLA arena ceiling (`init.rs`); `hard_max` is bounded by fitting
     ///   KV pages within `usable_vram_bytes` capped at 2,250,000 virtual blocks.
     /// - `Qwen4Moe`: rank init computes exact post-load KV blocks after optional PLE host eviction
@@ -148,6 +198,9 @@ impl VramBudget {
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
             ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
+                conservative
+            }
+            ModelFamily::DeepseekV41 if model_cfg.quant_scheme == QuantScheme::Exl3Mul1 => {
                 conservative
             }
             ModelFamily::DeepseekV41 => {
@@ -228,19 +281,21 @@ impl VramBudget {
         }
         let bounds = self.context_capacity_bounds(config, model_cfg, dcp_size);
         if config.max_context > bounds.hard_max_tokens {
-            let est_blocks = self.num_kv_blocks.saturating_sub(1);
-            // Switching to INT8 only buys capacity for a family that currently stores FP16.
-            let kv_hint = if config.kv_codec == KvCodecKind::Fp16 {
-                ", switch --kv-codec int8"
+            let est_blocks = self.kv_capacity_tokens / config.block_size.max(1);
+            // EXL3 requires TP4 and has no INT8 KV path.
+            let kv_hint = if model_cfg.quant_scheme == QuantScheme::Exl3Mul1 {
+                "reduce --prefill-chunk"
+            } else if config.kv_codec == KvCodecKind::Fp16 {
+                "increase --tp, switch --kv-codec int8"
             } else {
-                ""
+                "increase --tp"
             };
             let msg = format!(
                 "requested max_context={} exceeds maximum possible GPU KV capacity of {} tokens \
                  (pre-load hard ceiling; conservative pre-load estimate: {} tokens, {est_blocks} blocks x {} tokens; \
                  actual resident capacity is still verified after weight load). \
                  Lower --max-context to <= {}, omit --max-context for auto, reduce --max-concurrency, \
-                 increase --tp{kv_hint}, or pass --no-strict to clamp after load",
+                 {kv_hint}, or pass --no-strict to clamp after load",
                 config.max_context,
                 bounds.hard_max_tokens,
                 bounds.conservative_est_tokens,

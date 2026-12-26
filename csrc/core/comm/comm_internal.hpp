@@ -58,7 +58,7 @@ OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
                                       OnecatDtype dtype, OnecatStream stream);
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
-                           int32_t root_rank, OnecatStream stream);
+                           int32_t root_rank, OnecatStream stream, bool loading = false);
 
 OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t send_count,

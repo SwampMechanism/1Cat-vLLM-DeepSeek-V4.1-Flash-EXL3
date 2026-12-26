@@ -256,6 +256,39 @@ OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
     const void* shared_mid_fp16, int32_t shared_block_n, int32_t shared_block_k,
     float* w2_part_out_fp32, OnecatStream stream);
 
+// Routed EXL3 MUL1 v1. Expert IDs are global even for expert-parallel shards.
+// Chunk in the supplied workspace; wait on shared_done_event (if non-NULL)
+// before the first reduction and include shared_out_fp16 exactly once.
+typedef struct OnecatMoeExl3ForwardDesc {
+  const void* hidden_states;  // [num_tokens, hidden_size] FP16
+  const void* codes;          // W1, W3, W2, [N/32,K/16,2,4*twice_bits] u32 per matrix.
+                              // Expert offsets are multiples of 4 words. Tuning 14 also
+                              // requires a 16-byte aligned base (standard .1cw: 256).
+  const void* scales;         // FP16 [local_experts, 3*(hidden_size+intermediate_size)]
+  const uint32_t* meta;       // [num_experts, 4]: word offset, scale row, 2*bits, 0
+                              // 2*bits = 4/5/6/8/10, or 0 for an unowned expert
+  const int32_t* expert_ids;
+  const float* expert_weights;
+  const void* shared_out_fp16;
+  OnecatEvent shared_done_event;
+  float* output_fp32;
+  void* workspace;
+  size_t workspace_bytes;
+  size_t codes_bytes;
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;
+  int32_t intermediate_size;  // Local to this layer and rank
+  int32_t local_experts;
+  float swiglu_limit;
+  int32_t tuning;  // 0 = default; 1..14 experiments (11/12: inline IDs; 13: generic
+                   // indexing; 14: Volta cooperative strip reads with policy 0 splits).
+} OnecatMoeExl3ForwardDesc;
+
+OnecatStatus onecat_moe_exl3_forward_fp32(
+    const OnecatMoeExl3ForwardDesc* desc, OnecatStream stream);
+
 typedef struct OnecatMoeRouterSqrtSpDesc {
   const float* logits_fp32;   // Top-K variant (NULL for GEMV variant)
   const void* x_fp16;         // GEMV variant (NULL for Top-K variant)
@@ -297,6 +330,30 @@ OnecatStatus onecat_moe_shared_gu_router_plan_sqrtsp_sharded_m8(
     float* ws_sh_part_fp32, size_t ws_sh_bytes, int32_t shared_inter,
     int32_t block_n, int32_t block_k, float swiglu_limit, int32_t* out_perm,
     int32_t* out_gids, int32_t* out_goff, OnecatStream stream);
+
+// Combined text router and rank-local EXL3 projection (no TP reduction).
+// Null descriptor, negative or unequal token counts: INVALID_ARG. Two zero
+// counts: OK without inspecting buffers or handles. Otherwise a disabled build
+// returns UNSUPPORTED. For ZIP, supply the biased GEMV router (no logits),
+// matching dimensions, x_fp16 == hidden_states, out_ids == expert_ids and
+// out_weights == expert_weights. Provide writable IDs and weights [M,top_k],
+// FP32 output [M,hidden_size] and 8-byte-aligned ws_scores_fp32 [M,num_experts,2].
+// For M=num_tokens, S=M*top_k, I=intermediate_size, ZIP uses the first
+// align_up(40980*S + 4, 16) + S*(2*I + 20480 + 4) bytes of 16-byte-aligned
+// workspace. On otherwise eligible calls, any score pair overlap with this
+// prefix returns INVALID_ARG before any enqueue. Adjacent ranges are OK,
+// including scores in unused workspace capacity. Caller guarantees capacity,
+// disjoint writable ranges and no alias with live inputs, including shared_out_fp16.
+// Supply distinct non-default stream and tail, and three pairwise distinct
+// timing-disabled events, all on the same device. The call records fork and
+// done; enqueue the shared_done_event record after this call's shared producer
+// before invoking the API. Do not race event reuse; keep buffers and
+// handles live through completion and any captured graph's lifetime.
+// Only UNSUPPORTED permits fallback to the original pair (nothing enqueued).
+// Other failures may follow partial submission; do not retry.
+OnecatStatus onecat_moe_exl3_route_fp32(
+    const OnecatMoeRouterSqrtSpDesc* router, const OnecatMoeExl3ForwardDesc* desc,
+    OnecatStream stream, OnecatStream tail, OnecatEvent fork, OnecatEvent done);
 
 // ---- Wave-F1 Unified MoE WNA16 (AWQ / GPTQ / W4A16 / W8A16) ----
 typedef struct OnecatMoeWna16Desc {

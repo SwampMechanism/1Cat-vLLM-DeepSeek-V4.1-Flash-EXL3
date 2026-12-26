@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1CatRT V2 — Safe RAII wrapper over `compiled_runner.h` (ABI 20400).
+// 1CatRT V2 — Safe RAII wrapper over `compiled_runner.h` (ABI 20401).
 
 use std::ffi::CString;
 use std::ptr;

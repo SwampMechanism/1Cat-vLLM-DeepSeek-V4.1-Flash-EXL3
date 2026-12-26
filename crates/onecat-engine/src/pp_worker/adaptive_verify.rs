@@ -1,26 +1,27 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 #1690 Batch-Adaptive Verify Widths & Multi-Block Staging Ring.
 
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
 
-use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
+use super::wire::{
+    B1_TRIAL_ID, PpStepWire, PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE,
+};
 
-/// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..64`).
-pub(super) const DSPARK_MAX_CONCURRENCY: usize = 64;
+/// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..16`).
+pub(super) const DSPARK_MAX_CONCURRENCY: usize = 16;
 
-/// Number of reserved physical staging blocks per sequence slot (multiple of DCP=4 so each slot
-/// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
-pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
+/// Number of reserved physical staging blocks per sequence slot so cross-round prelaunch
+/// NEVER aborts when crossing 16-token KV block boundaries while prior blocks drain.
+pub(super) const STAGING_BLOCKS_PER_SLOT: usize = onecat_plan::exl3::STAGING_BLOCKS_PER_SLOT;
 
 /// `#1690` batch-adaptive draft-width breakpoints `(min_total_batch, draft_k)`:
-/// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2, B=32: 2, B=64: 1` (`verify_k = 1 + draft_k`).
-pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 7] =
-    [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
+/// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2` (`verify_k = 1 + draft_k`).
+pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 5] =
+    [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2)];
 
 /// Resolves the active speculative draft width `k_draft` in `1..=DSPARK_BLOCK_SIZE`:
 /// - Track A (`spec_dynamic == false`, `--no-spec-dynamic`): exact Fixed-K (`5`).
-/// - Track B (`spec_dynamic == true`): `#1690` breakpoints `1:5, 2:5, 4:4, 8:3, 16:2, 32:2, 64:1`.
+/// - Track B (`spec_dynamic == true`): `#1690` breakpoints `1:5, 2:5, 4:4, 8:3, 16:2`.
 #[inline]
 pub(super) fn resolve_dspark_draft_width(total_batch: usize, spec_dynamic: bool) -> usize {
     if !spec_dynamic {
@@ -38,190 +39,62 @@ pub(super) fn resolve_dspark_draft_width(total_batch: usize, spec_dynamic: bool)
     chosen.clamp(1, DSPARK_BLOCK_SIZE)
 }
 
-/// Resolves the baseline target verify query length `verify_k = 1 + draft_width` (`2..=DSPARK_VERIFY_K`).
-#[cfg(test)]
+/// Resolves the target verify query length `verify_k = 1 + draft_width` (`2..=DSPARK_VERIFY_K`).
 #[inline]
 pub(super) fn resolve_dspark_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
     resolve_dspark_draft_width(total_batch, spec_dynamic) + 1
 }
 
 /// Returns all `(verify_batch, verify_k)` CUDA Graph shapes to capture across PP stages.
-/// Covers `C=1..64` including exact non-power-of-two commercial micro-batch sizes (`3, 5, 6` for
-/// `C=5..6, 9..12`) and Track B 2D acceptance-adaptive widths (`verify_k = 2..6`).
+/// Covers `C=1, 2, 4, 8, 16` with micro-batch sizes `1, 2, 4` (plus `8` for `PP=2` fallback)
+/// for both Track A Fixed-K (`verify_k=6`) and Track B `#1690` adaptive widths (`3, 4, 5, 6`).
 pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
     let mut shapes = vec![
         (1, DSPARK_VERIFY_K),
         (2, DSPARK_VERIFY_K),
-        (3, DSPARK_VERIFY_K),
         (4, DSPARK_VERIFY_K),
-        (5, DSPARK_VERIFY_K),
-        (6, DSPARK_VERIFY_K),
         (8, DSPARK_VERIFY_K),
-        (16, DSPARK_VERIFY_K),
     ];
     if spec_dynamic {
-        shapes.extend_from_slice(&[
-            (1, 5),
-            (1, 4),
-            (1, 3),
-            (2, 5),
-            (2, 4),
-            (2, 3),
-            (3, 5),
-            (3, 4),
-            (3, 3),
-            (4, 5),
-            (4, 4),
-            (4, 3),
-            (5, 5),
-            (5, 4),
-            (5, 3),
-            (5, 2),
-            (6, 5),
-            (6, 4),
-            (6, 3),
-            (6, 2),
-            (8, 5),
-            (8, 4),
-            (8, 3),
-            (8, 2),
-            (16, 3),
-            (16, 2),
-        ]);
+        shapes.extend_from_slice(&[(1, 5), (2, 5), (2, 4), (4, 4), (4, 3)]);
     }
     shapes
 }
 
-/// Per-regime EMA controller for Track B (`spec_dynamic == true`) acceptance-aware DSpark5
-/// draft-width promotion/demotion (`±1` around `#1690` base width with cooldown hysteresis).
-#[derive(Debug, Clone)]
-pub(super) struct AdaptiveVerifyController {
-    fill_ema: [f32; 4],
-    delta: [i8; 4],
-    cooldown: [u8; 4],
+/// PP2 has larger verify slices than PP4: C5..7 needs up to 4x5, C9..15
+/// up to 8x4 and C16 needs 8x3. Cover the smaller tails too, without
+/// capturing buckets that cannot be reached at this concurrency cap.
+pub(super) fn stage_verify_shapes(pp: usize, cap: usize, dynamic: bool) -> Vec<(usize, usize)> {
+    if pp != 2 {
+        return verify_capture_shapes(dynamic);
+    }
+    let mut shapes = Vec::new();
+    for c in 1..=cap.min(DSPARK_MAX_CONCURRENCY) {
+        let k = resolve_dspark_verify_k(c, dynamic);
+        // Only a subset may be eligible. Three or fewer run unsplit.
+        let max_vb = if c < 4 { c } else { c.div_ceil(2).max(3) };
+        for vb in [1, 2, 3, 4, 8] {
+            if vb > cap || shapes.contains(&(vb, k)) {
+                continue;
+            }
+            if vb <= max_vb || (vb == 8 && max_vb > 4) {
+                shapes.push((vb, k));
+            }
+        }
+    }
+    shapes
 }
 
-impl Default for AdaptiveVerifyController {
-    fn default() -> Self {
-        Self {
-            fill_ema: [0.55; 4],
-            delta: [0; 4],
-            cooldown: [0; 4],
-        }
-    }
-}
+pub(super) const B1_SHORT_K: usize = DSPARK_VERIFY_K - 1;
 
-impl AdaptiveVerifyController {
-    const EMA_ALPHA: f32 = 0.20;
-    const COOLDOWN_ROUNDS: u8 = 6;
-
-    #[inline]
-    fn regime(total_batch: usize) -> usize {
-        match total_batch {
-            0..=3 => 0,
-            4..=6 => 1,
-            7..=12 => 2,
-            _ => 3,
-        }
+/// PP2 caps below four never request K5 in the batch policy. Append it only
+/// for admitted trials, before deriving the final stage's context buckets.
+pub(super) fn add_b1_shape(shapes: &mut Vec<(usize, usize)>, enabled: bool) -> bool {
+    if enabled && shapes.contains(&(1, DSPARK_VERIFY_K)) && !shapes.contains(&(1, B1_SHORT_K)) {
+        shapes.push((1, B1_SHORT_K));
+        return true;
     }
-
-    /// Returns `true` when promoting `base_draft -> base_draft + 1` stays within both the
-    /// `M <= 24` W2-SG4 MoE fusion ceiling and does not cross the Volta `M = 8` single-HMMA-tile /
-    /// `S = 48` W13 `NW=4` cliff (e.g. PP4 C=8 `mb_vb=2`: `M=8 -> M=10` adds +4.6 ms/round).
-    #[inline]
-    fn can_promote_width(total_batch: usize, pp_size: usize, base_draft: usize) -> bool {
-        if !(4..=8).contains(&total_batch) || base_draft >= DSPARK_BLOCK_SIZE {
-            return false;
-        }
-        let mb_vb = total_batch.div_ceil(pp_size.max(1));
-        let base_m = mb_vb * (base_draft + 1);
-        let promo_m = mb_vb * (base_draft + 2);
-        promo_m <= 24 && !(base_m <= 8 && promo_m > 8)
-    }
-
-    /// Resolves the active verify width `verify_k = 1 + draft_k`.
-    /// Track A (`spec_dynamic == false`) always returns exact `DSPARK_VERIFY_K`.
-    #[inline]
-    pub(super) fn resolve_verify_k(
-        &self,
-        total_batch: usize,
-        pp_size: usize,
-        spec_dynamic: bool,
-    ) -> usize {
-        if !spec_dynamic {
-            return DSPARK_VERIFY_K;
-        }
-        let base_draft = resolve_dspark_draft_width(total_batch, true) as i32;
-        let r = Self::regime(total_batch);
-        let d = i32::from(self.delta[r]);
-        let allow_promote = Self::can_promote_width(total_batch, pp_size, base_draft as usize);
-        let max_d = if allow_promote {
-            (base_draft + 1).min(DSPARK_BLOCK_SIZE as i32)
-        } else {
-            base_draft
-        };
-        let min_d = (base_draft - 1).max(1);
-        let eff_draft = (base_draft + d).clamp(min_d, max_d) as usize;
-        eff_draft + 1
-    }
-
-    /// Updates per-regime acceptance-fill EMA from one completed verify micro-batch and applies
-    /// hysteresis-gated `±1` draft-width adaptation for high-acceptance code/JSON or low-acceptance
-    /// high-temperature traffic.
-    pub(super) fn observe(
-        &mut self,
-        total_batch: usize,
-        pp_size: usize,
-        verify_k: usize,
-        accepted_counts: &[i32],
-    ) {
-        let draft_k = verify_k.saturating_sub(1);
-        if draft_k == 0 || accepted_counts.is_empty() {
-            return;
-        }
-        let r = Self::regime(total_batch);
-        let sum_draft_acc: f32 = accepted_counts
-            .iter()
-            .map(|&c| ((c.max(1) as usize).min(verify_k) - 1) as f32)
-            .sum();
-        let batch_fill = sum_draft_acc / ((accepted_counts.len() * draft_k) as f32);
-        self.fill_ema[r] =
-            self.fill_ema[r] * (1.0 - Self::EMA_ALPHA) + batch_fill * Self::EMA_ALPHA;
-        if self.cooldown[r] > 0 {
-            self.cooldown[r] -= 1;
-            return;
-        }
-        let ema = self.fill_ema[r];
-        let base_draft = resolve_dspark_draft_width(total_batch, true);
-        let can_promote = Self::can_promote_width(total_batch, pp_size, base_draft);
-        let can_demote = total_batch >= 4 && base_draft >= 2;
-        match self.delta[r] {
-            0 => {
-                if can_promote && ema >= 0.78 {
-                    self.delta[r] = 1;
-                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
-                } else if can_demote && ema <= 0.36 {
-                    self.delta[r] = -1;
-                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
-                }
-            }
-            1 => {
-                if ema < 0.60 {
-                    self.delta[r] = 0;
-                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
-                }
-            }
-            -1 => {
-                if ema > 0.56 {
-                    self.delta[r] = 0;
-                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
-                }
-            }
-            _ => {
-                self.delta[r] = 0;
-            }
-        }
-    }
+    false
 }
 
 /// Deterministic `GraphCache` key for `(verify_batch, verify_k)` verify CUDA Graphs.
@@ -230,17 +103,126 @@ pub(super) const fn verify_graph_key(vb: usize, verify_k: usize) -> u64 {
     VERIFY_GRAPH_KEY_BASE + ((verify_k as u64) * 1024) + (vb as u64)
 }
 
-/// Bit flag identifying Stage 0's pre-Engram CUDA Graph (`embed + Layer 0`), which runs while
-/// CPU overlaps Layer-1 Engram peer fetch before launching the main `[Layer 1..end]` graph.
-pub(super) const ENGRAM_PRE_GRAPH_FLAG: u64 = 1u64 << 62;
+// The full-length sampled graph is still logits-only. Keep its key distinct
+// from the base graph, which must remain available for greedy verification.
+#[cfg(feature = "pp-near-verify")]
+const B1_TIERS: &[i32] = &[
+    512, 1024, 8_192, 32_768, 65_536, 67_584, 98_304, 131_072, 163_840, 196_608, 229_376, 262_144,
+];
+#[cfg(not(feature = "pp-near-verify"))]
+const B1_TIERS: &[i32] = onecat_models::DeepseekV41Rank::B1_HORIZONS;
+const SHORT_TIERS: &[i32] = B1_TIERS
+    .split_at(6 + cfg!(feature = "pp-near-verify") as usize)
+    .0;
+pub(super) const SAMPLED_HORIZONS: &[i32] = if cfg!(feature = "pp-long-verify") {
+    B1_TIERS
+} else if cfg!(feature = "pp-yield-b1") {
+    SHORT_TIERS
+} else {
+    &[32_768, 65_536, 98_304]
+};
 
-#[inline]
-pub(super) const fn engram_pre_graph_key(main_key: u64) -> u64 {
-    main_key | ENGRAM_PRE_GRAPH_FLAG
+/// Only publish paired tiers from the successfully captured K6 prefix.
+/// The graph-only arm keeps the existing K5 and group-proposal cutoff.
+pub(super) fn k5_targets(captured_k6: &[i32]) -> &[i32] {
+    if cfg!(feature = "pp-long-verify") && !cfg!(feature = "pp-long-paired") {
+        &captured_k6[..captured_k6.len().min(SHORT_TIERS.len())]
+    } else {
+        captured_k6
+    }
+}
+
+pub(super) const fn sampled_verify_graph_key(horizon: i32, verify_k: usize) -> u64 {
+    ((horizon as u64) << 32) | verify_graph_key(1, verify_k)
+}
+
+#[cfg(test)]
+pub(super) const fn sampled_graph_key(horizon: i32) -> u64 {
+    sampled_verify_graph_key(horizon, DSPARK_VERIFY_K)
+}
+
+impl PpStepWire {
+    // The sparse sampler must have a real truncation bound; top_k=1 is greedy
+    // even at T=1. Keep the initial experiment off all history/mask extensions.
+    pub(super) fn b1_sampling(&self) -> bool {
+        self.input.num_seqs == 1
+            && !self.all_greedy
+            && self.temperatures == [1.0]
+            && matches!(self.top_ks.as_slice(), [k] if *k > 1)
+            && self.sparse_row(0)
+            && !self.has_penalties_bias_or_mask()
+            && !self.requests_logprobs()
+    }
+}
+
+impl PpWireFrame {
+    pub(super) fn b1_trial(&self) -> bool {
+        cfg!(feature = "pp-adaptive-b1")
+            && self.mode == STEP_MODE_VERIFY6_DSPARK
+            && self.micro_batch_id == B1_TRIAL_ID
+            && self.step.graph_bucket == Some(1)
+            && !self.step.input.is_pure_decode
+            && self.step.b1_sampling()
+    }
+}
+
+/// Refine the *local* graph only after resolving the identical wire shape.
+/// max_kv_len includes the anchor and **all** proposals, not just accepted
+/// drafts. validate_frame and validate_mla_step also check the backing pages.
+pub(super) fn sampled_horizon(
+    frame: &PpWireFrame,
+    graph: Option<(u64, usize)>,
+    captured: &[i32],
+) -> Option<i32> {
+    let step = &frame.step;
+    let x = &step.input;
+    let k = x.max_q_len as usize;
+    if captured.is_empty()
+        || frame.mode != STEP_MODE_VERIFY6_DSPARK
+        || !(k == DSPARK_VERIFY_K || (k == B1_SHORT_K && frame.b1_trial()))
+        || graph != Some((verify_graph_key(1, k), 1))
+        || x.num_seqs != 1
+        || x.num_tokens != x.max_q_len
+        || x.max_kv_len < x.max_q_len
+        || x.seq_lens != [x.max_kv_len]
+        || x.positions.first()?.checked_add(x.max_q_len)? != x.max_kv_len
+        || (x.max_kv_len > 98_304 && !step.b1_sampling())
+        || step.is_pure_greedy()
+    {
+        return None;
+    }
+    captured.iter().copied().find(|&h| x.max_kv_len <= h)
+}
+
+// A local capture only. Never insert this into B1_TIERS: doing so would
+// reset the adaptive yield window and change the proposal policy at 5120.
+pub(super) const LOCAL_VERIFY: i32 = 5120;
+
+pub(super) fn local_verify_horizon(
+    logical: Option<i32>,
+    max_kv_len: i32,
+    ready: bool,
+) -> Option<i32> {
+    if ready && logical == Some(8192) && (1025..=LOCAL_VERIFY).contains(&max_kv_len) {
+        Some(LOCAL_VERIFY)
+    } else {
+        logical
+    }
+}
+
+#[test]
+fn local_capture_does_not_change_adaptive_boundaries() {
+    for (end, physical) in [(1025, 5120), (5119, 5120), (5120, 5120), (5121, 8192)] {
+        assert_eq!(local_verify_horizon(Some(8192), end, true), Some(physical));
+        assert_eq!(local_verify_horizon(Some(8192), end, false), Some(8192));
+        assert_eq!(local_verify_horizon(None, end, true), None);
+    }
+    assert_eq!(local_verify_horizon(Some(1024), 1024, true), Some(1024));
+    assert!(!B1_TIERS.contains(&LOCAL_VERIFY));
 }
 
 /// Shared deterministic resolver used by BOTH the non-blocking IB receiver queue and TP rank
-/// workers so both sides agree 100% on `(graph_key, xfer_tokens, is_async_ring)`.
+/// workers so both sides agree on `(base_graph_key, xfer_tokens, is_async_ring)`.
 pub(super) fn resolve_step_graph_and_xfer<FD, FV>(
     frame: &PpWireFrame,
     has_decode: FD,
@@ -260,9 +242,7 @@ where
             let is_async = (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
             return (Some((verify_graph_key(vb, verify_k), vb)), xfer, is_async);
         }
-        let xfer = step.input.num_tokens;
-        let is_async = xfer > 0 && (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
-        return (None, xfer, is_async);
+        return (None, step.input.num_tokens, false);
     }
 
     if let Some(b) = step.graph_bucket
@@ -272,23 +252,29 @@ where
         let is_async = (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
         return (Some((b as u64, b)), xfer, is_async);
     }
-    let xfer = step.input.num_tokens;
-    let is_async = xfer > 0 && (xfer as usize) <= PP_ASYNC_MAX_TOKENS;
-    (None, xfer, is_async)
+    (None, step.input.num_tokens, false)
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct PrefetchedVerifyResult {
+    pub(super) verify_k: usize,
     pub(super) expected_pos: i32,
     pub(super) expected_tok: i32,
     pub(super) accepted_tokens: Vec<i32>,
     pub(super) new_drafts: Option<[i32; DSPARK_BLOCK_SIZE]>,
-    /// Positions the verify round that produced this result checked.
-    pub(super) verify_len: usize,
 }
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct SpecSlotState {
+    pub(super) owner: Option<u64>,
+    #[cfg(feature = "pp-tail-shadow")]
+    pub(super) issued_tail: Option<super::tail_receipt::Issued>,
+    #[cfg(feature = "pp-adaptive-b1")]
+    pub(super) b1: super::adaptive_b1::Window,
+    #[cfg(feature = "pp-sparse-q")]
+    pub(super) groups: Option<super::group_draft::Offer>,
+    #[cfg(feature = "pp-q-profile")]
+    pub(super) q_profile: super::q_profile::Profile,
     /// Next 5 drafted tokens `[d1..d5]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
     pub(super) pending_drafts: Option<(i32, i32, [i32; DSPARK_BLOCK_SIZE])>,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
@@ -298,13 +284,62 @@ pub(super) struct SpecSlotState {
     /// Cached verified output when a speculatively pre-launched PP micro-batch was drained
     /// ahead of a prefill / batch-shape transition.
     pub(super) prefetched_result: Option<PrefetchedVerifyResult>,
+    /// Bound to this slot generation, not the FIFO: a drain can precede the next decode.
+    pub(super) prelaunch_seed: Option<u64>,
 }
 
 impl SpecSlotState {
+    pub(super) fn confirm_prelaunch_seed(
+        &mut self,
+        step: &PpStepWire,
+        row: usize,
+    ) -> anyhow::Result<()> {
+        if let Some(seed) = self.prelaunch_seed {
+            // A live verify has already written rollback state. Never resample on mismatch.
+            anyhow::ensure!(
+                step.step_offset == 0 && step.seeds.get(row) == Some(&seed),
+                "sampled PP prelaunch disagrees with scheduler RNG"
+            );
+            self.prelaunch_seed = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_verified(
+        &mut self,
+        pos: i32,
+        tok: i32,
+    ) -> anyhow::Result<Option<PrefetchedVerifyResult>> {
+        if let Some(pr) = &self.prefetched_result {
+            anyhow::ensure!(
+                (pr.expected_pos, pr.expected_tok) == (pos, tok),
+                "live DSpark anchor changed; re-prefill required before reusing the slot"
+            );
+        }
+        #[cfg(feature = "pp-q-profile")]
+        if self.prefetched_result.is_some() {
+            self.q_profile.consume_drained();
+        }
+        Ok(self.prefetched_result.take())
+    }
+
     pub(super) fn clear(&mut self) {
+        #[cfg(feature = "pp-q-profile")]
+        self.q_profile.reset();
+        #[cfg(feature = "pp-adaptive-b1")]
+        self.b1.reset();
+        #[cfg(feature = "pp-sparse-q")]
+        {
+            self.groups = None;
+        }
         self.pending_drafts = None;
+        #[cfg(feature = "pp-tail-shadow")]
+        {
+            self.issued_tail = None;
+        }
         self.staged_blocks.clear();
         self.prefetched_result = None;
+        self.prelaunch_seed = None;
     }
 
     #[inline]
@@ -321,15 +356,13 @@ impl SpecSlotState {
     }
 
     /// Allocates an unused physical staging block from `[staging_base + slot * cap .. + cap]`
-    /// without evicting still-live staged logical blocks. Under `dcp_size > 1`, prefers a candidate
-    /// whose DCP shard matches `lblk % dcp_size` so later `sblk -> real_blk` copies stay local.
+    /// in round-robin order without evicting still-live staged logical blocks.
     pub(super) fn allocate_staging_block(
         &mut self,
         staging_base: i32,
         slot: i32,
         cap: usize,
         lblk: usize,
-        dcp_size: usize,
     ) -> Option<i32> {
         if let Some(existing) = self.staged_block_for(lblk) {
             return Some(existing);
@@ -338,21 +371,6 @@ impl SpecSlotState {
             return None;
         }
         let base = staging_base + slot * (cap as i32);
-        let dcp = dcp_size.max(1);
-        if dcp > 1 {
-            let want_shard = lblk % dcp;
-            for off in 0..cap {
-                let idx = (self.staging_parity + off) % cap;
-                let cand = base + (idx as i32);
-                if (cand as usize) % dcp == want_shard
-                    && !self.staged_blocks.iter().any(|&(_, sb)| sb == cand)
-                {
-                    self.staging_parity = (idx + 1) % cap;
-                    self.staged_blocks.push((lblk, cand));
-                    return Some(cand);
-                }
-            }
-        }
         for off in 0..cap {
             let idx = (self.staging_parity + off) % cap;
             let cand = base + (idx as i32);
@@ -372,22 +390,26 @@ impl SpecSlotState {
             .retain(|&(lblk, _)| last_accepted_pos >= lblk * bs);
     }
 
-    /// The KV block copies `(staging block, real block)` of every staged logical block that now has
-    /// a real physical block in `known_blocks`; their staging blocks are free again.
-    pub(super) fn drain_ready_copies(&mut self, known_blocks: &[i32]) -> Vec<(i32, i32)> {
-        let mut copies = Vec::new();
+    /// Emits GPU KV block copies (`sblk -> real_blk`) for every staged logical block that now has
+    /// a real physical block in `known_blocks`, immediately releasing the staging block.
+    pub(super) fn drain_ready_copies(
+        &mut self,
+        known_blocks: &[i32],
+        src_out: &mut Vec<i32>,
+        dst_out: &mut Vec<i32>,
+    ) {
         self.staged_blocks.retain(|&(lblk, sblk)| {
             if lblk < known_blocks.len() && known_blocks[lblk] >= 0 {
                 let real_blk = known_blocks[lblk];
                 if real_blk != sblk {
-                    copies.push((sblk, real_blk));
+                    src_out.push(sblk);
+                    dst_out.push(real_blk);
                 }
                 false
             } else {
                 true
             }
         });
-        copies
     }
 
     /// Returns `true` when enough free staging blocks exist to prelaunch `[next_pos .. next_pos + draft_k]`

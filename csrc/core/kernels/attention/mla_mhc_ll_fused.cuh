@@ -19,6 +19,7 @@
 
 #include "comm/nvlink_comm_common.cuh"
 #include "mla_common.cuh"
+#include "mla_mhc_sinkhorn.cuh"
 
 namespace onecat::mla_detail {
 
@@ -697,32 +698,7 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_ker
       v = (m_comb * inv_rms) * __ldg(scale_fp32 + 2) +
           __ldg(base_fp32 + 8 + lane);
     }
-    float rmax = v;
-    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
-    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-    v = (lane < 16) ? expf(v - rmax) : 0.0f;
-
-    float rsum = v;
-    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-    v = (lane < 16) ? (__fdividef(v, rsum) + hc_eps) : 0.0f;
-
-    float csum = v;
-    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
-    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
-    v = (lane < 16) ? __fdividef(v, csum + hc_eps) : 0.0f;
-
-    for (int32_t it = 1; it < sinkhorn_iters; ++it) {
-      float rs = v;
-      rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
-      rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
-      v = (lane < 16) ? __fdividef(v, rs + hc_eps) : 0.0f;
-
-      float cs = v;
-      cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
-      cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
-      v = (lane < 16) ? __fdividef(v, cs + hc_eps) : 0.0f;
-    }
+    v = mhc_balance(v, lane, hc_eps, sinkhorn_iters);
     if (lane < 16) {
       out_comb_fp32[static_cast<int64_t>(tok) * 16 + lane] = v;
     }

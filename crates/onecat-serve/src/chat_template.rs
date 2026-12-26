@@ -220,6 +220,8 @@ pub struct ChatTemplateRenderer {
     env: Environment<'static>,
     hf_template: Option<Environment<'static>>,
     hf_uses_tool_call_id: bool,
+    #[cfg(feature = "warm-token-spans")]
+    pinned_1214: bool,
     /// The thinking-off efforts a checkpoint's template knows; `None` for the built-in ones,
     /// which take them all.
     known_off_efforts: Option<HashSet<String>>,
@@ -283,6 +285,11 @@ impl ChatTemplateRenderer {
             .as_deref()
             .is_some_and(|t| t.contains("tool_call_id"));
         let hf_template = hf_template.filter(|s| !s.trim().is_empty());
+        #[cfg(feature = "warm-token-spans")]
+        let pinned_1214 = fallback_family == TemplateFamily::DeepSeekV41
+            && hf_template
+                .as_deref()
+                .is_some_and(crate::warm_token_cache::pinned_template);
         let known_off_efforts = hf_template.as_deref().map(known_off_efforts);
         let hf_template = hf_template
             .map(|tpl| {
@@ -296,6 +303,8 @@ impl ChatTemplateRenderer {
             env,
             hf_template,
             hf_uses_tool_call_id,
+            #[cfg(feature = "warm-token-spans")]
+            pinned_1214,
             known_off_efforts,
             fallback_family,
             bos_token,
@@ -305,6 +314,12 @@ impl ChatTemplateRenderer {
 
     pub fn has_hf_template(&self) -> bool {
         self.hf_template.is_some()
+    }
+
+    #[cfg(feature = "warm-token-spans")]
+    pub(crate) fn can_record_controls(&self) -> bool {
+        self.fallback_family == TemplateFamily::DeepSeekV41
+            && (self.hf_template.is_none() || self.pinned_1214)
     }
 
     pub fn fallback_family(&self) -> TemplateFamily {
@@ -319,6 +334,17 @@ impl ChatTemplateRenderer {
         &self,
         raw_messages: &[TemplateMessage],
         raw_opts: &RenderOptions<'_>,
+    ) -> Result<RenderedPrompt, String> {
+        self.render_recording(raw_messages, raw_opts, |_| {})
+    }
+
+    /// Use only marks emitted by the built-in 1214 renderer. For a pinned HF
+    /// template, require whole-render byte equality before reusing any mark.
+    pub(crate) fn render_recording(
+        &self,
+        raw_messages: &[TemplateMessage],
+        raw_opts: &RenderOptions<'_>,
+        record: impl FnMut(std::ops::Range<usize>),
     ) -> Result<RenderedPrompt, String> {
         let image_count: usize = raw_messages
             .iter()
@@ -387,6 +413,10 @@ impl ChatTemplateRenderer {
                 .get_template("hf_chat")
                 .and_then(|t| t.render(&hf_ctx))
                 .map_err(render_error)?;
+            #[cfg(feature = "warm-token-spans")]
+            if self.pinned_1214 && image_count == 0 && !has_user_ctrl {
+                crate::warm_token_cache::witness(&rendered, messages, opts, record);
+            }
             let mo = (!self.hf_uses_tool_call_id && is_reordered).then_some(plan.order);
             (rendered, mo)
         } else {
@@ -397,7 +427,7 @@ impl ChatTemplateRenderer {
             } else {
                 self.build_context(messages, opts)
             };
-            self.render_builtin(&fb_ctx, messages, &plan, is_reordered, opts)?
+            self.render_builtin(&fb_ctx, messages, &plan, is_reordered, opts, record)?
         };
 
         // Muse-Glimmer's template escapes every `<|` in message text (`< |`), the media
@@ -531,6 +561,7 @@ impl ChatTemplateRenderer {
         plan: &PositionalToolPlan,
         is_reordered: bool,
         opts: &RenderOptions<'_>,
+        record: impl FnMut(std::ops::Range<usize>),
     ) -> Result<(String, Option<Vec<usize>>), String> {
         match self.fallback_family {
             TemplateFamily::Qwen4 => {
@@ -538,7 +569,7 @@ impl ChatTemplateRenderer {
                 return Ok((text, Some(order)));
             }
             TemplateFamily::DeepSeekV41 => {
-                let (text, order) = render_deepseek_v41_chat(messages, opts);
+                let (text, order) = render_deepseek_v41_chat(messages, opts, record);
                 return Ok((text, Some(order)));
             }
             TemplateFamily::DeepSeekV32 => {

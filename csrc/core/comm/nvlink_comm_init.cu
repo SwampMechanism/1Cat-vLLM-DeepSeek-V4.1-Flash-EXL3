@@ -238,19 +238,17 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_alltoall_ll_kernel(
   if (static_cast<size_t>(blockIdx.x) * kAgLlThreads >= n8 &&
       threadIdx.x == 0) {
     const uint4 spkt = make_uint4(0u, gen, 0u, gen);
-    const size_t sb =
-        4u * kAgLlChanU4 + static_cast<size_t>(blockIdx.x) * kAgLlThreads;
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
       uint4* pa = reinterpret_cast<uint4*>(
           static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
-      st_volatile_v4_u32(pa + sb + static_cast<size_t>(self) * stride, spkt);
+      st_volatile_v4_u32(pa + ag_ll_signal(self), spkt);
     }
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
-      (void)p2p_ll_poll(tbl, my_ag + sb + static_cast<size_t>(p) * stride, gen);
+      (void)p2p_ll_poll(tbl, my_ag + ag_ll_signal(p), gen);
     }
   }
   for (size_t i = tid; i < n8; i += stride) {
@@ -667,7 +665,7 @@ OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
 }
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
-                           int32_t root_rank, OnecatStream stream) {
+                           int32_t root_rank, OnecatStream stream, bool loading) {
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
   if (root_rank < 0 || root_rank >= W) {
@@ -676,18 +674,18 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
         W);
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (nbytes == 0) {
+  if (!loading && nbytes == 0) {
     return ONECAT_OK;
   }
 
   const int32_t self = comm->rank;
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
 
-  // On-device push-write broadcast (NVLink P2P or host-mapped zero-copy PCIe;
-  // zero CPU barriers, safe for CUDA Graphs across all sizes!).
-  if (g.has_device_comm()) {
+  // Only normal broadcasts use the graph-safe device paths. Load-time
+  // replication must agree on sizes and errors before any rank submits work.
+  if (!loading && g.has_device_comm()) {
+    ONECAT_CUDA_CHECK(sd.err);
     int32_t stream_sms = 0;
     if (const OnecatStatus sms_st =
             query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
@@ -712,49 +710,61 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
-  if (g.dual_island_p2p) {
+  if (!loading && g.dual_island_p2p) {
+    ONECAT_CUDA_CHECK(sd.err);
     OnecatStatus bst = p2p_bridge8_broadcast(comm, buf, nbytes, root_rank, stream);
     if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
   }
 
-  // Barrier 0 ensures all previous round's shared root pointers are retired.
-  uint64_t gen0 = 0;
-  if (!g.bcast_barrier.arrive_and_wait(W, &gen0)) return ONECAT_ERR_COMM;
-  const int ev_slot = static_cast<int>(gen0 & 1u);
-
-  if (self == root_rank) {
+  // Every rank agrees on failure before leaving a phase, even after a
+  // failed device selection. The final phase retires the shared pointers.
+  cudaError_t status = sd.err;
+  auto agree = [&] { return g.bcast_barrier.arrive_and_wait(W, nullptr, &status); };
+  if (loading) {
+    if (self == root_rank) g.bcast_nbytes = nbytes;
+    if (status == cudaSuccess && nbytes && !buf) status = cudaErrorInvalidValue;
+    if (status == cudaSuccess && stream && detail::unwrap_stream_device(stream) != comm->device_id)
+      status = cudaErrorInvalidDevice;
+    if (!agree()) return ONECAT_ERR_COMM;
+    if (status == cudaSuccess && nbytes != g.bcast_nbytes) status = cudaErrorInvalidValue;
+    if (!agree()) return ONECAT_ERR_COMM;
+    if (status != cudaSuccess) return detail::check_cuda(status, "broadcast(weights)");
+    if (!nbytes) return ONECAT_OK;
+  }
+  if (self == root_rank && status == cudaSuccess) {
+    g.bcast_slot ^= 1;
     g.bcast_root_buf = buf;
     g.bcast_root_dev = comm->device_id;
     g.bcast_nbytes = nbytes;
-    ONECAT_CUDA_CHECK(
-        cudaEventRecord(g.bcast_ready_ev[ev_slot][root_rank], cu_stream));
+    status = cudaEventRecord(g.bcast_ready_ev[g.bcast_slot][root_rank], cu_stream);
   }
+  if (!g.bcast_barrier.begin_reads(W, status)) return ONECAT_ERR_COMM;
+  if (status != cudaSuccess) return detail::check_cuda(status, "broadcast(ready)");
 
-  // Barrier 1 makes root buffer pointer and root_ready_ev visible to all peers.
-  if (!g.bcast_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-
+  const int slot = g.bcast_slot;
   if (self != root_rank) {
-    ONECAT_CUDA_CHECK(cudaStreamWaitEvent(
-        cu_stream, g.bcast_ready_ev[ev_slot][root_rank], 0));
-    ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(buf, comm->device_id,
-                                          g.bcast_root_buf, g.bcast_root_dev,
-                                          nbytes, cu_stream));
-    ONECAT_CUDA_CHECK(
-        cudaEventRecord(g.bcast_done_ev[ev_slot][self], cu_stream));
+    status = nbytes == g.bcast_nbytes
+                 ? cudaStreamWaitEvent(cu_stream, g.bcast_ready_ev[slot][root_rank], 0)
+                 : cudaErrorInvalidValue;
+    if (status == cudaSuccess) {
+      status = cudaMemcpyPeerAsync(buf, comm->device_id, g.bcast_root_buf,
+                                   g.bcast_root_dev, nbytes, cu_stream);
+    }
+    if (status == cudaSuccess) status = cudaEventRecord(g.bcast_done_ev[slot][self], cu_stream);
   }
-
-  // Barrier 2 ensures peer done events are recorded before root waits on them.
-  if (!g.bcast_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-
-  if (self == root_rank) {
-    for (int32_t p = 0; p < W; ++p) {
-      if (p != root_rank) {
-        ONECAT_CUDA_CHECK(
-            cudaStreamWaitEvent(cu_stream, g.bcast_done_ev[ev_slot][p], 0));
-      }
+  const bool copied = agree();
+  if (copied && self == root_rank && status == cudaSuccess) {
+    for (int32_t p = 0; p < W && status == cudaSuccess; ++p) {
+      if (p != root_rank) status = cudaStreamWaitEvent(cu_stream, g.bcast_done_ev[slot][p], 0);
     }
   }
-  return ONECAT_OK;
+  const bool joined = copied && agree();
+  const bool failed = !joined || status != cudaSuccess;
+  // A failed done-event can leave peer reads of the root buffer in flight.
+  if (failed && self != root_rank) (void)cudaStreamSynchronize(cu_stream);
+  g.bcast_barrier.end_reads(failed);
+  if (!joined) return ONECAT_ERR_COMM;
+  return detail::check_cuda(status, "broadcast(copy or done)");
 }
 
 OnecatStatus p2p_send(OnecatComm comm, const void* buf, size_t nbytes,
@@ -848,6 +858,16 @@ OnecatStatus p2p_abort(OnecatComm comm) {
       __atomic_exchange_n(g.abort_word, 1u, __ATOMIC_ACQ_REL) == 0u) {
     std::fprintf(stderr, "[1cat-comm] TP group aborted by rank %d\n", static_cast<int>(comm->rank));
   }
+  {
+    std::lock_guard<std::mutex> lock(g.ll_mu);
+    g.ll_aborted = true;
+    g.ll_cv.notify_all();
+  }
+  {
+    std::lock_guard<std::mutex> lock(g.ordered_push.mu);
+    g.ordered_push.result.store(-2);
+    g.ordered_push.cv.notify_all();
+  }
   g.copy_path.barrier.abort(comm->rank);
   g.fallback_barrier.abort();
   g.bcast_barrier.abort();
@@ -895,8 +915,8 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
   const size_t slice_bytes = slice_count * elem_bytes;
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
   if (g.has_device_comm()) {
+    ONECAT_CUDA_CHECK(sd.err);
     int32_t stream_sms = 0;
     const OnecatStatus sms_st = query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
     if (sms_st != ONECAT_OK) return sms_st;
@@ -917,46 +937,7 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
-  // Non-P2P host-coordinated fallback.
-  uint64_t ggen = 0;
-  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
-  const int ev_slot = static_cast<int>(ggen & 1u);
-  g.gather_send_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
-  for (int32_t p = 0; p < W; ++p) {
-    uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
-    if (p == self) {
-      const uint8_t* src_slice =
-          static_cast<const uint8_t*>(send_buf) +
-          static_cast<size_t>(self) * slice_bytes;
-      if (dst_slice != src_slice) {
-        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, src_slice, slice_bytes,
-                                          cudaMemcpyDeviceToDevice, cu_stream));
-      }
-    } else {
-      const uint8_t* peer_src =
-          static_cast<const uint8_t*>(g.gather_send_ptrs[p]) +
-          static_cast<size_t>(self) * slice_bytes;
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id,
-                                            peer_src, g.device_ids[p],
-                                            slice_bytes, cu_stream));
-    }
-  }
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  for (int32_t p = 0; p < W; ++p) {
-    if (p != self) {
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
-    }
-  }
-  return ONECAT_OK;
+  return host_gather(comm, send_buf, recv_buf, slice_bytes, cu_stream, sd.err, true);
 }
 
 bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
@@ -1077,8 +1058,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     return ONECAT_ERR_INVALID_ARG;
   }
 
+  std::fill_n(out_comms, world_size, nullptr);
   for (int32_t r = 0; r < world_size; ++r) {
-    out_comms[r] = nullptr;
     if (!sessions[r]) {
       onecat::detail::set_last_error(
           "onecat_comm_create_local_p2p: sessions[%d] is NULL", r);
@@ -1121,7 +1102,13 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
 
-  auto group = std::make_shared<onecat::comm::P2PGroup>();
+  std::shared_ptr<onecat::comm::P2PGroup> group;
+  try {
+    group = std::make_shared<onecat::comm::P2PGroup>();
+  } catch (const std::bad_alloc&) {
+    onecat::detail::set_last_error("onecat_comm_create_local_p2p: group OOM");
+    return ONECAT_ERR_OOM;
+  }
   group->world_size = world_size;
   for (int32_t r = 0; r < world_size; ++r) {
     group->device_ids[r] = dev_ids[r];
@@ -1268,11 +1255,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       }
     } else {
       ONECAT_CUDA_CHECK(cudaMalloc(&raw, bytes));
-      if (do_init) {
-        ONECAT_CUDA_CHECK(cudaMemset(raw, init_byte, bytes));
-      }
     }
+    // Transfer ownership before the fallible memset so teardown frees it too.
     *out_ptr = static_cast<std::remove_pointer_t<decltype(out_ptr)>>(raw);
+    if (!host_mapped && do_init) ONECAT_CUDA_CHECK(cudaMemset(raw, init_byte, bytes));
     return ONECAT_OK;
   };
   const size_t flag_bytes =
@@ -1470,8 +1456,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
 
-  std::vector<std::unique_ptr<OnecatCommImpl>> handles;
-  handles.reserve(static_cast<size_t>(world_size));
+  std::unique_ptr<OnecatCommImpl> handles[onecat::comm::kMaxP2PRanks];
   for (int32_t r = 0; r < world_size; ++r) {
     std::unique_ptr<OnecatCommImpl> impl(new (std::nothrow) OnecatCommImpl());
     if (!impl) {
@@ -1484,7 +1469,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     impl->device_id = dev_ids[r];
     impl->has_nvlink_p2p = (all_p2p && native_atomic_mesh) || dual_island_p2p;
     impl->p2p_group = group;
-    handles.push_back(std::move(impl));
+    handles[r] = std::move(impl);
   }
 
   for (int32_t r = 0; r < world_size; ++r) {

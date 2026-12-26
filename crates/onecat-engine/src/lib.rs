@@ -5,6 +5,7 @@
 pub mod engine;
 #[cfg(test)]
 mod gguf_tokenizer_tests;
+mod packed_plan;
 mod pd_decode;
 pub mod pd_disagg;
 pub mod pd_wire;
@@ -15,12 +16,13 @@ pub mod scheduler;
 pub mod tokenizer;
 
 pub use engine::{
-    EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
-    SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
+    EngineStats, OnecatEngine, ResidentKvSummary, RollingThroughput, SpecGpuTimingSample,
+    SpecGpuTimingSummary, SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_kv::L2StateMetrics;
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
 pub use onecat_plan::{ModelConfig, ModelFamily, PdRole, SchedulerPolicyConfig};
+pub use packed_plan::{resolve_execution_plan, resolve_execution_plan_with_scheduler};
 pub use pd_disagg::PdOrchestrator;
 pub use pd_wire::{
     PdBoxFuture, PdHandshakeRequest, PdHandshakeResponse, PdPrefillRequest, PdPrefillResponse,

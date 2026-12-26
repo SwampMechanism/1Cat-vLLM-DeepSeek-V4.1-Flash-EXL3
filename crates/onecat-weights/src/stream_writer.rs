@@ -42,6 +42,10 @@ struct StreamedTensorState {
 struct ExtendedManifest<'a> {
     format: &'static str,
     model_arch: &'a str,
+    // One pack invocation, not a content checksum. Included in the manifest
+    // hash even when the operator disables the per-tensor checksums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dspark_generation: Option<u64>,
     rank: u32,
     world_size: u32,
     tp_size: u32,
@@ -74,6 +78,7 @@ pub(crate) struct StreamingOnecwWriter {
     start_layer: Option<usize>,
     end_layer: Option<usize>,
     model_arch: String,
+    pub(crate) dspark_generation: Option<u64>,
     dedup_replicated: bool,
     reserved_prefix: u64,
     arena_cursor: u64,
@@ -131,6 +136,7 @@ impl StreamingOnecwWriter {
             start_layer,
             end_layer,
             model_arch: model_arch.into(),
+            dspark_generation: None,
             dedup_replicated: dedup_replicated && tp_size > 1,
             reserved_prefix: ONECW_RESERVED_PREFIX,
             arena_cursor: 0,
@@ -376,6 +382,7 @@ impl StreamingOnecwWriter {
         let manifest = ExtendedManifest {
             format: "1cw_v1",
             model_arch: &self.model_arch,
+            dspark_generation: self.dspark_generation,
             rank: self.rank,
             world_size: self.world_size,
             tp_size: self.tp_size,

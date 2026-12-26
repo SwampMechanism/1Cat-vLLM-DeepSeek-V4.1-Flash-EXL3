@@ -10,12 +10,20 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+
+// Internal event metadata for preflight checks before cross-stream submission.
+struct OnecatEventImpl {
+  cudaEvent_t event = nullptr;
+  int32_t device_id = -1;
+  bool timing_enabled = false;
+};
 
 struct OnecatStreamImpl {
   cudaStream_t stream = nullptr;
@@ -30,6 +38,11 @@ struct OnecatStreamImpl {
   int32_t green_ctx_sms = 0;
   bool owned = true;
   bool mla_topk_preallocated = false;
+  // Private stream-local qualification, never shared by device ordinal or
+  // inherited by a recreated stream. Keep the layout identical in all TUs.
+  enum class Wave26 : uint8_t { untested, fallback, ready };
+  std::atomic<Wave26> mhc_wave26{Wave26::untested};
+  std::atomic<bool> mla_hit2_ready{false};
   uint32_t* mla_topk_part_hist = nullptr;
   uint32_t* mla_topk_meta = nullptr;
   // Fork/join resources of this stream (see alloc_stream_branch): either all

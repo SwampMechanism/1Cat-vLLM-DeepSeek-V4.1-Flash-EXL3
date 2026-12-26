@@ -433,18 +433,18 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
     );
     println!("  total_ready_s   : {:.3} s", st.total_ready_s);
     let (kv_line1, kv_line2) = format_kv_startup_lines(&st.kv_resident);
-    println!("{kv_line1}");
-    println!("{kv_line2}");
+    println!("{kv_line1}\n{kv_line2}");
     println!(
         "{}",
         format_bench_concurrency_line(concurrency, plan.max_concurrency, max_concurrency_explicit)
     );
     println!("{}", format_bench_spec_line(plan, st.mtp_steps));
-    println!(
-        "  lm_head         : {} ({})",
-        plan.accel.lm_head.policy.as_str(),
-        plan.accel.lm_head.reason
-    );
+    if plan.exl3_partition.is_some() {
+        println!("  exl3_reader     : {}", plan.accel.moe.policy.as_str());
+    }
+    let head = &plan.accel.lm_head;
+    let policy = head.policy.as_str();
+    println!("  lm_head         : {policy} ({})", head.reason);
 
     // 1. Greedy deterministic prompt check
     println!("\n=== Greedy Determinism Check ===");

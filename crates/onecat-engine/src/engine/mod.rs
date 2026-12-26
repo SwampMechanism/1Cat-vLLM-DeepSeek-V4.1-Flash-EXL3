@@ -15,6 +15,7 @@ mod pp_loop;
 mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
+mod rolling;
 pub(crate) mod sampler;
 mod submit;
 pub use lora::LoraAdapter;
@@ -54,6 +55,7 @@ use crate::tokenizer::OnecatTokenizer;
 use self::host_kv_slab::SharedHostKvRegistry;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
+pub use self::rolling::RollingThroughput;
 use self::single_node::coordinator_loop;
 use self::teardown_watchdog::{StartingRanks, shutdown_engine};
 pub use self::telemetry::{
@@ -110,11 +112,10 @@ impl OnecatEngine {
         let abi = verify_abi_version()?;
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
-        let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
+        let mut plan = crate::resolve_execution_plan_with_scheduler(
             &config,
             &hw_infos,
             &model_cfg,
-            model_cfg.dcp_enabled,
             scheduler_policy,
         )?;
         if plan.hicache_cpu_gb > 0.0
@@ -507,6 +508,15 @@ impl OnecatEngine {
             worker_txs: std::mem::take(&mut starting.txs),
             has_vision_tower,
         })
+    }
+
+    /// Read-only startup qualification of the actual prompt encoder, not a reopened path.
+    #[doc(hidden)]
+    pub fn loaded_hf_tokenizer(&self) -> Option<&tokenizers::Tokenizer> {
+        match self.tokenizer.as_ref() {
+            OnecatTokenizer::HuggingFace(hf) => Some(hf.as_ref()),
+            OnecatTokenizer::Tekken(_) => None,
+        }
     }
 
     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {

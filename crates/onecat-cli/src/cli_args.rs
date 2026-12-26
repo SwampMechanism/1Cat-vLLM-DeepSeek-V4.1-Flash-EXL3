@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Clap CLI Argument Definitions (`onecat` subcommands).
 
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
@@ -169,6 +170,45 @@ impl BenchPrefixMode {
     }
 }
 
+/// Optional offline inputs for explicit whole-expert placement only.
+#[derive(Args, Debug, Default)]
+pub(crate) struct EpTop6Args {
+    /// Full-model onecat_exl3_top6 v1 histogram (JSON, up to 1 MiB). Without it
+    /// --exl3-ep keeps the original per-layer byte balancing.
+    #[arg(long, value_name = "PATH", requires_all = ["exl3_ep", "exl3_ep_bank_bytes", "exl3_ep_slots"])]
+    exl3_ep_top6: Option<PathBuf>,
+    /// Remaining VRAM bytes for all routed banks on this PP stage, in local rank order.
+    #[arg(long, requires = "exl3_ep_top6", value_name = "B0,B1,...", value_delimiter = ',',
+        action = clap::ArgAction::Set, value_parser = clap::value_parser!(u64).range(1..))]
+    exl3_ep_bank_bytes: Vec<u64>,
+    /// Maximum whole experts per rank per layer (96 for 384 experts on four ranks).
+    #[arg(long, requires = "exl3_ep_top6", value_name = "N")]
+    exl3_ep_slots: Option<NonZeroUsize>,
+}
+
+impl EpTop6Args {
+    pub(crate) fn resolve(
+        &self,
+        ep: bool,
+        tp: usize,
+    ) -> anyhow::Result<Option<(&Path, &[u64], usize)>> {
+        let limits = self.exl3_ep_bank_bytes.as_slice();
+        match (self.exl3_ep_top6.as_deref(), self.exl3_ep_slots) {
+            (None, None) if limits.is_empty() => Ok(None),
+            (Some(path), Some(slots)) if ep => {
+                anyhow::ensure!(
+                    matches!(tp, 2 | 4 | 8) && limits.len() == tp && !limits.contains(&0),
+                    "--exl3-ep-bank-bytes requires one positive budget per rank (--tp 2, 4 or 8)"
+                );
+                Ok(Some((path, limits, slots.get())))
+            }
+            _ => anyhow::bail!(
+                "--exl3-ep-top6, --exl3-ep-bank-bytes and --exl3-ep-slots require each other and --exl3-ep"
+            ),
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
     /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
@@ -206,6 +246,9 @@ pub(crate) enum Commands {
         tp: Option<usize>,
         #[arg(long, default_value_t = 1)]
         pp: usize,
+        /// Local pipeline stage of the supplied pack, as in `serve` and `bench`.
+        #[arg(long, default_value_t = 0)]
+        pp_stage: usize,
         #[arg(long, value_delimiter = ',')]
         devices: Vec<i32>,
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
@@ -223,7 +266,7 @@ pub(crate) enum Commands {
         /// Optional minimum SM clock threshold in MHz (omitted: warn only, never refuse idle P8 GPUs).
         #[arg(long)]
         min_sm_clock: Option<i32>,
-        /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
+        /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
@@ -283,6 +326,12 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
+        /// Explicit DeepSeek V4.1 EXL3 pack: distribute whole experts instead of H128 slices.
+        /// Changes only ownership, not the input bits or shared-expert placement.
+        #[arg(long, conflicts_with_all = ["refresh_tokenizer", "dflash2_dir", "embed_from", "mmproj", "qpn2"])]
+        exl3_ep: bool,
+        #[command(flatten)]
+        ep_top6: EpTop6Args,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -420,7 +469,7 @@ pub(crate) enum Commands {
         gpu_memory_util: f32,
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
-        /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
+        /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
@@ -515,7 +564,7 @@ pub(crate) enum Commands {
         /// Optional default JSON object merged under per-request `chat_template_kwargs` (request wins), e.g. `{"enable_thinking":true,"reasoning_effort":"medium"}`.
         #[arg(long, value_name = "JSON")]
         default_chat_template_kwargs: Option<String>,
-        /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
+        /// Draft width (1214 EXL3: DSpark5; DFlash2: 7; otherwise 4). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).

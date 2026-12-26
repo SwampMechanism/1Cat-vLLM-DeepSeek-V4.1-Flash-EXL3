@@ -15,6 +15,16 @@ use super::{
 
 impl ContinuousScheduler {
     pub(super) fn build_prefill_step(&mut self, budget: usize) -> Option<ScheduledStep> {
+        self.build_prefill_from(budget, None)
+    }
+
+    // A PP continuation may reserve KV immediately after the *submitted* prompt end.
+    // Do not advance prompt_processed, publish prefix blocks or re-admit a sequence here.
+    pub(super) fn build_prefill_from(
+        &mut self,
+        budget: usize,
+        continuation: Option<(usize, usize)>,
+    ) -> Option<ScheduledStep> {
         let mut next_tokens = Vec::new();
         let mut token_ids = Vec::new();
         let mut positions = Vec::new();
@@ -47,53 +57,30 @@ impl ContinuousScheduler {
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
-        let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
-        if hold_tails {
-            let any_parked = self.running.iter().any(|s| {
-                s.is_prefilling()
-                    && s.req.prompt_tokens.len().saturating_sub(s.prompt_processed) <= tail_reserve
-            });
-            if any_parked {
-                self.policy.note_pp_tail_hold();
+        // A rolling successor is only for the same admitted owner. Other
+        // rows cannot consume this reservation, even after cursor rotation.
+        let (prefill_order, tail_reserve) = match continuation {
+            Some((owner, end)) => {
+                let seq = self.running.get(owner)?;
+                if !seq.is_prefilling() || seq.kv_len != end {
+                    return None;
+                }
+                (vec![owner], 0)
             }
-        } else {
-            self.policy.clear_pp_tail_hold();
-        }
-
-        // Single stage keeps admission order only while every prompt left fits in the budget.
-        // Past that, FIFO let one long cold prompt take every chunk while short and cached prompts
-        // waited behind it, so the step goes by Aging-SRPT as in PP mode. FCFS keeps FIFO.
-        let prefill_left: usize = self
-            .running
-            .iter()
-            .filter(|s| s.is_prefilling())
-            .map(|s| s.req.prompt_tokens.len().saturating_sub(s.prompt_processed))
-            .sum();
-        let prefill_order = super::policy::order_prefill_indices(
-            &self.running,
-            std::time::Instant::now(),
-            hold_tails
-                || (self.policy.pp_stages() <= 1 && prefill_left <= remaining_budget)
-                || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
-        );
+            None => self.prefill_order_and_reserve(budget),
+        };
         for idx in prefill_order {
-            if !self.running[idx].is_prefilling() || remaining_budget == 0 {
-                continue;
+            if remaining_budget == 0 {
+                break;
             }
             let seq_id = self.running[idx].req.id;
-            let start = self.running[idx].prompt_processed;
+            let start = continuation.map_or(self.running[idx].prompt_processed, |(_, end)| end);
             let prompt_len = self.running[idx].req.prompt_tokens.len();
-            let left = prompt_len - start;
-            let eff_left = if hold_tails {
-                left.saturating_sub(tail_reserve)
-            } else {
-                left
-            };
-            if eff_left == 0 {
-                continue;
-            }
-            let (chunk, passed) = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
-            if !self.can_ensure_kv(seq_id, start, chunk) {
+            let left = prompt_len
+                .saturating_sub(start)
+                .saturating_sub(tail_reserve);
+            let (chunk, passed) = self.choose_prefill_chunk(idx, start, left, remaining_budget);
+            if chunk == 0 || !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
 
@@ -186,6 +173,11 @@ impl ContinuousScheduler {
                 if let Some((src_prefix_slot, pin_hash)) = seq.pending_gdn_restore.take() {
                     restore_gdn_copies.push((src_prefix_slot, seq.gdn_slot));
                     pinned_restore_hashes.push(pin_hash);
+                    // Restoring the window does not initialize C2 or clear a previous
+                    // owner's Engram history. Reset before seeding the fresh logical slot.
+                    if self.pp_mla_windows {
+                        reset_state_slots.push(seq.gdn_slot);
+                    }
                     seq.needs_gdn_reset = false;
                 } else if seq.needs_gdn_reset {
                     reset_state_slots.push(seq.gdn_slot);
@@ -260,6 +252,10 @@ impl ContinuousScheduler {
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);
+            if self.isolated_pp_prefill() {
+                self.pp_prefill_cursor = idx + 1;
+                break;
+            }
         }
 
         if seqs.is_empty() {
@@ -491,6 +487,7 @@ impl ContinuousScheduler {
                     seed: seq.req.sampling.seed,
                     logprobs: seq.req.sampling.logprobs,
                     top_logprobs: seq.req.sampling.top_logprobs,
+                    session_id: seq.req.sampling.session_id,
                     ..SamplingParams::default()
                 };
                 seqs.push(ScheduledSeqMeta {

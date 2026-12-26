@@ -112,6 +112,10 @@ fn rsi_0048_resident_kv_summary_reconciles_16gb_limiting_rank_and_full_ctx_slots
     assert!(line.contains("effective_max_ctx=131328"));
     assert!(line.contains("configured_max_conc=16"));
     assert!(line.contains("kv_full_ctx_slots=3"));
+
+    plan.max_context = 17;
+    let partial = ResidentKvSummary::from_post_load(&plan, 3, 0, vec![3], 16, 48);
+    assert_eq!(partial.kv_full_ctx_slots, 1);
 }
 
 #[test]

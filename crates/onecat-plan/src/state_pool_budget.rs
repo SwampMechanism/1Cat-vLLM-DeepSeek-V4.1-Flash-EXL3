@@ -94,6 +94,59 @@ pub struct PrefixStateBudget {
 }
 
 impl PrefixStateBudget {
+    pub(crate) fn resolve(
+        model: &ModelConfig,
+        requested: &EngineConfig,
+        effective: &EngineConfig,
+        host_kv: &crate::host_kv_budget::HostKvPlan,
+        budget: &crate::vram_budget::BudgetResolution,
+        mtp_kv_layers: u64,
+        auto_l2: bool,
+    ) -> Self {
+        let (kind, gpu_bytes_per_slot, host_bytes_per_slot) =
+            estimate_prefix_state_slot_bytes(model, effective, effective.kv_codec, mtp_kv_layers);
+        let family = model.family;
+        let has_ple_mmap = matches!(family, ModelFamily::Qwen4Moe | ModelFamily::Gemma4);
+        let safe_host_ram =
+            probe_safe_host_ram_bytes(budget.vram.estimated_weights_bytes, has_ple_mmap);
+        let explicit_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
+            host_kv.prefix_hicache_bytes_per_rank
+        } else if requested.hicache_cpu_gb > 0.0
+            && family.supports_l2_state_offload()
+            && !family.supports_l2_hicache()
+        {
+            (f64::from(requested.hicache_cpu_gb) * GIB as f64 / requested.tp_size.max(1) as f64)
+                as u64
+        } else {
+            0
+        };
+        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
+            kind,
+            family.supports_l2_state_offload(),
+            family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
+            effective.enable_prefix_cache,
+            host_bytes_per_slot,
+            effective.tp_size,
+            explicit_bytes,
+            auto_l2,
+            safe_host_ram,
+        );
+        Self {
+            kind,
+            gpu_bytes_per_slot,
+            host_bytes_per_slot,
+            l1_gpu_slots: if kind.has_prefix_state() && effective.enable_prefix_cache {
+                budget.prefix_gdn_slots_est
+            } else {
+                0
+            },
+            l1_gpu_slots_resolved: true,
+            l2_host_slots,
+            l2_host_bytes_per_rank,
+            l2_auto_enabled,
+        }
+    }
+
     #[inline]
     pub const fn l2_state_enabled(&self) -> bool {
         self.kind.has_prefix_state()

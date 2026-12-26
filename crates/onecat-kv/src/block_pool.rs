@@ -7,11 +7,17 @@ use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Result, bail};
 
+#[path = "block_pool_queries.rs"]
+mod block_pool_queries;
+#[cfg(feature = "private-tail")]
+#[path = "private_tail.rs"]
+mod private_tail;
+
 use crate::backing::BlockTierState;
 use crate::hicache::{HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache};
 use crate::prefix_state::HybridStateKind;
 use crate::unified_radix::{
-    NodeId, PrefixKey, TextBlockHashIter, UnifiedRadixCache, hash_text_block, root_prefix_seed,
+    NodeId, PrefixKey, StateEviction, UnifiedRadixCache, hash_text_block, root_prefix_seed,
 };
 
 #[derive(Debug, Clone)]
@@ -26,6 +32,8 @@ pub(crate) struct PhysicalBlock {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SequenceKvState {
+    #[cfg(feature = "private-tail")]
+    pub(crate) private_tail: bool,
     pub(crate) block_table: Vec<i32>,
     /// Number of tokens already written into physical KV slots.
     pub(crate) committed_len: usize,
@@ -196,6 +204,12 @@ impl PagedKvPool {
         self.radix.set_requires_state_component(true);
     }
 
+    /// PP window replacement detaches immediately but waits for page pressure
+    /// before reclaiming unanchored ends of compressed leaves.
+    pub fn prefer_unanchored_tails(&mut self) {
+        self.radix.set_state_eviction(StateEviction::Deferred);
+    }
+
     /// Marks `block_hash` as carrying a live hybrid/SWA state checkpoint in [`UnifiedRadixCache`].
     #[inline]
     pub fn attach_state_anchor(&mut self, block_hash: u64) -> bool {
@@ -214,6 +228,10 @@ impl PagedKvPool {
         allow_l2_offload: bool,
     ) -> usize {
         let evicted = self.radix.detach_state_anchor_and_reclaim_unit(block_hash);
+        if self.radix.state_eviction == StateEviction::Deferred {
+            // The page is still resident. Never enqueue DMA from the recycled slot.
+            return 0;
+        }
         let reclaimed = evicted.block_ids.len();
         for (&ev_hash, &phys_id) in evicted.hashes.iter().zip(evicted.block_ids.iter()) {
             if allow_l2_offload
@@ -407,6 +425,8 @@ impl PagedKvPool {
         self.seqs.insert(
             seq_id,
             SequenceKvState {
+                #[cfg(feature = "private-tail")]
+                private_tail: false,
                 block_table,
                 committed_len: cached_tokens,
                 hashed_blocks: matched_blocks,
@@ -420,126 +440,6 @@ impl PagedKvPool {
             cached_tokens,
             cached_blocks: matched_blocks,
         })
-    }
-
-    /// Fast read-only O(matched_prefix_blocks) prefix length query for LPM scheduler sorting.
-    #[inline]
-    pub fn match_prefix_len(&self, keys: &[u64]) -> usize {
-        if !self.enable_prefix_cache {
-            return 0;
-        }
-        self.radix.match_prefix_len(keys)
-    }
-
-    /// Zero-allocation streaming LPM query for text prompts, capped to leave >= 1 uncached token.
-    #[inline]
-    pub fn match_prompt_prefix_blocks(&self, prompt_tokens: &[i32]) -> usize {
-        self.match_prompt_prefix_blocks_for_lora(prompt_tokens, 0)
-    }
-
-    /// LoRA-isolated streaming LPM query for text prompts, capped to leave >= 1 uncached token.
-    #[inline]
-    pub fn match_prompt_prefix_blocks_for_lora(&self, tokens: &[i32], adapter: u64) -> usize {
-        self.match_text_prefix(tokens, adapter, false)
-    }
-
-    /// Count resident text keys, optionally including the next raw token for MTP.
-    pub fn match_text_prefix(&self, tokens: &[i32], adapter: u64, with_next: bool) -> usize {
-        if !self.enable_prefix_cache {
-            return 0;
-        }
-        let keys = TextBlockHashIter::for_prompt(tokens, self.block_size, adapter);
-        if with_next {
-            self.radix.match_prefix_iter(keys.shifted())
-        } else {
-            self.radix.match_prefix_iter(keys)
-        }
-    }
-
-    /// Detects shared-prefix RadixTree split boundaries (in **token offsets**) for a text prompt.
-    pub fn detect_split_boundaries(&self, prompt_tokens: &[i32]) -> Vec<usize> {
-        self.detect_split_boundaries_for_lora(prompt_tokens, 0)
-    }
-
-    /// LoRA-isolated variant of [`Self::detect_split_boundaries`].
-    pub fn detect_split_boundaries_for_lora(
-        &self,
-        prompt_tokens: &[i32],
-        lora_adapter_hash: u64,
-    ) -> Vec<usize> {
-        if !self.enable_prefix_cache || prompt_tokens.len() <= self.block_size {
-            return Vec::new();
-        }
-        let max_blocks = (prompt_tokens.len() - 1) / self.block_size;
-        let key = PrefixKey::from_tokens_for_lora(
-            &prompt_tokens[..max_blocks * self.block_size],
-            self.block_size,
-            lora_adapter_hash,
-        );
-        self.detect_split_boundaries_for_keys(key.as_slice())
-    }
-
-    /// Detects shared-prefix RadixTree split boundaries (in **token offsets**) for canonical keys.
-    pub fn detect_split_boundaries_for_keys(&self, keys: &[u64]) -> Vec<usize> {
-        if !self.enable_prefix_cache || keys.is_empty() {
-            return Vec::new();
-        }
-        self.radix
-            .detect_split_boundaries(keys)
-            .into_iter()
-            .map(|b| b * self.block_size)
-            .collect()
-    }
-
-    /// Returns whether `block_hash` is currently resident in the RadixTree.
-    #[inline]
-    pub fn contains_prefix_hash(&self, block_hash: u64) -> bool {
-        self.radix.contains_hash(block_hash)
-    }
-
-    /// Counts how many resident prefix blocks in `hashes` currently live in unpinned (`lock_ref == 0`)
-    /// RadixTree nodes (i.e., would decrement `free_blocks()` when pinned by a new sequence).
-    #[inline]
-    pub fn count_unpinned_prefix_blocks(&self, hashes: &[u64]) -> usize {
-        self.radix.count_unpinned_hashes(hashes)
-    }
-
-    /// Computes chained full-block hashes for every complete block in `tokens` in O(tokens).
-    pub fn compute_block_hashes(&self, tokens: &[i32]) -> Vec<u64> {
-        self.compute_block_hashes_for_lora(tokens, 0)
-    }
-
-    /// LoRA-isolated variant of [`Self::compute_block_hashes`].
-    pub fn compute_block_hashes_for_lora(
-        &self,
-        tokens: &[i32],
-        lora_adapter_hash: u64,
-    ) -> Vec<u64> {
-        PrefixKey::from_tokens_for_lora(tokens, self.block_size, lora_adapter_hash).block_hashes
-    }
-
-    /// Peeks the longest contiguous sequence of resident prefix block hashes for `prompt_tokens`
-    /// in O(matched_prefix_blocks), always leaving at least 1 uncached token.
-    pub fn peek_prefix_hashes(&self, prompt_tokens: &[i32]) -> Vec<u64> {
-        self.peek_prefix_hashes_for_lora(prompt_tokens, 0)
-    }
-
-    /// LoRA-isolated variant of [`Self::peek_prefix_hashes`].
-    pub fn peek_prefix_hashes_for_lora(&self, tokens: &[i32], adapter: u64) -> Vec<u64> {
-        self.peek_text_prefix(tokens, adapter, false)
-    }
-
-    /// Collect resident text keys, optionally including the next raw token for MTP.
-    pub fn peek_text_prefix(&self, tokens: &[i32], adapter: u64, with_next: bool) -> Vec<u64> {
-        if !self.enable_prefix_cache {
-            return Vec::new();
-        }
-        let keys = TextBlockHashIter::for_prompt(tokens, self.block_size, adapter);
-        if with_next {
-            self.radix.peek_matched_hashes_iter(keys.shifted())
-        } else {
-            self.radix.peek_matched_hashes_iter(keys)
-        }
     }
 
     /// Returns `(hashed_blocks, last_block_hash)` for an active sequence if at least 1 full block
@@ -725,6 +625,12 @@ impl PagedKvPool {
         new_keys: &[u64],
         new_phys_blocks: &[i32],
     ) {
+        // A decode-origin suffix never enters the public trie, even if a
+        // future caller asks to commit beyond its original prompt anchor.
+        #[cfg(feature = "private-tail")]
+        if self.has_private_tail(seq_id) {
+            return;
+        }
         let (end_node, adopted, canonical) =
             self.radix
                 .insert_from_canonical(radix_leaf, new_keys, new_phys_blocks, true);

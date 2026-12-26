@@ -4,9 +4,13 @@
 // for MLA Attention & Prep (head_dim != 512). Zero getenv, lmem == 0.
 #pragma once
 
+#include "mla_attn_cache.cuh"
 #include "mla_common.cuh"
 
 namespace onecat::mla_detail {
+
+// These scalar kernels are strictly legacy paged FP16. Dispatch rejects a
+// slot ring or peer/packed history before either generic launch.
 
 // Generic runtime-head_dim MLA Sparse + Window + Attn-Sink Attention (lmem == 0).
 __global__ __launch_bounds__(128, 4) void mla_attn_generic_kernel(
@@ -48,13 +52,10 @@ __global__ __launch_bounds__(128, 4) void mla_attn_generic_kernel(
   const int32_t pos = __ldg(positions + tok);
   const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
   const int32_t win_count = (seq >= 0 && pos >= 0) ? (pos - win_start + 1) : 0;
-  const int32_t comp_limit =
-      (seq >= 0 && pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
-  const int32_t comp_count =
-      (ratio > 0 && comp_cache_fp16 != nullptr && topk_indices != nullptr &&
-       comp_limit > 0)
-          ? min(topk, comp_limit)
-          : 0;
+  const unsigned comp_limit = win_count ? mla_cache::visible_rows(pos, ratio) : 0;
+  const int32_t comp_count = (comp_limit && comp_cache_fp16 && topk_indices)
+                                 ? int(min(unsigned(topk), comp_limit))
+                                 : 0;
   const int32_t total_keys = win_count + comp_count;
   const int32_t comp_bs =
       (ratio > 0) ? max(1, block_size / ratio) : max(1, block_size);
@@ -67,33 +68,15 @@ __global__ __launch_bounds__(128, 4) void mla_attn_generic_kernel(
                        : nullptr;
 
   for (int32_t k_idx = 0; k_idx < total_keys; ++k_idx) {
-    const __half* k_ptr = nullptr;
-    if (seq_bt != nullptr) {
-      if (k_idx < win_count) {
-        const int32_t wp = win_start + k_idx;
-        const int32_t lb = wp / block_size;
-        const int32_t off = wp - lb * block_size;
-        if (lb >= 0 && lb < max_blocks_per_seq) {
-          const int32_t pb = __ldg(seq_bt + lb);
-          if (pb >= 0) {
-            k_ptr = win_cache_fp16 +
-                    (static_cast<int64_t>(pb) * block_size + off) * head_dim;
-          }
-        }
-      } else {
-        const int32_t tk = __ldg(tok_topk + (k_idx - win_count));
-        if (tk >= 0 && tk < comp_limit) {
-          const int32_t lb = tk / comp_bs;
-          const int32_t off = tk - lb * comp_bs;
-          if (lb >= 0 && lb < max_blocks_per_seq) {
-            const int32_t pb = __ldg(seq_bt + lb);
-            if (pb >= 0) {
-              k_ptr = comp_cache_fp16 +
-                      (static_cast<int64_t>(pb) * comp_bs + off) * head_dim;
-            }
-          }
-        }
-      }
+    const __half* k_ptr;
+    if (k_idx < win_count) {
+      k_ptr = mla_cache::paged_row(win_cache_fp16, seq_bt, max_blocks_per_seq,
+                                   block_size, win_start + k_idx, head_dim);
+    } else {
+      const int tk = __ldg(tok_topk + (k_idx - win_count));
+      if (unsigned(tk) >= comp_limit) continue;
+      k_ptr = mla_cache::paged_row(comp_cache_fp16, seq_bt, max_blocks_per_seq,
+                                   comp_bs, tk, head_dim);
     }
     if (k_ptr == nullptr) continue;
 
@@ -220,21 +203,13 @@ __global__ __launch_bounds__(128, 4) void mla_prep_generic_kernel(
   __syncthreads();
 
   const int32_t seq = __ldg(token_to_seq + tok);
-  if (seq >= 0 && pos >= 0) {
-    const int32_t lb = pos / block_size;
-    const int32_t off = pos - lb * block_size;
-    if (lb >= 0 && lb < max_blocks_per_seq) {
-      const int32_t pb =
-          __ldg(block_table + static_cast<int64_t>(seq) * max_blocks_per_seq +
-                lb);
-      if (pb >= 0) {
-        __half* dst = win_cache_fp16 +
-                      (static_cast<int64_t>(pb) * block_size + off) * head_dim;
-        for (int32_t d = tid; d < head_dim; d += 128) {
-          dst[d] = __float2half_rn(s_kv[d]);
-        }
-      }
-    }
+  if (seq < 0 || pos < 0) return;
+  const auto* pages = block_table + int64_t(seq) * max_blocks_per_seq;
+  half* dst = mla_cache::paged_row(win_cache_fp16, pages, max_blocks_per_seq,
+                                   block_size, pos, head_dim);
+  if (!dst) return;
+  for (int32_t d = tid; d < head_dim; d += 128) {
+    dst[d] = __float2half_rn(s_kv[d]);
   }
 }
 

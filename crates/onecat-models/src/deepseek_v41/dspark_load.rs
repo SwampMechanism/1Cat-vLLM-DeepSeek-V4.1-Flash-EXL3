@@ -1,155 +1,30 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 DSpark5 sidecar weight loader, QPN/QPN8 prepack, & buffer alloc.
 
 use std::path::Path;
-use std::sync::{Arc, Barrier, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::moe as ops_moe;
 use onecat_ops::spec as ops_spec;
-use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
-    OnecatSpecMarkovDesc, OnecatStream, PinnedBuf, Session,
-};
+use onecat_ops::{Comm, DevicePtr, OnecatSpecMarkovDesc, OnecatStream, PinnedBuf, Session};
 use onecat_plan::{AccelDecision, SpecAccelPolicy};
 use onecat_weights::{LoadOptions, WeightArena};
-use tracing::{info, warn};
+use tracing::info;
 
+use crate::LinearWeight;
 use crate::blocks::{BucketedGraphRunner, GraphBucketPolicy};
-use crate::{LinearWeight, StepInput};
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_CTX_GRAPH_KEY_BASE, DSPARK_CTX_TOKEN_BUCKETS,
-    DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT, DSPARK_META_OFF_ANCHORS,
-    DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
-    DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
-    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DraftD2hRing,
-    DraftD2hSlot, DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
+    DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_CTX_GRAPH_KEY_BASE, DSPARK_MAX_DRAFT_BATCH,
+    DSPARK_META_I32_LEN, DSPARK_META_MAX_DT, DSPARK_META_OFF_ANCHORS, DSPARK_META_OFF_MARKOV_PREV,
+    DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS, DSPARK_META_OFF_TOKENS,
+    DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS, DSPARK_RING_LEN, DSPARK_TOP_K,
+    DSPARK_VERIFY_K, DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, Mxfp4Experts,
+    RoutedExperts, prepack_fp8_qpn8_in_place,
 };
 
 impl DeepseekV41Rank {
-    /// Configures target aux feature capture for an eager prefill chunk (last <=128 tokens/seq).
-    /// Returns `(ctx_slots, ctx_positions)` to pass to `dspark_commit_context_kv` right after forward.
-    pub fn dspark_prepare_prefill_aux(
-        &mut self,
-        input: &StepInput,
-        stream: OnecatStream,
-    ) -> Result<(Vec<i32>, Vec<i32>)> {
-        let Some(dspark) = &mut self.dspark else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let mut src_indices = Vec::new();
-        let mut ctx_slots = Vec::new();
-        let mut ctx_positions = Vec::new();
-        let per_seq_cap = (DSPARK_AUX_MAX_TOKS / (input.num_seqs.max(1) as usize))
-            .min(DSV41_SLIDING_WINDOW as usize)
-            .max(1);
-        for s in 0..(input.num_seqs as usize) {
-            let first = input.query_start_loc[s] as usize;
-            let end = input.query_start_loc[s + 1] as usize;
-            if end <= first {
-                continue;
-            }
-            let slot = input
-                .state_slots
-                .get(s)
-                .copied()
-                .unwrap_or(self.dummy_state_slot);
-            let keep_start = end.saturating_sub(per_seq_cap).max(first);
-            for (tok, &pos) in input
-                .positions
-                .iter()
-                .enumerate()
-                .take(end)
-                .skip(keep_start)
-            {
-                if src_indices.len() >= DSPARK_AUX_MAX_TOKS {
-                    break;
-                }
-                src_indices.push(tok as i32);
-                ctx_slots.push(slot);
-                ctx_positions.push(pos);
-            }
-        }
-        let count = src_indices.len();
-        if count > 0 {
-            dspark.h_aux_src_idx[..count].copy_from_slice(&src_indices);
-            dspark
-                .d_aux_src_idx
-                .copy_from_host_slice(&dspark.h_aux_src_idx[..count], stream)?;
-        }
-        dspark.aux_capture_count = count as i32;
-        dspark.aux_capture_direct = false;
-        Ok((ctx_slots, ctx_positions))
-    }
-
-    /// Disables target aux capture for standard non-speculative steps.
-    pub fn dspark_clear_aux_capture(&mut self) {
-        if let Some(dspark) = &mut self.dspark {
-            dspark.aux_capture_count = 0;
-            dspark.aux_capture_direct = false;
-        }
-    }
-
-    /// Enables direct aux capture of `[0..num_tokens]` for eager verify steps on Stage 3.
-    pub fn dspark_set_direct_aux_capture(&mut self, num_tokens: i32) {
-        if let Some(dspark) = &mut self.dspark {
-            dspark.aux_capture_count = num_tokens.min(DSPARK_AUX_MAX_TOKS as i32);
-            dspark.aux_capture_direct = num_tokens > 0;
-        }
-    }
-
-    /// Pre-stages verify context KV metadata (`d_ctx_slots`, `d_ctx_positions`) BEFORE the
-    /// Stage-3 verify forward graph runs (zero extra sync; overlapped with Stage 2).
-    pub fn dspark_stage_verify_ctx_meta(
-        &mut self,
-        input: &StepInput,
-        verify_k: usize,
-        stream: OnecatStream,
-    ) -> Result<usize> {
-        let b = input.num_seqs.max(0) as usize;
-        let count = (b * verify_k).min(DSPARK_AUX_MAX_TOKS);
-        if count == 0 || self.dspark.is_none() {
-            return Ok(0);
-        }
-        let run_count = self
-            .dspark_ref()?
-            .ctx_runner
-            .select_bucket(count)
-            .unwrap_or(count);
-        {
-            let dspark = self.dspark_mut()?;
-            let mut idx = 0usize;
-            for s in 0..b {
-                let slot = input.state_slots.get(s).copied().unwrap_or(-1);
-                let base = s * verify_k;
-                for j in 0..verify_k {
-                    if idx >= count {
-                        break;
-                    }
-                    dspark.h_ctx_slots[idx] = slot;
-                    dspark.h_ctx_positions[idx] =
-                        input.positions.get(base + j).copied().unwrap_or(0);
-                    idx += 1;
-                }
-            }
-            for i in idx..run_count {
-                dspark.h_ctx_slots[i] = -1;
-                dspark.h_ctx_positions[i] = 0;
-            }
-            dspark
-                .d_ctx_slots
-                .copy_from_host_slice(&dspark.h_ctx_slots[..run_count], stream)?;
-            dspark
-                .d_ctx_positions
-                .copy_from_host_slice(&dspark.h_ctx_positions[..run_count], stream)?;
-        }
-        Ok(count)
-    }
-
     #[inline]
     pub fn has_dspark(&self) -> bool {
         self.dspark.is_some()
@@ -170,9 +45,32 @@ impl DeepseekV41Rank {
         dspark_dir: &Path,
         loader_threads: usize,
     ) -> Result<bool> {
+        self.load_dspark_coordinated(sess, tp_comm, dspark_dir, loader_threads, |_| true)
+    }
+
+    /// PP uses the same pre-broadcast staging vote as the target arena.
+    pub fn load_dspark_coordinated(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        dspark_dir: &Path,
+        loader_threads: usize,
+        agree: impl FnOnce(Option<bool>) -> bool,
+    ) -> Result<bool> {
         if !self.is_last_stage() {
             return Ok(false);
         }
+        ensure!(
+            self.num_experts >= DSPARK_NUM_EXPERTS && self.top_k >= DSPARK_TOP_K,
+            "target router scratch is too small for DSpark5"
+        );
+        ensure!(
+            self.tp_size == 1
+                || (self.lm_head.is_sharded()
+                    && self.lm_head.vocab_local * self.tp_size as i32 == self.vocab_size
+                    && self.lm_head.vocab_offset == self.rank as i32 * self.lm_head.vocab_local),
+            "DSpark requires matching sharded target and Markov vocabularies"
+        );
         let load_opts = LoadOptions {
             loader_threads: loader_threads.max(2),
             ring_slots: 4,
@@ -180,13 +78,14 @@ impl DeepseekV41Rank {
             repack_qpn2: false,
             strict_plan: false,
         };
-        let arena = WeightArena::load_rank(
+        let arena = WeightArena::load_rank_coordinated(
             sess,
             tp_comm,
             dspark_dir,
             self.rank,
             self.tp_size,
             &load_opts,
+            agree,
         )
         .with_context(|| {
             format!(
@@ -229,58 +128,15 @@ impl DeepseekV41Rank {
             };
             let gate_weight = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.weight"))?.1);
             let gate_bias = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.gate.bias"))?.1);
-            let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
-            let w13_codes = DevicePtr::from_raw(w13_codes_raw);
-            let w13_scales =
-                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
-            let w2_codes =
-                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
-            let w2_scales =
-                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
-            let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
-                && (self.hidden_size % 64) == 0
-                && (self.moe_inter_local % 32) == 0;
-            let w13_gscales = if can_qpn {
-                sess.alloc_buffer((DSPARK_NUM_EXPERTS as usize) * 4)?
-            } else {
-                sess.alloc_buffer(0)?
-            };
-            let w2_gscales = if can_qpn {
-                sess.alloc_buffer((DSPARK_NUM_EXPERTS as usize) * 4)?
-            } else {
-                sess.alloc_buffer(0)?
-            };
-
-            if can_qpn {
-                ops_moe::moe_mxfp4_qpn_prepack(
-                    sess,
-                    &OnecatMoeMxfp4PrepackDesc {
-                        codes_inout: DeviceMutPtr::from_raw_u64(w13_codes.as_u64()).as_mut_ptr(),
-                        scales_inout: DeviceMutPtr::from_raw_u64(w13_scales.as_u64()).as_mut_ptr(),
-                        gscales_out: DeviceMutPtr::from_buf(&w13_gscales).as_typed_mut_ptr::<f32>(),
-                        workspace: self.d_workspace.as_mut_ptr(),
-                        workspace_bytes: self.d_workspace.len(),
-                        num_experts: DSPARK_NUM_EXPERTS,
-                        n_rows: 2 * self.moe_inter_local,
-                        k_cols: self.hidden_size,
-                    },
-                    stream,
-                )?;
-                ops_moe::moe_mxfp4_qpn_prepack(
-                    sess,
-                    &OnecatMoeMxfp4PrepackDesc {
-                        codes_inout: DeviceMutPtr::from_raw_u64(w2_codes.as_u64()).as_mut_ptr(),
-                        scales_inout: DeviceMutPtr::from_raw_u64(w2_scales.as_u64()).as_mut_ptr(),
-                        gscales_out: DeviceMutPtr::from_buf(&w2_gscales).as_typed_mut_ptr::<f32>(),
-                        workspace: self.d_workspace.as_mut_ptr(),
-                        workspace_bytes: self.d_workspace.len(),
-                        num_experts: DSPARK_NUM_EXPERTS,
-                        n_rows: self.hidden_size,
-                        k_cols: self.moe_inter_local,
-                    },
-                    stream,
-                )?;
-            }
+            let mut experts =
+                Mxfp4Experts::bind(&arena, &lp, DSPARK_NUM_EXPERTS, self.hidden_size)?;
+            experts.prepack(
+                sess,
+                &self.d_workspace,
+                DSPARK_NUM_EXPERTS,
+                self.hidden_size,
+                stream,
+            )?;
 
             let mut wq_a = LinearWeight::resolve(&arena, &format!("{lp}.attn.wq_a"))?;
             let mut wq_b = LinearWeight::resolve(&arena, &format!("{lp}.attn.wq_b"))?;
@@ -291,6 +147,13 @@ impl DeepseekV41Rank {
                 LinearWeight::resolve(&arena, &format!("{lp}.ffn.shared_experts.gate_up_proj"))?;
             let mut shared_down =
                 LinearWeight::resolve(&arena, &format!("{lp}.ffn.shared_experts.down_proj"))?;
+            ensure!(
+                (1..=self.shared_inter_local).contains(&shared_down.in_features())
+                    && shared_gate_up.out_features() == 2 * shared_down.in_features()
+                    && shared_gate_up.in_features() == self.hidden_size
+                    && shared_down.out_features() == self.hidden_size,
+                "{lp}: DSpark5 shared expert incompatible with target scratch"
+            );
             dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
                 &mut wq_a,
                 &self.d_workspace,
@@ -346,14 +209,7 @@ impl DeepseekV41Rank {
                     gate_weight,
                     gate_bias,
                     gate_bias_vl: None,
-                    w13_codes,
-                    w13_scales,
-                    w13_gscales,
-                    w2_codes,
-                    w2_scales,
-                    w2_gscales,
-                    qpn_prepacked: can_qpn,
-                    moe_layout: w13_meta.layout,
+                    routed: RoutedExperts::Mxfp4(experts),
                     shared_gate_up,
                     shared_down,
                 },
@@ -369,18 +225,23 @@ impl DeepseekV41Rank {
 
         let max_db = DSPARK_MAX_DRAFT_BATCH;
         let max_dt = max_db * DSPARK_BLOCK_SIZE;
-        let d_aux_cat = sess.alloc_zeroed(
-            DSPARK_AUX_MAX_TOKS * 3 * (self.hidden_size as usize) * 2,
-            stream,
-        )?;
-        let d_aux_src_idx = sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * 4, stream)?;
-        let d_ctx_slots = sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * 4, stream)?;
-        let d_ctx_positions = sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * 4, stream)?;
+        // Preserve up to one full sliding window per eligible sequence,
+        // including imbalanced batched prefill. Do not split a fixed 512 rows
+        // equally across short and long prompts.
+        let aux_capacity = self.step_io.max_step_tokens.clamp(512, DSPARK_AUX_MAX_TOKS);
+        #[cfg(feature = "dspark-tail")]
+        let (aux_capacity, draft_tail) = self.reserve_draft_tails(sess, aux_capacity, stream)?;
+        let d_aux_cat =
+            sess.alloc_zeroed(aux_capacity * 3 * (self.hidden_size as usize) * 2, stream)?;
+        let d_aux_src_idx = sess.alloc_zeroed(aux_capacity * 4, stream)?;
+        let d_ctx_slots = sess.alloc_zeroed(aux_capacity * 4, stream)?;
+        let d_ctx_positions = sess.alloc_zeroed(aux_capacity * 4, stream)?;
         let d_draft_meta = sess.alloc_zeroed(DSPARK_META_I32_LEN * 4, stream)?;
         let d_draft_query_kv = sess.alloc_zeroed(max_dt * 512 * 2, stream)?;
         let d_markov_local_pair = sess.alloc_zeroed(max_db * 2 * 4, stream)?;
         let d_markov_gather_pair = sess.alloc_zeroed(self.tp_size * max_db * 2 * 4, stream)?;
-        let d_markov_state_ws = sess.alloc_zeroed(16 * 1024, stream)?;
+        let d_markov_state_ws =
+            sess.alloc_zeroed(super::dspark_proposal::WORKSPACE_BYTES, stream)?;
         let d_draft_out = sess.alloc_zeroed(max_dt * 4, stream)?;
         let draft_runner = BucketedGraphRunner::new(
             sess,
@@ -397,7 +258,7 @@ impl DeepseekV41Rank {
             GraphBucketPolicy {
                 eager_buckets: Vec::new(),
                 allow_lazy_capture: false,
-                max_bucket: DSPARK_AUX_MAX_TOKS,
+                max_bucket: aux_capacity,
             },
         )?;
 
@@ -407,7 +268,7 @@ impl DeepseekV41Rank {
         h_draft_meta[DSPARK_META_OFF_SLOTS..DSPARK_META_OFF_SLOTS + max_db]
             .fill(self.dummy_state_slot);
 
-        // Preload persistent 5-step Markov CUDA module on each rank BEFORE TP4 barrier so
+        // Preload the selected Markov CUDA module on each rank BEFORE the TP4 barrier so
         // CUDA 12 lazy module loading never deadlocks under concurrent NVLink P2P polling.
         ops_spec::spec_markov_multi_step_bf16(
             &OnecatSpecMarkovDesc {
@@ -420,7 +281,7 @@ impl DeepseekV41Rank {
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
-        // Warm up Stage 3 TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture.
+        // Warm up final-stage TP4 NVLink P2P-LL top1x before any graph capture.
         let p2p_ll_top1x = self.lm_head.ensure_p2p_ll_ready(tp_comm, false)?.is_some();
 
         info!(
@@ -431,7 +292,9 @@ impl DeepseekV41Rank {
             ring_mb = (ring_bytes * DSPARK_NUM_LAYERS) / (1024 * 1024),
             dspark_qpn8_count,
             p2p_ll_top1x,
-            "loaded DSpark5 speculative drafter on Stage 3 (QPN + QPN8 prepacked)"
+            pp_stage = self.pp_stage,
+            aux_capacity,
+            "loaded DSpark5 speculative drafter on final stage"
         );
 
         self.dspark = Some(DsparkDrafter {
@@ -444,6 +307,8 @@ impl DeepseekV41Rank {
             markov_head_bf16,
             layers,
             ctx_rings,
+            #[cfg(feature = "dspark-tail")]
+            draft_tail,
             d_aux_cat,
             d_aux_src_idx,
             d_ctx_slots,
@@ -454,33 +319,16 @@ impl DeepseekV41Rank {
             d_markov_gather_pair,
             d_markov_state_ws,
             d_draft_out,
-            h_aux_src_idx: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
-            h_ctx_slots: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, -1)?,
-            h_ctx_positions: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
+            h_ctx_slots: PinnedBuf::filled(aux_capacity, -1)?,
+            h_ctx_positions: PinnedBuf::filled(aux_capacity, 0)?,
             h_draft_meta,
-            draft_d2h_ring: Arc::new(DraftD2hRing {
-                slots: [
-                    Mutex::new(DraftD2hSlot {
-                        ev_d2h_done: Event::new(sess, false)?,
-                        h_buf: PinnedBuf::filled(max_dt, 0)?,
-                        h_vtoks: PinnedBuf::filled(max_db * DSPARK_VERIFY_K, 0)?,
-                    }),
-                    Mutex::new(DraftD2hSlot {
-                        ev_d2h_done: Event::new(sess, false)?,
-                        h_buf: PinnedBuf::filled(max_dt, 0)?,
-                        h_vtoks: PinnedBuf::filled(max_db * DSPARK_VERIFY_K, 0)?,
-                    }),
-                ],
-            }),
-            ev_verify_done: [Event::new(sess, false)?, Event::new(sess, false)?],
-            ev_draft_compute: [Event::new(sess, false)?, Event::new(sess, false)?],
-            ev_prev_vtoks_d2h: Event::new(sess, false)?,
-            ev_prev_draft_d2h: Event::new(sess, false)?,
-            next_draft_slot: 0,
-            has_prev_vtoks_d2h: false,
-            has_prev_draft_d2h: false,
+            #[cfg(feature = "branch-q")]
+            h_branch: PinnedBuf::zeroed(super::dspark_proposal::CONTROL_WORDS)?,
+            h_draft_out: PinnedBuf::filled(max_dt, 0)?,
             draft_runner,
             ctx_runner,
+            #[cfg(feature = "dspark-main-tp4")]
+            staged_main: None,
             aux_capture_count: 0,
             aux_capture_direct: false,
         });
@@ -492,14 +340,15 @@ impl DeepseekV41Rank {
         Ok(true)
     }
 
-    /// Captures CUDA Graphs for `dspark_draft_5` at batch buckets (e.g. `[1, 2, 4, 8]`) and
-    /// `dspark_commit_context_kv` across all Track A & Track B verify token counts (`[5..48]`).
+    /// Vote before warmup, recording and publication. A per-rank fallback can
+    /// otherwise replay a different padded batch and hang a TP collective.
     pub fn capture_dspark_draft_graphs(
         &mut self,
         sess: &Session,
         tp_comm: Option<&Comm>,
         buckets: &[usize],
-        tp_barrier: Option<&Barrier>,
+        ctx_buckets: &[usize],
+        vote: impl Fn(bool) -> bool,
         stream: OnecatStream,
     ) -> Result<Vec<usize>> {
         if self.dspark.is_none() {
@@ -524,264 +373,104 @@ impl DeepseekV41Rank {
                             [DSPARK_META_OFF_POSITIONS + s * DSPARK_BLOCK_SIZE + j] = 1 + j as i32;
                     }
                 }
-                dspark
+                let prep = dspark
                     .d_draft_meta
-                    .copy_from_host_slice(dspark.h_draft_meta.as_slice(), stream)?;
+                    .copy_from_host_slice(dspark.h_draft_meta.as_slice(), stream);
+                let ready = vote(prep.is_ok());
+                prep?;
+                ensure!(ready, "peer failed to stage DSpark draft metadata");
             }
-            self.run_dspark_draft_forward_raw(sess, tp_comm, b, DSPARK_BLOCK_SIZE, stream)?;
-            ops_mem::stream_sync(stream)?;
-            if let Some(bar) = tp_barrier {
-                bar.wait();
-            }
-
-            let cap_res = (|| -> Result<()> {
-                self.dspark_ref()?.draft_runner.begin_capture(stream)?;
-                self.run_dspark_draft_forward_raw(sess, tp_comm, b, DSPARK_BLOCK_SIZE, stream)?;
-                self.dspark_ref()?
-                    .draft_runner
-                    .end_capture_bucket(b, stream)?;
-                Ok(())
-            })();
-            if let Some(bar) = tp_barrier {
-                bar.wait();
-            }
-            if let Err(e) = cap_res {
-                warn!(
-                    rank = self.rank,
-                    bucket = b,
-                    error = %e,
-                    "DSpark5 draft CUDA Graph capture failed; using eager fallback"
-                );
-                break;
-            }
+            let runner = &self.dspark_ref()?.draft_runner;
+            capture_bucket(runner, b, stream, &vote, || {
+                self.run_dspark_draft_forward_raw(sess, tp_comm, b, stream)
+            })
+            .with_context(|| format!("capturing DSpark5 draft B={b}"))?;
             self.dspark_mut()?.draft_runner.record_captured_bucket(b);
             captured.push(b);
         }
 
-        // Also capture Track B trimmed `(b, draft_steps)` graphs so high-concurrency dynamic-K
-        // rounds skip unused trailing `lm_head` rows & Markov transition steps!
-        const TRIMMED_SHAPES: [(usize, usize); 12] = [
-            (1, 4),
-            (1, 3),
-            (1, 2),
-            (2, 4),
-            (2, 3),
-            (2, 2),
-            (4, 3),
-            (4, 2),
-            (8, 3),
-            (8, 2),
-            (16, 2),
-            (16, 1),
-        ];
-        for &(b, steps) in &TRIMMED_SHAPES {
-            if !captured.contains(&b) {
-                continue;
-            }
-            let key = super::dspark_ctx::dspark_trimmed_graph_key(b, steps);
-            {
-                let dspark = self.dspark_mut()?;
-                for s in 0..b {
-                    dspark.h_draft_meta[DSPARK_META_OFF_SLOTS + s] = dummy_slot;
-                    dspark.h_draft_meta[DSPARK_META_OFF_ANCHORS + s] = 1;
-                    dspark.h_draft_meta[DSPARK_META_OFF_MARKOV_PREV + s] = 0;
-                    for j in 0..DSPARK_BLOCK_SIZE {
-                        dspark.h_draft_meta[DSPARK_META_OFF_TOKENS + s * DSPARK_BLOCK_SIZE + j] =
-                            if j == 0 { 0 } else { DSPARK_NOISE_TOKEN_ID };
-                        dspark.h_draft_meta
-                            [DSPARK_META_OFF_POSITIONS + s * DSPARK_BLOCK_SIZE + j] = 1 + j as i32;
-                    }
-                }
-                dspark
-                    .d_draft_meta
-                    .copy_from_host_slice(dspark.h_draft_meta.as_slice(), stream)?;
-            }
-            self.run_dspark_draft_forward_raw(sess, tp_comm, b, steps, stream)?;
-            ops_mem::stream_sync(stream)?;
-            if let Some(bar) = tp_barrier {
-                bar.wait();
-            }
-            let cap_res = (|| -> Result<()> {
-                self.dspark_ref()?.draft_runner.begin_capture(stream)?;
-                self.run_dspark_draft_forward_raw(sess, tp_comm, b, steps, stream)?;
-                self.dspark_ref()?
-                    .draft_runner
-                    .end_capture_bucket(key, stream)?;
-                Ok(())
-            })();
-            if let Some(bar) = tp_barrier {
-                bar.wait();
-            }
-            if let Err(e) = cap_res {
-                warn!(
-                    rank = self.rank,
-                    bucket = b,
-                    draft_steps = steps,
-                    error = %e,
-                    "DSpark5 trimmed draft CUDA Graph capture failed; using full 5-step graph"
-                );
-                break;
-            }
-        }
-
-        // Capture `dspark_commit_context_kv` CUDA Graphs keyed directly by token count so every
-        // Track A (6,12,24,48) and Track B #1690 (5,6,8,12,16,24,48) verify shape hits a graph.
-        for &cap in &DSPARK_CTX_TOKEN_BUCKETS {
-            if cap == 0 || cap > DSPARK_AUX_MAX_TOKS {
-                continue;
-            }
+        // The caller derives these counts from the very same PP verify grid.
+        for &cap in ctx_buckets {
+            ensure!(
+                cap > 0
+                    && cap <= self.dspark_ref()?.h_ctx_slots.len()
+                    && cap <= self.step_io.max_step_tokens,
+                "invalid DSpark context bucket {cap}"
+            );
             {
                 let dspark = self.dspark_mut()?;
                 for i in 0..cap {
                     dspark.h_ctx_slots[i] = -1;
                     dspark.h_ctx_positions[i] = 0;
                 }
-                dspark
+                let prep = dspark
                     .d_ctx_slots
-                    .copy_from_host_slice(&dspark.h_ctx_slots[..cap], stream)?;
-                dspark
-                    .d_ctx_positions
-                    .copy_from_host_slice(&dspark.h_ctx_positions[..cap], stream)?;
+                    .copy_from_host_slice(&dspark.h_ctx_slots[..cap], stream)
+                    .and_then(|_| {
+                        dspark
+                            .d_ctx_positions
+                            .copy_from_host_slice(&dspark.h_ctx_positions[..cap], stream)
+                    });
+                let ready = vote(prep.is_ok());
+                prep?;
+                ensure!(ready, "peer failed to stage DSpark context metadata");
             }
-            if let Some(bar) = tp_barrier {
-                bar.wait();
+            #[cfg(feature = "dspark-ctx3")]
+            {
+                // KV is replicated. A rank-local change of arithmetic would
+                // persist across proposals even though commit has no reduce.
+                let ctx3 = self.dspark_ctx3(self.dspark_ref()?, cap as i32).is_some();
+                let all_ctx3 = vote(ctx3);
+                let all_legacy = vote(!ctx3);
+                ensure!(all_ctx3 || all_legacy, "DSpark ctx3 TP mismatch at M={cap}");
+                if self.rank == 0 {
+                    info!(rows = cap, ctx3, "DSpark context graph selection");
+                }
             }
-            self.run_dspark_ctx_commit_raw(sess, tp_comm, cap as i32, stream)?;
-            ops_mem::stream_sync(stream)?;
-            if let Some(bar) = tp_barrier {
-                bar.wait();
-            }
-            let ctx_res = (|| -> Result<()> {
-                self.dspark_ref()?.ctx_runner.begin_capture(stream)?;
-                self.run_dspark_ctx_commit_raw(sess, tp_comm, cap as i32, stream)?;
-                self.dspark_ref()?
-                    .ctx_runner
-                    .end_capture_bucket(cap, stream)?;
-                Ok(())
-            })();
-            if let Some(bar) = tp_barrier {
-                bar.wait();
-            }
-            if let Err(e) = ctx_res {
-                warn!(
-                    rank = self.rank,
-                    ctx_tokens = cap,
-                    error = %e,
-                    "DSpark5 ctx commit CUDA Graph capture failed; using eager fallback"
-                );
-                break;
-            }
+            let runner = &self.dspark_ref()?.ctx_runner;
+            capture_bucket(runner, cap, stream, &vote, || {
+                self.run_dspark_ctx_commit_raw(sess, cap as i32, stream)
+            })
+            .with_context(|| format!("capturing DSpark5 context M={cap}"))?;
             self.dspark_mut()?.ctx_runner.record_captured_bucket(cap);
         }
-
-        // Wave-10: Capture fused greedy Stage-1 tail CUDA Graphs
-        // (`ctx_commit(b*vk) + spec_greedy_pack_draft_meta + DSpark5 3L + Markov`) into ONE launch!
-        if self.verify_tokens_buf().is_some() {
-            const GREEDY_TAIL_SHAPES: [(usize, usize); 12] = [
-                (1, 6),
-                (2, 6),
-                (1, 5),
-                (1, 4),
-                (2, 5),
-                (2, 4),
-                (3, 5),
-                (4, 5),
-                (4, 4),
-                (6, 4),
-                (8, 4),
-                (8, 3),
-            ];
-            let max_slots = (self.step_io.d_state_slots.len() / std::mem::size_of::<i32>())
-                .min(DSPARK_MAX_DRAFT_BATCH);
-            let max_tokens = (self.step_io.d_token_ids.len() / std::mem::size_of::<i32>())
-                .min(self.step_io.d_positions.len() / std::mem::size_of::<i32>())
-                .min(self.lm_head.d_verify_tokens.len() / std::mem::size_of::<i32>())
-                .min(48);
-            let dummy_tokens = vec![0i32; max_tokens];
-            let dummy_positions = vec![1i32; max_tokens];
-            let dummy_slots = vec![dummy_slot; max_slots];
-            self.step_io
-                .d_token_ids
-                .copy_from_host_slice(&dummy_tokens, stream)?;
-            self.step_io
-                .d_positions
-                .copy_from_host_slice(&dummy_positions, stream)?;
-            self.step_io
-                .d_state_slots
-                .copy_from_host_slice(&dummy_slots, stream)?;
-            self.lm_head
-                .d_verify_tokens
-                .copy_from_host_slice(&dummy_tokens, stream)?;
-            for &(b, vk) in &GREEDY_TAIL_SHAPES {
-                let count = b * vk;
-                if !captured.contains(&b) || b > max_slots || count > max_tokens {
-                    continue;
-                }
-                let steps = vk.saturating_sub(1).clamp(1, DSPARK_BLOCK_SIZE);
-                let tail_key = super::dspark_ctx::dspark_greedy_tail_graph_key(b, vk);
-                {
-                    let dspark = self.dspark_mut()?;
-                    for i in 0..count {
-                        dspark.h_ctx_slots[i] = -1;
-                        dspark.h_ctx_positions[i] = 0;
-                    }
-                    dspark
-                        .d_ctx_slots
-                        .copy_from_host_slice(&dspark.h_ctx_slots[..count], stream)?;
-                    dspark
-                        .d_ctx_positions
-                        .copy_from_host_slice(&dspark.h_ctx_positions[..count], stream)?;
-                }
-                let run_tail = |rank_self: &Self| -> Result<()> {
-                    rank_self.run_dspark_ctx_commit_raw(sess, tp_comm, count as i32, stream)?;
-                    let dspark = rank_self.dspark_ref()?;
-                    ops_spec::spec_greedy_pack_draft_meta(
-                        &ops_spec::SpecGreedyPackDraftMetaArgs {
-                            verify_tokens: DevicePtr::from_buf(&rank_self.lm_head.d_verify_tokens),
-                            input_tokens: DevicePtr::from_buf(&rank_self.step_io.d_token_ids),
-                            positions: DevicePtr::from_buf(&rank_self.step_io.d_positions),
-                            state_slots: DevicePtr::from_buf(&rank_self.step_io.d_state_slots),
-                            out_draft_meta: DeviceMutPtr::from_buf(&dspark.d_draft_meta),
-                            actual_b: b as i32,
-                            run_b: b as i32,
-                            verify_k: vk as i32,
-                            draft_block_size: DSPARK_BLOCK_SIZE as i32,
-                            max_draft_batch: DSPARK_MAX_DRAFT_BATCH as i32,
-                            dummy_state_slot: rank_self.dummy_state_slot,
-                            noise_token_id: DSPARK_NOISE_TOKEN_ID,
-                        },
-                        stream,
-                    )?;
-                    rank_self.run_dspark_draft_forward_raw(sess, tp_comm, b, steps, stream)
-                };
-                run_tail(self)?;
-                ops_mem::stream_sync(stream)?;
-                if let Some(bar) = tp_barrier {
-                    bar.wait();
-                }
-                let cap_res = (|| -> Result<()> {
-                    self.dspark_ref()?.draft_runner.begin_capture(stream)?;
-                    run_tail(self)?;
-                    self.dspark_ref()?
-                        .draft_runner
-                        .end_capture_bucket(tail_key, stream)?;
-                    Ok(())
-                })();
-                if let Some(bar) = tp_barrier {
-                    bar.wait();
-                }
-                if let Err(e) = cap_res {
-                    warn!(
-                        rank = self.rank,
-                        bucket = b,
-                        verify_k = vk,
-                        error = %e,
-                        "DSpark5 fused greedy tail CUDA Graph capture failed; using split graphs"
-                    );
-                    break;
-                }
-            }
+        #[cfg(feature = "dspark-main-tp4")]
+        {
+            // Publish only after all ranks have replayed and checked the
+            // staged graphs against the ordinary, exact-width context graphs.
+            let main = self.capture_staged_main(sess, tp_comm, &vote, stream)?;
+            self.dspark_mut()?.staged_main = main;
         }
         Ok(captured)
     }
+}
+
+pub(super) fn capture_bucket(
+    runner: &BucketedGraphRunner,
+    bucket: usize,
+    stream: OnecatStream,
+    vote: &impl Fn(bool) -> bool,
+    forward: impl Fn() -> Result<()>,
+) -> Result<()> {
+    // Do not synchronize a stream polling a TP collective before all peers
+    // have confirmed that they submitted the corresponding work.
+    let submit = forward();
+    let submitted = vote(submit.is_ok());
+    submit?;
+    ensure!(submitted, "peer failed DSpark warmup submission");
+    let warm = ops_mem::stream_sync(stream);
+    let ready = vote(warm.is_ok());
+    warm?;
+    ensure!(ready, "peer failed DSpark warmup");
+    let start = runner.begin_capture(stream);
+    let recording = vote(start.is_ok());
+    // Never return with an open capture, even if a peer failed to start.
+    let local = start.and_then(|()| {
+        let body = if recording { forward() } else { Ok(()) };
+        body.and(runner.end_capture_bucket(bucket, stream))
+    });
+    let ok = vote(recording && local.is_ok());
+    local?;
+    ensure!(ok, "peer failed DSpark capture");
+    Ok(())
 }

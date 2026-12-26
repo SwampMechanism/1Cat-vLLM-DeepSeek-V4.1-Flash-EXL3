@@ -766,6 +766,18 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                                  &bufs[static_cast<size_t>(r)]));
     }
 
+    // A zero-sized participant must fail with its peers, not silently leave
+    // a pending host barrier or a polling device kernel. Reuse the same group.
+    if (W > 1 && onecat_comm_has_nvlink_p2p(comms[0])) {
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   return onecat_comm_broadcast_weights(comms[r], bufs[r], r ? 0 : 8,
+                                                         streams[r]) != ONECAT_OK;
+                 }), "replication accepted inconsistent extents");
+      CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                   return onecat_comm_broadcast_weights(comms[r], nullptr, 0,
+                                                         streams[r]) == ONECAT_OK;
+                 }), "empty replication after mismatch failed");
+    }
     // Test broadcasting from root = 0 AND (if W > 1) root = W - 1!
     std::vector<int32_t> roots = {0};
     if (W > 1) {
@@ -790,6 +802,20 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
         }
       }
 
+      if (root == 0) {
+        CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                     return onecat_comm_broadcast_weights(comms[r], bufs[r], kBcastBytes,
+                                                           streams[r]) == ONECAT_OK &&
+                            onecat_stream_sync(streams[r]) == ONECAT_OK;
+                   }), "coordinated replication failed");
+        std::vector<uint32_t> copy(n_u32);
+        for (int32_t r = 1; r < W; ++r) {
+          CHECK_OK(onecat_memcpy_d2h_async(copy.data(), bufs[r], kBcastBytes, streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(copy == h_root, "coordinated replication byte mismatch");
+          CHECK_OK(onecat_memset_async(bufs[r], 0, kBcastBytes, streams[r]));
+        }
+      }
       const bool ok = run_all_ranks([&](int32_t r) {
         if (onecat_comm_broadcast(comms[static_cast<size_t>(r)],
                                   bufs[static_cast<size_t>(r)], kBcastBytes,

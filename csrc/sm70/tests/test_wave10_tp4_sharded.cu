@@ -445,8 +445,13 @@ bool test_tp4_suite() {
           ok = false;
           return;
         }
+        OnecatStream side = nullptr;
+        OnecatEvent fork = nullptr, join = nullptr;
+        if (onecat_stream_create(sess[r], 0, &side) != ONECAT_OK ||
+            onecat_event_create(sess[r], false, &fork) != ONECAT_OK ||
+            onecat_event_create(sess[r], false, &join) != ONECAT_OK) std::abort();
         bar.wait();
-        for (int m : {1, 6, 8, 12, 16}) {
+        for (int m : {1, 5, 6, 8, 12, 16}) {
           OnecatGraphCache gc = nullptr;
           onecat_graph_cache_create(sess[r], &gc);
           onecat_graph_begin_capture(gc, stream[r]);
@@ -503,9 +508,54 @@ bool test_tp4_suite() {
                         m, eql, ekv, eqo, eio);
             if (eql > 5e-3f || ekv > 5e-3f || eqo > 2e-2f || eio > 2e-2f) ok = false;
           }
+          bar.wait();
+          if (m == 5 || m == 6) {
+            auto read = [&](const DevBuf& b, int n) {
+              std::vector<uint16_t> v(m * n);
+              if (!b.download(v.data(), v.size() * 2)) ok = false;
+              return v;
+            };
+            const auto ql = read(dql, QL), kl = read(dkvl, KVL);
+            const auto qo = read(dqo, WQB_N), io = read(dio, IDX_N);
+            constexpr size_t prefix = 5 * 16 * 256 * sizeof(float);
+            for (bool index : {false, true}) {
+              const uint64_t key = index ? 3 : 2;
+              auto submit = [&](OnecatStatus s) {
+                if (s != ONECAT_OK) {
+                  std::fprintf(stderr, "[FAIL] TP4 fork M%d: %s\n", m, onecat_last_error());
+                  std::abort();  // Do not strand peers in an incomplete LL sequence.
+                }
+              };
+              submit(onecat_graph_begin_capture(gc, stream[r]));
+              for (auto* buf : {&dql, &dkvl, &dqo, &dio, &dws})
+                submit(onecat_memset_async(buf->ptr, 0xff, buf->bytes, stream[r]));
+              submit(onecat_dense_fp8_qpn8_qkv_chain_sharded_fork(
+                  sess[r], comm[r], dx.ptr, dwqa.ptr, static_cast<const float*>(dswqa.ptr),
+                  dwkv.ptr, static_cast<const float*>(dswkv.ptr), dnw.ptr, dwqb.ptr,
+                  static_cast<const float*>(dswqb.ptr), index ? didx.ptr : nullptr,
+                  index ? static_cast<const float*>(dsidx.ptr) : nullptr, dql.ptr, dkvl.ptr,
+                  dqo.ptr, index ? dio.ptr : nullptr, static_cast<float*>(dws.ptr) + prefix / 4,
+                  184320, m, 32, 32, 1e-6f, stream[r], fork, side));
+              // Model the next C2 reusing the entire first workspace slice.
+              submit(onecat_memset_async(dws.ptr, 0x55, prefix, stream[r]));
+              submit(onecat_event_record(join, side));
+              submit(onecat_stream_wait_event(stream[r], join));
+              submit(onecat_graph_end_capture(gc, key, stream[r]));
+              bar.wait();
+              for (int rep = 0; rep < 6; ++rep) submit(onecat_graph_launch(gc, key, stream[r]));
+              submit(onecat_stream_sync(stream[r]));
+              const auto expected = index ? io : std::vector<uint16_t>(m * IDX_N, 0xffffu);
+              if (read(dql, QL) != ql || read(dkvl, KVL) != kl || read(dqo, WQB_N) != qo ||
+                  read(dio, IDX_N) != expected) ok = false;
+              bar.wait();
+            }
+          }
           onecat_graph_cache_destroy(gc);
           bar.wait();
         }
+        onecat_event_destroy(fork);
+        onecat_event_destroy(join);
+        onecat_stream_destroy(side);
       });
     }
     for (int r = 0; r < TP; ++r) th[r].join();

@@ -1359,6 +1359,12 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_hc_transition_fp32");
   }
+  // Without separate partials, keep the small-M shared-memory collapse and
+  // 25-row mixes below; neither split-80 finalizer may read that workspace.
+  if (num_tokens <= 64 && hidden_size == 5120 && desc->ws_mixes_fp32 &&
+      desc->ws_mixes_fp32 != desc->collapse_inv_rms_fp32) {
+    return onecat::mla_detail::launch_v41_mhc_transition_proj80(*desc, stream);
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (num_tokens >= 128 && hidden_size == 5120 &&
       desc->ws_mixes_fp32 != desc->collapse_inv_rms_fp32) {
@@ -1418,18 +1424,6 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
         static_cast<__half*>(desc->collapse_out_fp16), num_tokens, hidden_size);
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_hc_transition_fp32(scale)");
-  }
-  if (num_tokens <= 64 && hidden_size == 5120 &&
-      desc->ws_mixes_fp32 != desc->collapse_inv_rms_fp32) {
-    return onecat::mla_detail::launch_v41_mhc_transition_proj80(
-        desc->prev_block_out, desc->hidden_inout_fp32, desc->prev_post_fp32,
-        desc->prev_comb_fp32, desc->collapse_pre_fp32,
-        desc->collapse_norm_w_fp16, desc->collapse_out_fp16,
-        desc->collapse_cbuf_fp32, desc->next_fn_weight_fp16,
-        desc->next_scale_fp32, desc->next_base_fp32, desc->out_pre_fp32,
-        desc->out_post_fp32, desc->out_comb_fp32, desc->ws_mixes_fp32,
-        num_tokens, desc->prev_block_out_fp32, desc->norm_eps, desc->hc_eps,
-        desc->sinkhorn_iters, cu_stream);
   }
   OnecatStatus st;
   if ((hidden_size & 3) == 0 && hidden_size <= 8192) {

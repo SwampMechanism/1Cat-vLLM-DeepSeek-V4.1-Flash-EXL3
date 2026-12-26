@@ -795,7 +795,28 @@ void p2p_allreduce_rs_ag_fp32_kernel(
 
 // ---- Kernel 5b: Host-Free On-Device NVLink P2P AllGather (1-RTT LL + Push Chunked) ----
 
-template <int W>
+// A peer can fail graph submission after admission without ever setting the
+// abort word. Bound the TP4 ID gather as in Top1x, including idle CTAs. Never
+// substitute a stale/partially written packet, even on the timeout path.
+template <bool Guarded>
+__device__ __forceinline__ uint2 poll_gather(const P2PDevTable* tbl,
+                                              const uint4* addr, uint32_t gen) {
+  if constexpr (!Guarded) {
+    return p2p_ll_poll(tbl, addr, gen);
+  } else {
+    uint4 v = ld_volatile_v4_u32(addr);
+    if (v.y == gen && v.w == gen) return make_uint2(v.x, v.z);
+    const long long start = clock64();
+    for (uint32_t misses = 0u;;) {
+      spin_miss(tbl, misses);
+      if ((misses & 0xffffu) == 0u && clock64() - start > 45000000000LL) __trap();
+      v = ld_volatile_v4_u32(addr);
+      if (v.y == gen && v.w == gen) return make_uint2(v.x, v.z);
+    }
+  }
+}
+
+template <int W, bool Guarded = false>
 __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
     uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self) {
@@ -830,20 +851,17 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
           n8 &&
       threadIdx.x == 0) {
     const uint4 spkt = make_uint4(0u, gen, 0u, gen);
-    const size_t sb = 4u * kAgLlChanU4 +
-                      static_cast<size_t>(blockIdx.x) *
-                          static_cast<size_t>(kAgLlThreads);
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
       uint4* pa = reinterpret_cast<uint4*>(
           static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
-      st_volatile_v4_u32(pa + sb + static_cast<size_t>(self) * stride, spkt);
+      st_volatile_v4_u32(pa + ag_ll_signal(self), spkt);
     }
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
-      (void)p2p_ll_poll(tbl, my_ag + sb + static_cast<size_t>(p) * stride, gen);
+      (void)poll_gather<Guarded>(tbl, my_ag + ag_ll_signal(p), gen);
     }
   }
   for (size_t i = tid; i < n8; i += stride) {
@@ -851,11 +869,14 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
       p2p_st_u2(recv_buf + static_cast<size_t>(p) * slice_bytes, i,
-                p2p_ll_poll(
+                poll_gather<Guarded>(
                     tbl, my_ag + static_cast<size_t>(p) * kAgLlChanU4 + i, gen),
                 recv_a8);
     }
   }
+  // Every warp must have read this CTA's old generation before lane zero
+  // publishes the new one.
+  __syncthreads();
   if (threadIdx.x == 0) *ag_ptr = gen;
 }
 
@@ -1333,7 +1354,6 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
 
   detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
 
   const bool ptrs_a16 =
       (((reinterpret_cast<uintptr_t>(send_buf) |
@@ -1342,6 +1362,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
   if (g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {
+    ONECAT_CUDA_CHECK(sd.err);
     int32_t stream_sms = 0;
     if (const OnecatStatus sms_st =
             query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
@@ -1368,7 +1389,10 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     }
     if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
         (slice_bytes >> 3) <= kAgLlChanU4 && stream_sms * 4 >= kAgLlBlocks) {
-      if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+      if (W == 4 && dtype == ONECAT_DTYPE_INT32) {
+        p2p_allgather_ll_kernel<4, true><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
+            tbl, sb, rb, slice_bytes, self);
+      } else if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
@@ -1385,33 +1409,12 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
   if (!g.has_device_comm() && g.dual_island_p2p) {
+    ONECAT_CUDA_CHECK(sd.err);
     OnecatStatus bst =
         p2p_bridge8_all_gather(comm, send_buf, recv_buf, slice_bytes, stream);
     if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
   }
-  uint64_t ggen = 0;
-  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
-  const int ev_slot = static_cast<int>(ggen & 1u);
-  g.gather_send_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
-  for (int32_t p = 0; p < W; ++p) {
-    uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
-    if (p == self) {
-      if (dst_slice != send_buf)
-        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, send_buf, slice_bytes, cudaMemcpyDeviceToDevice, cu_stream));
-    } else {
-      ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id, g.gather_send_ptrs[p],
-                                            g.device_ids[p], slice_bytes, cu_stream));
-    }
-  }
-  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  for (int32_t p = 0; p < W; ++p)
-    if (p != self) ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
-  return ONECAT_OK;
+  return host_gather(comm, send_buf, recv_buf, slice_bytes, cu_stream, sd.err, false);
 }
 
 void preload_comm_allreduce_module(int world_size) {
@@ -1441,6 +1444,7 @@ void preload_comm_allreduce_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allgather_fp_kernel<4, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allgather_fp_kernel<4, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_allgather_ll_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_allgather_ll_kernel<4, true>);
   } else if (world_size == 8) {
     touch.template operator()<8>();
   } else {

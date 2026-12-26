@@ -6,6 +6,8 @@
 #pragma once
 
 #include "onecat/types.h"
+#include "onecat/ops_gemm.h"
+#include "onecat/ops_attention_mla.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -413,23 +415,18 @@ typedef struct OnecatMlaIndexerDesc {
   int32_t topk;
 } OnecatMlaIndexerDesc;
 
-OnecatStatus onecat_mla_index_score(OnecatSession sess,
-                                    const OnecatMlaIndexerDesc* desc,
-                                    OnecatStream stream);
+OnecatStatus onecat_mla_index_score(
+    OnecatSession sess, const OnecatMlaIndexerDesc* desc, OnecatStream stream);
 
-OnecatStatus onecat_rope_init_cache(float* cos_sin_cache_fp32,
-                                    int32_t max_position, bool compressed,
-                                    OnecatStream stream);
+OnecatStatus onecat_rope_init_cache(float* cos_sin_cache_fp32, int32_t max_position,
+                                    bool compressed, OnecatStream stream);
 
 typedef struct OnecatRopeTailDesc {
   void* x_inout;
   const float* cos_sin_cache;
   const int32_t* positions;
-  int32_t num_tokens;
-  int32_t num_heads;
-  int32_t head_dim;
-  int32_t max_position;
-  int32_t pos_offset;
+  int32_t num_tokens, num_heads, head_dim;
+  int32_t max_position, pos_offset;
   bool inverse;
 } OnecatRopeTailDesc;
 
@@ -446,29 +443,12 @@ typedef struct OnecatC2PoolNormDesc {
   const int32_t* state_slots;
   float* partial_state_fp32;
   void* out_fp16;
-  int32_t num_seqs;
-  int32_t num_tokens;
+  int32_t num_seqs, num_tokens;
   float eps;
 } OnecatC2PoolNormDesc;
 
 OnecatStatus onecat_attn_c2_pool_norm_fp16(const OnecatC2PoolNormDesc* desc,
                                            OnecatStream stream);
-
-typedef struct OnecatPagedLatentWriteDesc {
-  const void* src_fp16;
-  void* kv_cache_fp16;
-  const int32_t* block_table;
-  const int32_t* token_to_seq;
-  const int32_t* positions;
-  int32_t num_tokens;
-  int32_t max_blocks_per_seq;
-  int32_t block_size;
-  int32_t ratio;
-  int32_t dim;
-} OnecatPagedLatentWriteDesc;
-
-OnecatStatus onecat_attn_paged_latent_write_fp16(
-    const OnecatPagedLatentWriteDesc* desc, OnecatStream stream);
 
 typedef struct OnecatMlaIndexPartialDesc {
   const void* q_idx_fp16;
@@ -477,32 +457,62 @@ typedef struct OnecatMlaIndexPartialDesc {
   const int32_t* block_table;
   const int32_t* token_to_seq;
   const int32_t* positions;
-  void* out_scores;  // FP32 for partial, FP16 for partial_fp16
-  int32_t num_rows;
-  int32_t idx_heads;
-  int32_t page_size_comp;
-  int32_t max_blocks_per_seq;
-  int32_t ratio;
-  int32_t max_comp_len;
+  void* out_scores;  // FP32 for partial/owner, FP16 for partial_fp16
+  int32_t num_rows, idx_heads;
+  int32_t page_size_comp, max_blocks_per_seq;
+  int32_t ratio, max_comp_len;
+  OnecatMlaHistory history;
 } OnecatMlaIndexPartialDesc;
-
 OnecatStatus onecat_attn_mla_index_score_partial(
-    OnecatSession sess, const OnecatMlaIndexPartialDesc* desc,
-    OnecatStream stream);
+    OnecatSession sess, const OnecatMlaIndexPartialDesc* desc, OnecatStream stream);
+int32_t onecat_attn_mla_index_owner_available(void);  // 1 if built with ONECAT_TARGET_FAST, else 0.
+// Local SM70 TP4 B1 (seq 0), 8x128 heads/rank, Q aligned 8B, FP16, ratio 1/2, 16/ratio keys/page.
+// H=ratio*max_comp_len: 32768*[1..8] or 67584 for 1/5/6 rows;
+// also H=8192 for 5/6 rows at ratio 1 only. Capability, not auto-selection.
+// Disjoint 16B-aligned scratch >=65536+5*rows*max_comp_len bytes; FP32 out_scores[rows,max_comp_len].
+// Check enqueues nothing. Agree on shape, metadata and eligibility across TP before launch.
+OnecatStatus onecat_attn_mla_index_owner_check(
+    OnecatComm comm, const OnecatMlaIndexPartialDesc* score,
+    void* scratch, size_t scratch_bytes, OnecatStream stream);
+// Logical order, zero padded. Run selector next, no AllReduce.
+OnecatStatus onecat_attn_mla_index_score_owner_fp32(
+    OnecatComm comm, const OnecatMlaIndexPartialDesc* score,
+    void* scratch, size_t scratch_bytes, OnecatStream stream);
 
 typedef struct OnecatMlaTopkCausalDesc {
-  const void* scores;  // FP32 or FP16 depending on entry point
+  // FP32 or FP16. Only plain FP32 allows NULL for max_comp_len <= topk.
+  const void* scores;
   const int32_t* positions;
   int32_t* out_topk_i32;
   int32_t num_rows;
-  int32_t ratio;
-  int32_t max_comp_len;
-  int32_t max_pages_cap;
-  int32_t topk;
+  int32_t ratio, max_comp_len, max_pages_cap, topk;
 } OnecatMlaTopkCausalDesc;
-
 OnecatStatus onecat_attn_mla_index_topk_causal(
     const OnecatMlaTopkCausalDesc* desc, OnecatStream stream);
+
+// Full FP32: ratio 1 publishes blocks, 2 passes NULL. No list access for length <=16384.
+// H=67584 or H/32768 in 1..8 (1 row), 2..8 (5/6 rows). Disjoint scratch >=512 KiB, aligned 16B.
+OnecatStatus onecat_attn_mla_index_topk_parallel_fp32(
+    const OnecatMlaTopkCausalDesc* desc, int32_t* blocks,
+    void* scratch, size_t scratch_bytes, OnecatStream stream);
+// Ratio 1. Source publishes [rows,2048] IDs of 8-key blocks only for lengths >16384.
+OnecatStatus onecat_attn_mla_index_topk_candidates(
+    const OnecatMlaTopkCausalDesc* desc, int32_t* blocks, bool source, bool fp16, OnecatStream stream);
+
+// TP4 ratio 1, FP16 history. H/32768: 3..8 (5/6 rows) or 1..8 (1 row, also H=67584).
+// Agree on lists and shape. Alias only score.out_scores == select.scores; keep dense allocation.
+// First [rows,16384] aligned FP32: reduced scores by ordinal. Ordered logical IDs.
+// UNSUPPORTED only before dispatch.
+OnecatStatus onecat_attn_mla_index_verify_candidates_fp32(
+    OnecatComm comm, const OnecatMlaIndexPartialDesc* score,
+    const OnecatMlaTopkCausalDesc* select, const int32_t* blocks, OnecatStream stream);
+
+// Eager TP4 consumer: gather agreed blocks from local dense FP16, sum, select.
+// 16B-aligned scores and disjoint scratch: 2*(rows*16384 + (rows*max_comp_len)%8) bytes.
+// All ranks must agree on shape and eligibility. UNSUPPORTED: retry dense.
+OnecatStatus onecat_attn_mla_index_reduce_candidates_fp16(
+    OnecatComm comm, const OnecatMlaTopkCausalDesc* desc, const int32_t* blocks,
+    void* scratch, size_t scratch_bytes, OnecatStream stream);
 
 typedef struct OnecatMlaAttnDesc {
   const void* q_fp16;
@@ -518,34 +528,36 @@ typedef struct OnecatMlaAttnDesc {
   void* out_fp16;
   void* workspace;
   size_t workspace_bytes;
-  int32_t num_tokens;
-  int32_t num_q_heads;
+  int32_t num_tokens, num_q_heads;
   int32_t head_dim;  // <= 0 defaults to 512
-  int32_t max_blocks_per_seq;
-  int32_t block_size;
-  int32_t ratio;
-  int32_t window_size;
-  int32_t topk;
+  int32_t max_blocks_per_seq, block_size, ratio;
+  int32_t window_size, topk;
   float softmax_scale;
+  OnecatMlaHistory history;
+  OnecatMlaWindow window;
 } OnecatMlaAttnDesc;
 
-OnecatStatus onecat_attn_mla_fp16(OnecatSession sess,
-                                  const OnecatMlaAttnDesc* desc,
-                                  OnecatStream stream);
-
-OnecatStatus onecat_attn_mla_invrope_fp16(OnecatSession sess,
-                                          const OnecatMlaAttnDesc* desc,
-                                          OnecatStream stream);
-
+OnecatStatus onecat_attn_mla_fp16(
+    OnecatSession sess, const OnecatMlaAttnDesc* desc, OnecatStream stream);
+OnecatStatus onecat_attn_mla_invrope_fp16(
+    OnecatSession sess, const OnecatMlaAttnDesc* desc, OnecatStream stream);
+// B1 M=1/5/6: preload before capture. Reserve the full 16 MiB output; fill
+// its tail before hits on the same stream with unchanged selected history.
+OnecatStatus onecat_attn_mla_reuse_preload(
+    const void* out, size_t out_bytes, int32_t device, bool grouped,
+    bool* available, OnecatStream stream);
+OnecatStatus onecat_attn_mla_reuse_invrope_fp16(
+    const OnecatMlaAttnDesc* desc, size_t out_bytes, bool fill, OnecatStream stream);
+// QPN8 with FP32 scales per 32x32: FP16 [2,M,4096] -> [M,2048], M=5/6.
+OnecatStatus onecat_attn_mla_grouped_qpn8(
+    const OnecatGemmFp8Desc* desc, OnecatStream stream);
 OnecatStatus onecat_attn_mla_index_score_partial_fp16(
-    OnecatSession sess, const OnecatMlaIndexPartialDesc* desc,
-    OnecatStream stream);
-
+    OnecatSession sess, const OnecatMlaIndexPartialDesc* desc, OnecatStream stream);
 OnecatStatus onecat_attn_mla_index_topk_causal_fp16(
     const OnecatMlaTopkCausalDesc* desc, OnecatStream stream);
 
 typedef struct OnecatMlaPrepDesc {
-  void* q_inout;
+  void* q_inout;  // NULL iff num_q_heads == 0: KV-only write for head_dim=512.
   const void* kv_raw_fp16;
   const void* kv_norm_w_fp16;
   void* win_cache_fp16;
@@ -553,13 +565,11 @@ typedef struct OnecatMlaPrepDesc {
   const int32_t* block_table;
   const int32_t* token_to_seq;
   const int32_t* positions;
-  int32_t num_tokens;
-  int32_t num_q_heads;
+  int32_t num_tokens, num_q_heads;
   int32_t head_dim;  // <= 0 defaults to 512
-  int32_t max_blocks_per_seq;
-  int32_t block_size;
-  int32_t max_position;
+  int32_t max_blocks_per_seq, block_size, max_position;
   float norm_eps;
+  OnecatMlaWindow window;
 } OnecatMlaPrepDesc;
 
 OnecatStatus onecat_attn_mla_prep_fp16(const OnecatMlaPrepDesc* desc,
@@ -603,9 +613,7 @@ typedef struct OnecatSpecDraftAttnDesc {
   const float* attn_sink_fp32;
   const float* cos_sin_cache;
   void* out_fp16;
-  int32_t num_seqs;
-  int32_t block_size;
-  int32_t ring_len;
+  int32_t num_seqs, block_size, ring_len;
   int32_t num_q_heads;  // <= 0 defaults to 16
   int32_t head_dim;     // <= 0 defaults to 512
   int32_t max_position;
@@ -616,23 +624,18 @@ OnecatStatus onecat_spec_draft_attn_invrope_fp16(
     OnecatSession sess, const OnecatSpecDraftAttnDesc* desc,
     OnecatStream stream);
 
-OnecatStatus onecat_attn_c2_save_verify_fp32(const float* kv_fp32,
-                                             const float* score_fp32,
-                                             float* hist_fp32,
-                                             int32_t num_tokens,
-                                             OnecatStream stream);
+OnecatStatus onecat_attn_c2_save_verify_fp32(
+    const float* kv_fp32, const float* score_fp32, float* hist_fp32,
+    int32_t num_tokens, OnecatStream stream);
 
 OnecatStatus onecat_attn_c2_commit_accept_fp32(
     const float* hist_fp32, const int32_t* state_slots,
     const int32_t* accept_idx, float* partial_state_fp32, int32_t num_seqs,
     int32_t verify_k, OnecatStream stream);
 
-OnecatStatus onecat_kv_block_copy_fp16(void* cache_fp16,
-                                       const int32_t* src_blocks,
-                                       const int32_t* dst_blocks,
-                                       int32_t num_pairs,
-                                       int32_t elems_per_block,
-                                       OnecatStream stream);
+OnecatStatus onecat_kv_block_copy_fp16(
+    void* cache_fp16, const int32_t* src_blocks, const int32_t* dst_blocks,
+    int32_t num_pairs, int32_t elems_per_block, OnecatStream stream);
 
 // ---- Relative-Bias Paged Attention, Log-Scaling Tau & Per-Head L2-Clip ----
 OnecatStatus onecat_attn_log_scaling_tau(const int32_t* positions,

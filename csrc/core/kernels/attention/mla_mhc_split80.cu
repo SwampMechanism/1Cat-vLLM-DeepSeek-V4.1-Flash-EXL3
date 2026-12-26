@@ -5,72 +5,12 @@
 
 #include "comm/nvlink_comm_common.cuh"
 #include "mla_common.cuh"
+#include "mla_mhc_sinkhorn.cuh"
 #include "mla_mhc_ll_fused.cuh"
 
 namespace {
 
-__global__ __launch_bounds__(256, 4) void v41_mhc_proj_norm_split80_k20480_kernel(
-    const float* __restrict__ hidden_fp32, const __half* __restrict__ fn_fp16,
-    float* __restrict__ partials_fp32, int32_t num_tokens) {
-  __shared__ float4 s_x[8][64];
-
-  const int32_t split = static_cast<int32_t>(blockIdx.x);
-  const int32_t tok_base = static_cast<int32_t>(blockIdx.y) * 8;
-  const int32_t bm = min(8, num_tokens - tok_base);
-  if (bm <= 0) return;
-
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t warp = tid >> 5;
-  const int32_t lane = tid & 31;
-
-  if (warp < bm) {
-    const int32_t tok = tok_base + warp;
-    const float4* x4 =
-        reinterpret_cast<const float4*>(hidden_fp32 + static_cast<int64_t>(tok) * 20480) +
-        split * 64;
-    const float4 xv0 = __ldg(x4 + lane);
-    const float4 xv1 = __ldg(x4 + lane + 32);
-    s_x[warp][lane] = xv0;
-    s_x[warp][lane + 32] = xv1;
-    float sq = fmaf(xv0.x, xv0.x, fmaf(xv0.y, xv0.y, fmaf(xv0.z, xv0.z, xv0.w * xv0.w)));
-    sq = fmaf(xv1.x, xv1.x, fmaf(xv1.y, xv1.y, fmaf(xv1.z, xv1.z, fmaf(xv1.w, xv1.w, sq))));
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
-    }
-    if (lane == 0) {
-      partials_fp32[(static_cast<int64_t>(tok) * 25 + 24) * 80 + split] = sq;
-    }
-  }
-  __syncthreads();
-
-#pragma unroll
-  for (int r = 0; r < 3; ++r) {
-    const int32_t c = warp * 3 + r;
-    const uint2* w4 =
-        reinterpret_cast<const uint2*>(fn_fp16 + static_cast<int64_t>(c) * 20480) +
-        split * 64;
-    const uint2 wu0 = __ldg(w4 + lane);
-    const uint2 wu1 = __ldg(w4 + lane + 32);
-    const float2 wa0 = __half22float2(*reinterpret_cast<const half2*>(&wu0.x));
-    const float2 wb0 = __half22float2(*reinterpret_cast<const half2*>(&wu0.y));
-    const float2 wa1 = __half22float2(*reinterpret_cast<const half2*>(&wu1.x));
-    const float2 wb1 = __half22float2(*reinterpret_cast<const half2*>(&wu1.y));
-    for (int m = 0; m < bm; ++m) {
-      const float4 xv0 = s_x[m][lane];
-      const float4 xv1 = s_x[m][lane + 32];
-      float d = fmaf(xv0.x, wa0.x, fmaf(xv0.y, wa0.y, fmaf(xv0.z, wb0.x, xv0.w * wb0.y)));
-      d = fmaf(xv1.x, wa1.x, fmaf(xv1.y, wa1.y, fmaf(xv1.z, wb1.x, fmaf(xv1.w, wb1.y, d))));
-#pragma unroll
-      for (int mask = 16; mask > 0; mask >>= 1) {
-        d += __shfl_xor_sync(0xFFFFFFFFu, d, mask);
-      }
-      if (lane == 0) {
-        partials_fp32[(static_cast<int64_t>(tok_base + m) * 25 + c) * 80 + split] = d;
-      }
-    }
-  }
-}
+#include "mla_mhc_split80_proj.cuh"
 
 __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_kernel(
     const float* __restrict__ partials_fp32, const float* __restrict__ scale_fp32,
@@ -113,32 +53,7 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_kernel(
     v = (s_m[8 + lane] * inv_rms) * __ldg(scale_fp32 + 2) +
         __ldg(base_fp32 + 8 + lane);
   }
-  float rmax = v;
-  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
-  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-  v = (lane < 16) ? expf(v - rmax) : 0.0f;
-
-  float rsum = v;
-  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-  v = (lane < 16) ? (__fdividef(v, rsum) + hc_eps) : 0.0f;
-
-  float csum = v;
-  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
-  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
-  v = (lane < 16) ? __fdividef(v, csum + hc_eps) : 0.0f;
-
-  for (int32_t it = 1; it < sinkhorn_iters; ++it) {
-    float rs = v;
-    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
-    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
-    v = (lane < 16) ? __fdividef(v, rs + hc_eps) : 0.0f;
-
-    float cs = v;
-    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
-    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
-    v = (lane < 16) ? __fdividef(v, cs + hc_eps) : 0.0f;
-  }
+  v = onecat::mla_detail::mhc_balance(v, lane, hc_eps, sinkhorn_iters);
   if (lane < 16) {
     out_comb_fp32[static_cast<int64_t>(tok) * 16 + lane] = v;
   }
@@ -382,32 +297,7 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_kernel
     v = (s_m[8 + lane] * inv_rms) * __ldg(scale_fp32 + 2) +
         __ldg(base_fp32 + 8 + lane);
   }
-  float rmax = v;
-  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
-  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-  v = (lane < 16) ? expf(v - rmax) : 0.0f;
-
-  float rsum = v;
-  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-  v = (lane < 16) ? (__fdividef(v, rsum) + hc_eps) : 0.0f;
-
-  float csum = v;
-  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
-  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
-  v = (lane < 16) ? __fdividef(v, csum + hc_eps) : 0.0f;
-
-  for (int32_t it = 1; it < sinkhorn_iters; ++it) {
-    float rs = v;
-    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
-    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
-    v = (lane < 16) ? __fdividef(v, rs + hc_eps) : 0.0f;
-
-    float cs = v;
-    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
-    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
-    v = (lane < 16) ? __fdividef(v, cs + hc_eps) : 0.0f;
-  }
+  v = onecat::mla_detail::mhc_balance(v, lane, hc_eps, sinkhorn_iters);
   if (lane < 16) {
     out_comb_fp32[static_cast<int64_t>(tok) * 16 + lane] = v;
   }
@@ -694,32 +584,7 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce5_kernel(
     v = (s_m[warp][8 + lane] * inv_rms_scaled) * __ldg(scale_fp32 + 2) +
         __ldg(base_fp32 + 8 + lane);
   }
-  float rmax = v;
-  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
-  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-  v = (lane < 16) ? expf(v - rmax) : 0.0f;
-
-  float rsum = v;
-  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-  v = (lane < 16) ? (__fdividef(v, rsum) + hc_eps) : 0.0f;
-
-  float csum = v;
-  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
-  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
-  v = (lane < 16) ? __fdividef(v, csum + hc_eps) : 0.0f;
-
-  for (int32_t it = 1; it < sinkhorn_iters; ++it) {
-    float rs = v;
-    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
-    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
-    v = (lane < 16) ? __fdividef(v, rs + hc_eps) : 0.0f;
-
-    float cs = v;
-    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
-    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
-    v = (lane < 16) ? __fdividef(v, cs + hc_eps) : 0.0f;
-  }
+  v = onecat::mla_detail::mhc_balance(v, lane, hc_eps, sinkhorn_iters);
   if (lane < 16) {
     out_comb_fp32[static_cast<int64_t>(tok) * 16 + lane] = v;
   }
@@ -1132,6 +997,83 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_transition_h5120_kernel(
   }
 }
 
+#ifdef ONECAT_MHC_WAVE26
+// Keep the qualified device code byte-for-byte separate from admission.
+#include "mla_mhc_wave26.cuh"
+#endif
+
+// Decide before either producer writes hidden or advances the LL ring. Only
+// the 26-row finalizer is interchangeable; the 25-row mixes path is separate.
+OnecatStatus prepare_reduce80_scale(const OnecatHcTransitionDesc& d, OnecatStream stream,
+                                    bool& wave26, int comm_device = -1) {
+  wave26 = false;
+#ifdef ONECAT_MHC_WAVE26
+  if ((d.num_tokens != 5 && d.num_tokens != 6) || d.hidden_size != 5120 ||
+      d.sinkhorn_iters != 20 || d.norm_eps != 1.e-20f || d.hc_eps != 1.e-6f ||
+      !stream || !stream->stream || stream->device_id < 0 ||
+      (comm_device >= 0 && comm_device != stream->device_id) ||
+      d.ws_mixes_fp32 == d.collapse_inv_rms_fp32) return ONECAT_OK;
+
+  // Both schedules use float4 for cbuf, uint2 for norm/output, and scalar
+  // floats for partials (offset by max_step_tokens), scale, base and mixes.
+  // The old vector kernel is not a safe fallback for malformed addresses.
+  const auto aligned = [](const void* p, uintptr_t n) {
+    return p && (reinterpret_cast<uintptr_t>(p) & (n - 1)) == 0;
+  };
+  if (!aligned(d.hidden_inout_fp32, 16) || !aligned(d.collapse_cbuf_fp32, 16) ||
+      !aligned(d.prev_block_out, d.prev_block_out_fp32 ? 16 : 8) ||
+      !aligned(d.next_fn_weight_fp16, 8) || !aligned(d.collapse_norm_w_fp16, 8) ||
+      !aligned(d.collapse_out_fp16, 8) || !aligned(d.ws_mixes_fp32, 4) ||
+      !aligned(d.prev_post_fp32, 4) || !aligned(d.prev_comb_fp32, 4) ||
+      !aligned(d.collapse_pre_fp32, 4) || !aligned(d.next_scale_fp32, 4) ||
+      !aligned(d.next_base_fp32, 4) || !aligned(d.out_pre_fp32, 4) ||
+      !aligned(d.out_post_fp32, 4) || !aligned(d.out_comb_fp32, 4)) {
+    onecat::detail::set_last_error("mHC split80: misaligned projection or reduction buffer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+
+  using State = OnecatStreamImpl::Wave26;
+  auto state = stream->mhc_wave26.load(std::memory_order_acquire);
+  if (state == State::untested) {
+    // A cold capture keeps the original kernel. Normal eager warmup loads
+    // the exact AOT handle on the stream's device before graph recording.
+    cudaStreamCaptureStatus status{};
+    ONECAT_CUDA_CHECK(cudaStreamIsCapturing(stream->stream, &status));
+    if (status != cudaStreamCaptureStatusNone) return ONECAT_OK;
+    cudaDeviceProp prop{};
+    ONECAT_CUDA_CHECK(cudaGetDeviceProperties(&prop, stream->device_id));
+    state = State::fallback;
+    if (prop.major == 7 && prop.minor == 0 && prop.maxThreadsPerBlock >= kWaveThreads) {
+      cudaFuncAttributes a{};
+      ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&a, mhc30_wave26_kernel));
+      if (a.binaryVersion == 70 && a.maxThreadsPerBlock >= kWaveThreads &&
+          a.numRegs <= 128 && a.localSizeBytes == 0) state = State::ready;
+    }
+    stream->mhc_wave26.store(state, std::memory_order_release);
+  }
+  wave26 = state == State::ready;
+#endif
+  return ONECAT_OK;
+}
+
+void launch_reduce80_scale(const OnecatHcTransitionDesc& d, bool wave26, cudaStream_t cu) {
+  const auto* w = static_cast<const __half*>(d.collapse_norm_w_fp16);
+  auto* out = static_cast<__half*>(d.collapse_out_fp16);
+#ifdef ONECAT_MHC_WAVE26
+  if (wave26) {
+    mhc30_wave26_kernel<<<d.num_tokens, kWaveThreads, 0, cu>>>(
+        d.ws_mixes_fp32, d.collapse_cbuf_fp32, w, out, d.next_scale_fp32, d.next_base_fp32,
+        d.out_pre_fp32, d.out_post_fp32, d.out_comb_fp32, d.num_tokens, d.norm_eps,
+        d.hc_eps, d.sinkhorn_iters);
+    return;
+  }
+#endif
+  v41_mhc_sinkhorn_reduce80_scale_kernel<<<dim3(d.num_tokens, 4u), 256, 0, cu>>>(
+      d.ws_mixes_fp32, d.collapse_cbuf_fp32, w, out, d.next_scale_fp32, d.next_base_fp32,
+      d.out_pre_fp32, d.out_post_fp32, d.out_comb_fp32, d.num_tokens, d.norm_eps,
+      d.hc_eps, d.sinkhorn_iters);
+}
+
 }  // namespace
 
 namespace onecat::mla_detail {
@@ -1175,39 +1117,26 @@ OnecatStatus launch_v41_mhc_transition_sh5(
 }
 
 OnecatStatus launch_v41_mhc_transition_proj80(
-    const void* prev_block_out, float* hidden_inout_fp32,
-    const float* prev_post_fp32, const float* prev_comb_fp32,
-    const float* collapse_pre_fp32, const void* collapse_norm_w_fp16,
-    void* collapse_out_fp16, float* collapse_cbuf_fp32,
-    const void* next_fn_weight_fp16, const float* next_scale_fp32,
-    const float* next_base_fp32, float* out_pre_fp32, float* out_post_fp32,
-    float* out_comb_fp32, float* ws_mixes_fp32, int32_t num_tokens,
-    bool prev_block_out_fp32, float norm_eps, float hc_eps,
-    int32_t sinkhorn_iters, cudaStream_t cu_stream) {
-  const dim3 g(80u, static_cast<unsigned>((num_tokens + 7) / 8));
-  if (prev_block_out_fp32) {
+    const OnecatHcTransitionDesc& d, OnecatStream stream) {
+  bool wave26;
+  OnecatStatus st = prepare_reduce80_scale(d, stream, wave26);
+  if (st != ONECAT_OK) return st;
+  const auto cu_stream = onecat::detail::unwrap_stream(stream);
+  const dim3 g(80u, static_cast<unsigned>((d.num_tokens + 7) / 8));
+  const auto* fn = static_cast<const __half*>(d.next_fn_weight_fp16);
+  if (d.prev_block_out_fp32) {
     v41_mhc_expand_collapse_proj80_h5120_kernel<true><<<g, 256, 0, cu_stream>>>(
-        prev_block_out, hidden_inout_fp32, prev_post_fp32, prev_comb_fp32,
-        collapse_pre_fp32, collapse_cbuf_fp32,
-        static_cast<const __half*>(next_fn_weight_fp16), ws_mixes_fp32,
-        num_tokens);
+        d.prev_block_out, d.hidden_inout_fp32, d.prev_post_fp32, d.prev_comb_fp32,
+        d.collapse_pre_fp32, d.collapse_cbuf_fp32, fn, d.ws_mixes_fp32, d.num_tokens);
   } else {
     v41_mhc_expand_collapse_proj80_h5120_kernel<false><<<g, 256, 0, cu_stream>>>(
-        prev_block_out, hidden_inout_fp32, prev_post_fp32, prev_comb_fp32,
-        collapse_pre_fp32, collapse_cbuf_fp32,
-        static_cast<const __half*>(next_fn_weight_fp16), ws_mixes_fp32,
-        num_tokens);
+        d.prev_block_out, d.hidden_inout_fp32, d.prev_post_fp32, d.prev_comb_fp32,
+        d.collapse_pre_fp32, d.collapse_cbuf_fp32, fn, d.ws_mixes_fp32, d.num_tokens);
   }
-  OnecatStatus st = onecat::detail::check_cuda(
+  st = onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_hc_transition_fp32(fused_proj80)");
   if (st != ONECAT_OK) return st;
-  v41_mhc_sinkhorn_reduce80_scale_kernel<<<
-      dim3(static_cast<unsigned>(num_tokens), 4u), 256, 0, cu_stream>>>(
-      ws_mixes_fp32, collapse_cbuf_fp32,
-      static_cast<const __half*>(collapse_norm_w_fp16),
-      static_cast<__half*>(collapse_out_fp16), next_scale_fp32, next_base_fp32,
-      out_pre_fp32, out_post_fp32, out_comb_fp32, num_tokens, norm_eps, hc_eps,
-      sinkhorn_iters);
+  launch_reduce80_scale(d, wave26, cu_stream);
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_hc_transition_fp32(reduce80_scale)");
 }
@@ -1344,6 +1273,12 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_comm_ll_ar_mhc_transition_fp32");
   }
+  bool wave26 = false;
+  OnecatStatus st = ONECAT_OK;
+  if (!final_only) {
+    st = prepare_reduce80_scale(*desc, stream, wave26, comm->device_id);
+    if (st != ONECAT_OK) return st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const onecat::comm::P2PDevTable* tbl =
       comm->p2p_group->dev_tables[comm->rank];
@@ -1353,7 +1288,17 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
     return onecat::mla_detail::launch_v41_ll_ar_mhc_expand_only<false>(
         tbl, self, W, desc, nullptr, nullptr, cu_stream);
   }
-  if (fused_ok) {
+  // The upstream small-M fusion changes both the reduction tree and the
+  // layout of the 26x80 partials. Do not shadow the Atlas finalizer after
+  // voting for that layout. Cold graph capture uses the same producer.
+  const bool atlas_pair = !final_only && W == 4 && (num_tokens == 5 || num_tokens == 6)
+#ifdef ONECAT_MHC_WAVE26
+                          && desc->sinkhorn_iters == 20 && desc->norm_eps == 1.e-20f
+                          && desc->hc_eps == 1.e-6f;
+#else
+                          && false;
+#endif
+  if (fused_ok && !atlas_pair) {
     return onecat::mla_detail::launch_v41_ll_ar_mhc_fused<false>(
         tbl, self, W, desc, nullptr, nullptr, cu_stream);
   }
@@ -1418,17 +1363,10 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
               desc->ws_mixes_fp32, num_tokens);
     }
   }
-  OnecatStatus st = onecat::detail::check_cuda(
+  st = onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_comm_ll_ar_mhc_transition_fp32(ll_ar_proj80)");
   if (st != ONECAT_OK) return st;
-  v41_mhc_sinkhorn_reduce80_scale_kernel<<<
-      dim3(static_cast<unsigned>(num_tokens), 4u), 256, 0, cu_stream>>>(
-      desc->ws_mixes_fp32, desc->collapse_cbuf_fp32,
-      static_cast<const __half*>(desc->collapse_norm_w_fp16),
-      static_cast<__half*>(desc->collapse_out_fp16), desc->next_scale_fp32,
-      desc->next_base_fp32, desc->out_pre_fp32, desc->out_post_fp32,
-      desc->out_comb_fp32, num_tokens, desc->norm_eps, desc->hc_eps,
-      desc->sinkhorn_iters);
+  launch_reduce80_scale(*desc, wave26, cu_stream);
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_comm_ll_ar_mhc_transition_fp32(reduce80)");
 }

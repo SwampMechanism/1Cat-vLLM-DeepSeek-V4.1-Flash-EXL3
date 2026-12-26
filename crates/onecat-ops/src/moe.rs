@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Safe wrappers for MoE routers, fused/skinny FP8 MoE, and MXFP4 QPN MoE ops.
+// 1Cat-vLLM 2.0.0 — Safe wrappers for MoE routers and routed expert kernels.
 
 use anyhow::Result;
 use onecat_sys::ffi::{
@@ -9,14 +9,14 @@ use onecat_sys::ffi::{
     OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc,
     OnecatStream,
 };
-use onecat_sys::{Comm, Session, check, ffi};
+use onecat_sys::{Comm, Event, Session, Stream, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeMxfp4LatentDesc,
-    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
-    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
+    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeExl3ForwardDesc,
+    OnecatMoeMxfp4LatentDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
+    OnecatMoeNvfp4SoftcapDesc, OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
 };
 
 // ============================================================================
@@ -313,6 +313,44 @@ pub fn moe_mxfp4_qpn_forward_overlap_fp32(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_mxfp4_qpn_forward_overlap_fp32(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Issue router and experts together. `false` means nothing was enqueued.
+/// Record `shared_done` after the shared projection. Keep the tail and all three
+/// events alive through graph destruction.
+#[inline]
+pub fn try_moe_exl3_route_fp32(
+    router: &OnecatMoeRouterSqrtSpDesc,
+    desc: &OnecatMoeExl3ForwardDesc,
+    stream: OnecatStream,
+    tail: &Stream,
+    fork: &Event,
+    done: &Event,
+    shared_done: &Event,
+) -> Result<bool> {
+    // Native edge validation reads this handle. A mismatch must not fall back
+    // to the standalone launch with the same invalid descriptor.
+    anyhow::ensure!(
+        !desc.shared_done_event.is_null() && desc.shared_done_event == shared_done.raw(),
+        "EXL3 route requires the borrowed shared completion event"
+    );
+    // The native entry may decline only before submitting the router. A failed
+    // fork, projection or join must abort the call, never trigger a second launch.
+    let status = unsafe {
+        ffi::onecat_moe_exl3_route_fp32(router, desc, stream, tail.raw(), fork.raw(), done.raw())
+    };
+    if status == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
+}
+
+/// The kernel joins the optional shared stream before reducing into `output_fp32`.
+#[inline]
+pub fn moe_exl3_forward_fp32(desc: &OnecatMoeExl3ForwardDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_forward_fp32(desc, stream) })?;
     Ok(())
 }
 

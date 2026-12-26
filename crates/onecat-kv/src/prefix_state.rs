@@ -16,6 +16,11 @@ pub use crate::prefix_policy::{
 };
 use crate::prefix_policy::{boundary_len, prefill_cost_units};
 
+#[path = "agent_window.rs"]
+mod agent_window;
+#[path = "prefix_state_lookup.rs"]
+mod prefix_state_lookup;
+
 /// Maximum active endpoint checkpoints soft-protected per explicit `session_id` before older
 /// turns in the same session are demoted to `CheckpointTier::Superseded`.
 const SESSION_SOFT_PROTECT_TURNS: usize = 2;
@@ -26,7 +31,9 @@ const SESSION_SOFT_PROTECT_TURNS: usize = 2;
 /// prefix hits restore BOTH paged KV blocks and recurrent/SWA state bit-for-bit.
 pub struct HybridPrefixCache {
     free_gdn_slots: VecDeque<i32>,
+    gdn_slot_start: i32,
     gdn_slot_capacity: usize,
+    agent_windows: bool,
     periodic_reserve: usize,
     default_periodic_reserve: usize,
     max_entries: usize,
@@ -64,6 +71,14 @@ impl HybridPrefixCache {
         max_entries: usize,
         max_boundary_bytes: usize,
     ) -> Self {
+        // An invalid bank must not wrap active or negative IDs into the free list.
+        let gdn_checkpoint_slots = if gdn_slot_start >= 0
+            && gdn_checkpoint_slots <= (i32::MAX - gdn_slot_start) as usize + 1
+        {
+            gdn_checkpoint_slots
+        } else {
+            0
+        };
         let free_gdn_slots = (0..gdn_checkpoint_slots)
             .map(|o| gdn_slot_start + o as i32)
             .collect();
@@ -78,7 +93,9 @@ impl HybridPrefixCache {
         };
         Self {
             free_gdn_slots,
+            gdn_slot_start,
             gdn_slot_capacity: gdn_checkpoint_slots,
+            agent_windows: false,
             periodic_reserve,
             default_periodic_reserve: periodic_reserve,
             max_entries,
@@ -129,7 +146,7 @@ impl HybridPrefixCache {
     /// Sub-eight and C+1 pools keep their full endpoint capacity.
     pub fn with_endpoint_capacity(mut self, concurrency: usize) -> Self {
         let cap = self.gdn_slot_capacity;
-        if cap < 64 && cap / 2 >= concurrency.max(1) {
+        if !self.agent_windows && cap < 64 && cap / 2 >= concurrency.max(1) {
             self.default_periodic_reserve = cap / 8;
             if self.checkpoint_level != HybridCheckpointLevel::Minimal {
                 self.periodic_reserve = self.default_periodic_reserve;
@@ -152,7 +169,8 @@ impl HybridPrefixCache {
     }
 
     /// Drains state checkpoints evicted by slot/memory pressure since the previous drain so
-    /// `PagedKvPool` can immediately execute FlashStates Unit Eviction on their exclusive KV tail.
+    /// `PagedKvPool` can detach their anchors before the next allocation. Only FlashStates
+    /// reclaims the exclusive KV tail at detach time.
     pub fn drain_detached_evictions(&mut self) -> Vec<DetachedStateEviction> {
         std::mem::take(&mut self.detached_evictions)
     }
@@ -172,7 +190,7 @@ impl HybridPrefixCache {
     /// Neutral state-slot recycler alias.
     #[inline]
     pub fn recycle_state_slot(&mut self, slot: i32) {
-        self.push_free_gdn_slot(slot);
+        self.recycle_gdn_slot(slot);
     }
 
     /// Returns a structured snapshot of state-checkpoint tier occupancy and active policies.
@@ -321,7 +339,8 @@ impl HybridPrefixCache {
         self.alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
     }
 
-    /// Allocates a free GDN checkpoint slot with SGLang FlashStates tier + `state_cost` eviction:
+    /// PP windows use bounded rebuild-weighted recency. All other banks use
+    /// SGLang FlashStates tier + `state_cost` eviction:
     /// 1. Free slot;
     /// 2. Lowest-cost unpinned `Superseded` linear-parent turn (always reclaimed first);
     /// 3. For `Endpoint`: lowest-cost unpinned `Periodic` above `periodic_reserve`, then lowest-cost
@@ -332,6 +351,9 @@ impl HybridPrefixCache {
     pub fn alloc_checkpoint_slot_with_tier(&mut self, tier: CheckpointTier) -> Option<i32> {
         if let Some(slot) = self.free_gdn_slots.pop_front() {
             return Some(slot);
+        }
+        if self.agent_windows {
+            return self.reclaim_agent_slot(tier);
         }
         if self
             .evict_one_by_cost(|_, e| {
@@ -369,46 +391,51 @@ impl HybridPrefixCache {
                 self.free_gdn_slots.pop_front()
             }
             CheckpointTier::Periodic => {
-                if (cur_periodic >= self.periodic_reserve || self.periodic_reserve == 0)
+                // Below the floor only, try a non-fork endpoint first. The
+                // periodic fallback is identical on either side of the floor.
+                if cur_periodic < self.periodic_reserve
                     && self
-                        .evict_one_by_cost(|_, e| {
-                            e.tier == CheckpointTier::Periodic
-                                && matches!(e.state, HybridStateKind::GdnSlot(_))
-                        })
-                        .is_some()
-                {
-                    return self.free_gdn_slots.pop_front();
-                }
-                if self.periodic_reserve > 0 && cur_periodic < self.periodic_reserve {
-                    if self
                         .evict_one_by_cost(|_, e| {
                             e.tier == CheckpointTier::Endpoint
                                 && !e.is_fork
                                 && matches!(e.state, HybridStateKind::GdnSlot(_))
                         })
                         .is_some()
-                    {
-                        return self.free_gdn_slots.pop_front();
-                    }
-                    if self
-                        .evict_one_by_cost(|_, e| {
-                            e.tier == CheckpointTier::Periodic
-                                && matches!(e.state, HybridStateKind::GdnSlot(_))
-                        })
-                        .is_some()
-                    {
-                        return self.free_gdn_slots.pop_front();
-                    }
+                {
+                    return self.free_gdn_slots.pop_front();
                 }
-                None
+                self.evict_one_by_cost(|_, e| {
+                    e.tier == CheckpointTier::Periodic
+                        && matches!(e.state, HybridStateKind::GdnSlot(_))
+                })?;
+                self.free_gdn_slots.pop_front()
             }
             CheckpointTier::Superseded => None,
         }
     }
 
-    /// Returns an unused GDN checkpoint slot back to the checkpoint free-list.
+    /// A private checkpoint destination is in this bank, neither free nor published.
+    pub fn is_gdn_slot_reserved(&self, slot: i32) -> bool {
+        self.gdn_slot_start >= 0
+            && slot >= self.gdn_slot_start
+            && ((slot - self.gdn_slot_start) as usize) < self.gdn_slot_capacity
+            && !self.free_gdn_slots.contains(&slot)
+            && !self
+                .entries
+                .values()
+                .any(|e| e.state == HybridStateKind::GdnSlot(slot))
+    }
+
+    /// Returns an unused reservation, never a published snapshot. A late abort
+    /// must not put a restore source back on the free list.
     pub fn recycle_gdn_slot(&mut self, slot: i32) {
-        self.push_free_gdn_slot(slot);
+        if !self
+            .entries
+            .values()
+            .any(|e| e.state == HybridStateKind::GdnSlot(slot))
+        {
+            self.push_free_gdn_slot(slot);
+        }
     }
 
     /// Pins a cached checkpoint so LRU eviction will not reclaim it while in flight.
@@ -497,9 +524,14 @@ impl HybridPrefixCache {
         if parent_hash == child_hash {
             return;
         }
-        let t = self.next_tick();
+        // Parent bookkeeping is not a PP window access. Keep upstream session
+        // metadata without adding a clock tick or changing an interior's tier.
+        let t = (!self.agent_windows).then(|| self.next_tick());
         let clock = self.aging_clock;
         if let Some(parent) = self.entries.get_mut(&parent_hash) {
+            if self.agent_windows && parent.tier == CheckpointTier::Periodic {
+                return;
+            }
             match parent.last_child_hash {
                 None => {
                     parent.last_child_hash = Some(child_hash);
@@ -512,7 +544,7 @@ impl HybridPrefixCache {
                     } else if parent.readers() > 0 {
                         parent.is_fork = true;
                         parent.tier = CheckpointTier::Endpoint;
-                        parent.lru_tick = t;
+                        parent.lru_tick = t.unwrap_or(parent.lru_tick);
                         parent.hit_count = parent.hit_count.saturating_add(1);
                         parent.cost_priority = clock
                             + prefill_cost_units(parent.rebuild_tokens, true, parent.hit_count);
@@ -522,7 +554,7 @@ impl HybridPrefixCache {
                     parent.is_fork = true;
                     parent.turn_end = false;
                     parent.tier = CheckpointTier::Endpoint;
-                    parent.lru_tick = t;
+                    parent.lru_tick = t.unwrap_or(parent.lru_tick);
                     parent.hit_count = parent.hit_count.saturating_add(1);
                     parent.cost_priority =
                         clock + prefill_cost_units(parent.rebuild_tokens, true, parent.hit_count);
@@ -567,10 +599,16 @@ impl HybridPrefixCache {
         matched_blocks: usize,
         block_size: usize,
     ) {
-        if self.entries.is_empty() || block_size == 0 || matched_blocks <= 1 {
+        if block_size == 0 || matched_blocks <= 1 {
             return;
         }
         let limit = matched_blocks.min(resident.len()).saturating_sub(1);
+        if self.agent_windows {
+            return self.touch_agent_ancestors(&resident[..limit], block_size);
+        }
+        if self.entries.is_empty() {
+            return;
+        }
         let t = self.next_tick();
         let clock = self.aging_clock;
         for (&hash, entry) in &mut self.entries {
@@ -590,110 +628,6 @@ impl HybridPrefixCache {
                     + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count);
             }
         }
-    }
-
-    /// Finds the longest prefix in `block_hashes` (contiguous resident KV hashes, e.g. from
-    /// [`PagedKvPool::peek_prefix_hashes`]) that has a matching hybrid state checkpoint.
-    pub fn lookup_longest_prefix(
-        &self,
-        block_hashes: &[u64],
-    ) -> Option<(usize, &HybridPrefixEntry)> {
-        for matched_blocks in (1..=block_hashes.len()).rev() {
-            if let Some(entry) = self.entries.get(&block_hashes[matched_blocks - 1]) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                self.matched_tokens
-                    .fetch_add(entry.token_count as u64, Ordering::Relaxed);
-                return Some((matched_blocks, entry));
-            }
-        }
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        None
-    }
-
-    /// Finds the longest contiguous prefix whose KV blocks are ALL resident in `kv_pool`
-    /// AND whose terminal block has a matching hybrid state checkpoint.
-    pub fn lookup_longest_prefix_with_pool(
-        &self,
-        kv_pool: &PagedKvPool,
-        block_hashes: &[u64],
-    ) -> Option<(usize, &HybridPrefixEntry)> {
-        let resident_len = block_hashes
-            .iter()
-            .take_while(|&&h| kv_pool.contains_prefix_hash(h))
-            .count();
-        self.lookup_longest_prefix(&block_hashes[..resident_len])
-    }
-
-    /// Mutable variant of [`Self::lookup_longest_prefix_with_pool`] that also refreshes
-    /// `lru_tick`, `hit_count`, and FlashStates `cost_priority`. Uses O(`entries.len()`) direct
-    /// probing when `resident_len` exceeds `2 * entries.len()` (sub-2 us even at 1M context).
-    pub fn lookup_longest_prefix_mut(
-        &mut self,
-        kv_pool: &PagedKvPool,
-        block_hashes: &[u64],
-    ) -> Option<(usize, &HybridPrefixEntry)> {
-        let resident_len = block_hashes
-            .iter()
-            .take_while(|&&h| kv_pool.contains_prefix_hash(h))
-            .count();
-        let bs = kv_pool.block_size();
-        let found = if bs > 0 && resident_len > self.entries.len().saturating_mul(2) {
-            let mut best: Option<(usize, u64)> = None;
-            let mut all_aligned = true;
-            for (&h, e) in &self.entries {
-                if e.token_count == 0 || !e.token_count.is_multiple_of(bs) {
-                    all_aligned = false;
-                    break;
-                }
-                let m = e.token_count / bs;
-                if m >= 1
-                    && m <= resident_len
-                    && block_hashes[m - 1] == h
-                    && best.is_none_or(|(bm, _)| m > bm)
-                {
-                    best = Some((m, h));
-                }
-            }
-            if all_aligned {
-                best
-            } else {
-                (1..=resident_len).rev().find_map(|m| {
-                    self.entries
-                        .contains_key(&block_hashes[m - 1])
-                        .then_some((m, block_hashes[m - 1]))
-                })
-            }
-        } else {
-            (1..=resident_len).rev().find_map(|m| {
-                self.entries
-                    .contains_key(&block_hashes[m - 1])
-                    .then_some((m, block_hashes[m - 1]))
-            })
-        };
-        let Some((matched_blocks, h)) = found else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        let t = self.next_tick();
-        let clock = self.aging_clock;
-        let tok_count = {
-            let e = self.entries.get_mut(&h)?;
-            e.lru_tick = t;
-            e.hit_count = e.hit_count.saturating_add(1);
-            // Concurrent hit while another request restores it proves a shared branch point!
-            if e.readers() > 0 {
-                e.is_fork = true;
-                e.tier = CheckpointTier::Endpoint;
-            } else if e.tier == CheckpointTier::Superseded {
-                // Retried historical turn: restore active Endpoint status so retries stay warm.
-                e.tier = CheckpointTier::Endpoint;
-            }
-            e.cost_priority = clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count);
-            e.token_count as u64
-        };
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        self.matched_tokens.fetch_add(tok_count, Ordering::Relaxed);
-        Some((matched_blocks, self.entries.get(&h)?))
     }
 
     /// Inserts or replaces a hybrid checkpoint anchored at `block_hash` with `Endpoint` tier.
@@ -729,10 +663,23 @@ impl HybridPrefixCache {
         is_fork: bool,
         rebuild_tokens: usize,
     ) -> Vec<HybridStateKind> {
-        if let HybridStateKind::GdnSlot(slot) = state
-            && let Some(pos) = self.free_gdn_slots.iter().position(|&s| s == slot)
+        if self.agent_windows
+            && !matches!(state, HybridStateKind::GdnSlot(s) if (s as usize) < self.gdn_slot_capacity)
         {
-            self.free_gdn_slots.remove(pos);
+            return Vec::new();
+        }
+        if let HybridStateKind::GdnSlot(slot) = state {
+            // A late publication cannot alias another hash's restore source.
+            if self
+                .entries
+                .iter()
+                .any(|(&h, e)| h != block_hash && e.state == state)
+            {
+                return Vec::new();
+            }
+            if let Some(pos) = self.free_gdn_slots.iter().position(|&s| s == slot) {
+                self.free_gdn_slots.remove(pos);
+            }
         }
         let new_bytes = boundary_len(&state);
         if self.max_entries == 0
@@ -752,30 +699,25 @@ impl HybridPrefixCache {
             if pinned {
                 let t = self.next_tick();
                 let clock = self.aging_clock;
-                let same = if let Some(e) = self.entries.get_mut(&block_hash) {
-                    e.token_count = token_count;
+                // A duplicate may refresh or promote the hash, never replace a
+                // pinned payload or import costs from a different boundary.
+                if let Some(e) = self.entries.get_mut(&block_hash) {
                     e.lru_tick = t;
-                    if is_fork {
-                        e.is_fork = true;
+                    if e.token_count == token_count {
+                        e.is_fork |= is_fork;
+                        e.rebuild_tokens = e.rebuild_tokens.max(effective_rebuild);
                     }
                     if tier == CheckpointTier::Endpoint || e.is_fork {
                         e.tier = CheckpointTier::Endpoint;
                     }
-                    e.rebuild_tokens = e.rebuild_tokens.max(effective_rebuild);
                     e.cost_priority = if e.tier == CheckpointTier::Superseded {
                         clock
                     } else {
                         clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count)
                     };
-                    matches!(
-                        (&e.state, &state),
-                        (HybridStateKind::GdnSlot(a), HybridStateKind::GdnSlot(b)) if a == b
-                    )
-                } else {
-                    false
-                };
-                if !same {
-                    self.recycle_if_gdn(&state);
+                }
+                if let HybridStateKind::GdnSlot(slot) = state {
+                    self.recycle_gdn_slot(slot);
                 }
                 return evicted;
             }
@@ -834,6 +776,11 @@ impl HybridPrefixCache {
         }
 
         while self.entries.len() >= self.max_entries {
+            // Every PP slot already has an owner. Never evict on publication:
+            // only a prior successful reservation can authorize the copy.
+            if self.agent_windows {
+                return evicted;
+            }
             let cur_periodic = self.periodic_count();
             let victim = self
                 .evict_one_by_cost(|_, e| e.tier == CheckpointTier::Superseded)
@@ -905,8 +852,13 @@ impl HybridPrefixCache {
         evicted
     }
 
-    /// Invalidates a checkpoint when `PagedKvPool` evicts its physical block, recycling any `GdnSlot`.
+    /// Invalidates a checkpoint when `PagedKvPool` evicts its physical block.
+    /// A restore source cannot be recycled until the last reader retires. Save-only
+    /// pins belong to queued copies which the scheduler cancels on KV eviction.
     pub fn invalidate_hash(&mut self, block_hash: u64) -> Option<HybridPrefixEntry> {
+        if self.entries.get(&block_hash)?.readers() != 0 {
+            return None;
+        }
         let removed = self.entries.remove(&block_hash)?;
         if let Some(sid) = removed.session_id
             && let Some(hist) = self.session_history.get_mut(&sid)
@@ -945,11 +897,10 @@ impl HybridPrefixCache {
             .copied()
             .filter(|&h| !kv_pool.contains_prefix_hash(h))
             .collect();
-        let n = stale.len();
-        for h in stale {
-            self.invalidate_hash(h);
-        }
-        n
+        stale
+            .into_iter()
+            .filter(|&h| self.invalidate_hash(h).is_some())
+            .count()
     }
 
     pub fn stats(&self) -> PrefixCacheStats {
@@ -967,7 +918,11 @@ impl HybridPrefixCache {
     }
 
     fn push_free_gdn_slot(&mut self, slot: i32) {
-        if !self.free_gdn_slots.contains(&slot) {
+        if self.gdn_slot_start >= 0
+            && slot >= self.gdn_slot_start
+            && ((slot - self.gdn_slot_start) as usize) < self.gdn_slot_capacity
+            && !self.free_gdn_slots.contains(&slot)
+        {
             self.free_gdn_slots.push_back(slot);
         }
     }
@@ -1023,8 +978,12 @@ impl HybridPrefixCache {
         if self.eviction_policy == RadixEvictionPolicy::StateCost && victim_prio.is_finite() {
             self.aging_clock = self.aging_clock.max(victim_prio);
         }
-        self.evictions = self.evictions.saturating_add(1);
+        self.detach_victim(victim)
+    }
+
+    fn detach_victim(&mut self, victim: u64) -> Option<HybridStateKind> {
         let removed = self.invalidate_hash(victim)?;
+        self.evictions = self.evictions.saturating_add(1);
         self.detached_evictions.push(DetachedStateEviction {
             block_hash: victim,
             state: removed.state.clone(),
@@ -1037,6 +996,10 @@ impl HybridPrefixCache {
         Some(removed.state)
     }
 }
+
+#[cfg(test)]
+#[path = "agent_window_tests.rs"]
+mod agent_window_tests;
 
 #[cfg(test)]
 #[path = "prefix_state_tests.rs"]

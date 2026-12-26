@@ -353,6 +353,17 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     return st;
   }
 
+  // cublasSetStream resets the user workspace, even for the same stream.
+  // In particular the C2 FP32-output projections use GemmEx during verify
+  // capture. Only the session compute stream owns this preallocated region.
+  if (stream == onecat_session_compute_stream(sess)) {
+    size_t workspace_bytes = 0;
+    void* workspace = onecat::detail::unwrap_cublas_ws(sess, &workspace_bytes);
+    st = check_cublas(cublasSetWorkspace(cublas, workspace, workspace_bytes),
+                      "onecat_gemm_fp16 cublasSetWorkspace");
+    if (st != ONECAT_OK) return st;
+  }
+
   const bool use_fp32_accum = desc->out_fp32 || desc->accumulate_fp32;
 
   if (use_fp32_accum) {

@@ -1,36 +1,92 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 MLA Compressor (C2 / INT8 Group-64) & Layer Attention Driver.
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Multi-Head Latent Attention (MLA), C2 compressor, indexer, and grouped wo_a.
 
 use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatC2PoolNormDesc, OnecatDtype, OnecatGemmFp16Desc,
-    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaRingCommitDesc,
-    OnecatMlaRingPrepDesc, OnecatPagedLatentInt8WriteDesc, OnecatRmsNormDesc, OnecatRopeTailDesc,
-    OnecatStream, Session,
+    OnecatMlaAttnDesc, OnecatMlaIndexPartialDesc, OnecatMlaPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatPagedLatentWriteDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
 
-use super::DeepseekV41Rank;
+use super::index_select::IndexPolicy;
+use super::mla_proj::{AttentionPass, IndexQuery};
 use super::types::{
-    CompressorWeights, DSV41_DCP_CHUNK_ROWS, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW,
-    DSV41_WIN_RING_LEN, DeepseekV41Layer, linear_forward_fast,
+    CANDIDATE_WINDOW, CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DeepseekV41Layer,
+    MlaIndexerWeights, linear_forward_fast,
 };
+use super::verify::{LongIndex, long_index};
+use super::{DeepseekV41Rank, pair_math as ops_linear};
+use crate::pp_timing::{Component, LayerTimer};
+
+// Tile queries at the dispatch width. Graphs use static strides, never live host lengths.
+fn score_rows(bytes: usize, columns: usize, half: bool, fp32_limit: usize) -> usize {
+    let factor = if half { 2 } else { 1 };
+    let rows = (bytes / (4 / factor)).checked_div(columns).unwrap_or(0);
+    rows.min(fp32_limit * factor)
+}
+
+// A short sampled graph may skip scoring entirely. Otherwise pad only the
+// score stripe, not live KV or the physical page table. On v2 the aligned
+// FP32 stripes at H=8192 and 32768 (both ratios, both verify widths) fit the
+// same 6*80*256 uint4 TP4 LL path, summed in rank order. No compatibility
+// padding is needed for the new tier. Keep other captures unchanged.
+pub(super) fn sampled_score_stride(columns: i32, rows: i32) -> i32 {
+    if columns <= 512
+        || (cfg!(feature = "pp-near-verify")
+            && matches!(rows, 5 | 6)
+            // 2560 is the C2 stripe of PP0's optional 5120 capture. Both
+            // 2560 and 4096 use the same scalar scorer and TP4 LL reduction.
+            && matches!(columns, 2560 | 4096 | 8192))
+    {
+        return columns;
+    }
+    columns.max(match rows {
+        1 => 65_536 + 256,
+        5 => 16_384,
+        6 => 12_288,
+        _ => columns,
+    })
+}
+
+#[cfg(test)]
+#[path = "mla_stride_tests.rs"]
+mod stride_tests;
+
+#[test]
+fn score_tile_covers_all_keys_and_expands_on_short_prefill() {
+    let bytes = 64 << 20;
+    for (cols, fp32, fp16) in [
+        (0, 0, 0),
+        (1024, 256, 512),
+        (262144, 64, 128),
+        (1048576, 16, 32),
+    ] {
+        assert_eq!(score_rows(bytes, cols, false, 256), fp32);
+        assert_eq!(score_rows(bytes, cols, true, 256), fp16);
+    }
+    for cols in [65537, 262145, 1048575] {
+        for half in [false, true] {
+            let rows = score_rows(bytes, cols, half, 256);
+            let stride = cols * if half { 2 } else { 4 };
+            assert!(rows * stride <= bytes && (rows + 1) * stride > bytes);
+        }
+    }
+}
 
 impl DeepseekV41Rank {
     #[allow(clippy::too_many_arguments)]
     fn run_mla_compressor(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
+        pass: &AttentionPass<'_>,
         layer: &DeepseekV41Layer,
         comp: &CompressorWeights,
         num_seqs: i32,
@@ -42,64 +98,7 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         if layer.ratio == 2 {
-            let wgate_w = comp
-                .wgate_weight
-                .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires wgate"))?;
-            let fused_tp8 = self.hidden_size == 5120
-                && comm
-                    .filter(|c| {
-                        c.has_nvlink_p2p()
-                            && ((c.world_size() == 8 && (1..=8).contains(&num_tokens))
-                                || (c.world_size() == 4 && (1..=16).contains(&num_tokens)))
-                    })
-                    .is_some_and(|c| {
-                        ops_linear::dense_fp16_compressor_tp8_m8(
-                            sess,
-                            c,
-                            &ops_linear::DenseFp16CompressorTp8Args {
-                                x_fp16: DevicePtr::from_buf(&self.d_block_in),
-                                wkv_fp16: comp.wkv_weight,
-                                wgate_fp16: wgate_w,
-                                out_kv_fp32: DeviceMutPtr::from_buf(&self.d_c2_kv_fp32),
-                                out_score_fp32: DeviceMutPtr::from_buf(&self.d_c2_score_fp32),
-                                ws_part_fp32: ws_ptr,
-                                ws_bytes,
-                                m: num_tokens,
-                            },
-                            stream,
-                        )
-                        .is_ok()
-                    });
-            if !fused_tp8 {
-                let wkv_desc = OnecatGemmFp16Desc {
-                    a: self.d_block_in.as_ptr(),
-                    b: comp.wkv_weight.as_ptr(),
-                    bias: ptr::null(),
-                    c: self.d_c2_kv_fp32.as_mut_ptr(),
-                    m: num_tokens,
-                    n: 512,
-                    k: self.hidden_size,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    out_fp32: true,
-                    accumulate_fp32: true,
-                };
-                ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
-                let wgate_desc = OnecatGemmFp16Desc {
-                    a: self.d_block_in.as_ptr(),
-                    b: wgate_w.as_ptr(),
-                    bias: ptr::null(),
-                    c: self.d_c2_score_fp32.as_mut_ptr(),
-                    m: num_tokens,
-                    n: 512,
-                    k: self.hidden_size,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    out_fp32: true,
-                    accumulate_fp32: true,
-                };
-                ops_linear::gemm_fp16(sess, &wgate_desc, stream)?;
-            }
+            self.project_c2(sess, pass, comp, num_tokens, stream)?;
             let c2_slot = comp
                 .c2_state_slot
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires C2 state"))?;
@@ -163,8 +162,7 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        // Indexer K projection uses unrotated `d_comp_latent` -> k_norm -> RoPE(pos - (ratio-1))
-        // -> DCP-filtered per-64-group symmetric INT8 write.
+        // Indexer K projection uses unrotated `d_comp_latent` -> k_norm -> RoPE(pos - (ratio-1)).
         let pos_off = -(layer.ratio - 1);
         if let Some(idx) = &layer.indexer
             && let Some(wk) = &idx.wk
@@ -209,12 +207,11 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
-            ops_mla::attn_paged_latent_write_int8(
-                &OnecatPagedLatentInt8WriteDesc {
+            ops_mla::attn_paged_latent_write_fp16(
+                &OnecatPagedLatentWriteDesc {
                     src_fp16: self.d_idx_k.as_ptr(),
-                    kv_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_mut_ptr(),
-                    kv_scales_fp32: DeviceMutPtr::from_buf(&self.k_idx_scales[idx.idx_cache_slot])
-                        .as_typed_mut_ptr::<f32>(),
+                    kv_cache_fp16: self.k_idx_caches[idx.idx_cache_slot].as_mut_ptr(),
+                    history: self.mla_history(idx.idx_cache_slot, true)?,
                     block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                         .as_typed_ptr::<i32>(),
                     token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -225,16 +222,12 @@ impl DeepseekV41Rank {
                     block_size: self.block_size,
                     ratio: layer.ratio,
                     dim: self.idx_dim,
-                    dcp_size: self.dcp_size as i32,
-                    dcp_rank: self.dcp_rank as i32,
-                    virtual_dummy_block: self.dummy_kv_block,
-                    phys_dummy_block: self.phys_dummy_kv_block,
                 },
                 stream,
             )?;
         }
 
-        // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
+        // Rotate compressed latent at `pos - (ratio-1)` and insert into compressed cache.
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_comp_latent.as_mut_ptr(),
@@ -250,12 +243,11 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        ops_mla::attn_paged_latent_write_int8(
-            &OnecatPagedLatentInt8WriteDesc {
+        ops_mla::attn_paged_latent_write_fp16(
+            &OnecatPagedLatentWriteDesc {
                 src_fp16: self.d_comp_latent.as_ptr(),
-                kv_cache_i8: self.comp_kv_i8[comp.comp_cache_slot].as_mut_ptr(),
-                kv_scales_fp32: DeviceMutPtr::from_buf(&self.comp_kv_scales[comp.comp_cache_slot])
-                    .as_typed_mut_ptr::<f32>(),
+                kv_cache_fp16: self.comp_kv_caches[comp.comp_cache_slot].as_mut_ptr(),
+                history: self.mla_history(comp.comp_cache_slot, false)?,
                 block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
                 token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
                     .as_typed_ptr::<i32>(),
@@ -265,10 +257,6 @@ impl DeepseekV41Rank {
                 block_size: self.block_size,
                 ratio: layer.ratio,
                 dim: 512,
-                dcp_size: self.dcp_size as i32,
-                dcp_rank: self.dcp_rank as i32,
-                virtual_dummy_block: self.dummy_kv_block,
-                phys_dummy_block: self.phys_dummy_kv_block,
             },
             stream,
         )?;
@@ -294,23 +282,308 @@ impl DeepseekV41Rank {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_layer_attention(
+    fn run_mla_indexer(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
         layer: &DeepseekV41Layer,
+        idx: &MlaIndexerWeights,
+        index: IndexPolicy,
+        query: IndexQuery,
         num_seqs: i32,
         num_tokens: i32,
-        max_q_len: i32,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        stream: OnecatStream,
+        mut timer: Option<&mut LayerTimer>,
+    ) -> Result<()> {
+        let ratio = layer.ratio.max(1);
+        let page_size_comp = self.block_size / ratio;
+        let max_pages_cap = max_blocks_per_seq * page_size_comp;
+        let columns = ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1);
+        let width = super::pair_math::width(num_tokens);
+        let max_comp_len =
+            if index.sampled && (num_seqs == 1 || width != num_tokens) && self.idx_topk == 512 {
+                sampled_score_stride(columns, width)
+            } else {
+                columns
+            };
+        anyhow::ensure!(
+            max_comp_len <= max_pages_cap,
+            "bounded index scores exceed page capacity"
+        );
+        // The compressor has already updated K. If *every* key qualifies, the
+        // selector emits [0..visible) and -1 padding without reading scores.
+        // Bound this by the whole graph horizon, never by a warmup position.
+        if max_comp_len <= self.idx_topk {
+            return ops_mla::attn_mla_index_topk_causal(
+                &OnecatMlaTopkCausalDesc {
+                    scores: ptr::null(),
+                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                    out_topk_i32: DeviceMutPtr::from_buf(&self.d_idx_topk)
+                        .as_typed_mut_ptr::<i32>(),
+                    num_rows: num_tokens,
+                    ratio,
+                    max_comp_len,
+                    max_pages_cap,
+                    topk: self.idx_topk,
+                },
+                stream,
+            );
+        }
+        match query {
+            IndexQuery::NormalizedLatent => linear_forward_fast(
+                &idx.wq_b,
+                sess,
+                DevicePtr::from_buf(&self.d_q_latent),
+                DeviceMutPtr::from_buf(&self.d_idx_q),
+                num_tokens,
+                DeviceMutPtr::from_buf(&self.d_workspace),
+                self.d_workspace.len(),
+                stream,
+            )?,
+            #[cfg(feature = "tp4-projections")]
+            IndexQuery::Projected => {}
+            IndexQuery::Unused => anyhow::bail!("MLA scoring needs an index query"),
+        }
+        ops_mla::rope_apply_tail64_fp16(
+            &OnecatRopeTailDesc {
+                x_inout: self.d_idx_q.as_mut_ptr(),
+                cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
+                    .as_typed_ptr::<f32>(),
+                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                num_tokens,
+                num_heads: self.local_idx_heads,
+                head_dim: self.idx_dim,
+                max_position: self.max_rope_pos,
+                pos_offset: 0,
+                inverse: false,
+            },
+            stream,
+        )?;
+        let wp_desc = OnecatGemmFp16Desc {
+            a: self.d_block_in.as_ptr(),
+            b: idx.weights_proj.as_ptr(),
+            bias: ptr::null(),
+            c: self.d_idx_q_weights.as_mut_ptr(),
+            m: num_tokens,
+            n: self.local_idx_heads,
+            k: self.hidden_size,
+            alpha: 1.0 / 64.0,
+            beta: 0.0,
+            out_fp32: true,
+            accumulate_fp32: true,
+        };
+        ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
+
+        let use_fp16_idx = width > 8 && self.local_idx_heads == 8;
+        // Producer, AllReduce and selector run in order on this stream, between
+        // the last projection and attention. Only top-k and candidate IDs live
+        // past this point. The parallel projection stream uses d_shared_workspace.
+        let scores = self
+            .standalone_idx_scores
+            .as_ref()
+            .unwrap_or(&self.d_workspace);
+        // Only eager prefill can exceed the maximum DSpark verify width per
+        // sequence. Do not infer this from a graph horizon or a tile's size.
+        // L20 published the agreed lists on this stage, on this same stream.
+        let compact_prefill = cfg!(feature = "mla-compact-prefill")
+            && use_fp16_idx
+            && matches!(layer.global_id, 24 | 28 | 32 | 36)
+            && layer.ratio == 1
+            && self.idx_topk == 512
+            && self.tp_size == 4
+            && self.mla_layout.is_some()
+            && self.standalone_idx_scores.is_none()
+            && !self.verify_save_c2
+            && num_seqs > 0
+            && num_tokens > num_seqs.saturating_mul(super::DSPARK_VERIFY_K as i32)
+            && max_comp_len as usize > CANDIDATE_WINDOW;
+        let total = num_tokens as usize;
+        let chunk = score_rows(
+            self.idx_score_bytes.min(scores.len()),
+            max_comp_len as usize,
+            use_fp16_idx,
+            self.idx_score_chunk_rows,
+        );
+        anyhow::ensure!(
+            chunk > 0,
+            "MLA index scores exceed planned workspace: columns={max_comp_len}"
+        );
+        let b1 = index.b1;
+        let id = layer.global_id;
+        let path = long_index(b1, id, ratio, num_tokens, max_comp_len, max_kv_len);
+        let mut row_start = 0usize;
+        while row_start < total {
+            let rows = (total - row_start).min(chunk).min(width as usize);
+            let q_ptr = DevicePtr::from_buf_offset(
+                &self.d_idx_q,
+                row_start * (self.local_idx_heads as usize) * (self.idx_dim as usize) * 2,
+            );
+            let w_ptr = DevicePtr::from_buf_offset(
+                &self.d_idx_q_weights,
+                row_start * (self.local_idx_heads as usize) * 4,
+            );
+            let t2s_ptr = DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
+            let pos_ptr = DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
+            let tk_out = DeviceMutPtr::from_buf_offset(
+                &self.d_idx_topk,
+                row_start * (self.idx_topk as usize) * 4,
+            );
+
+            let score_desc = OnecatMlaIndexPartialDesc {
+                q_idx_fp16: q_ptr.as_ptr(),
+                k_idx_cache_fp16: self.k_idx_caches[idx.idx_cache_slot].as_ptr(),
+                history: self.mla_history(idx.idx_cache_slot, true)?,
+                q_weights_fp32: w_ptr.as_typed_ptr::<f32>(),
+                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
+                token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
+                positions: pos_ptr.as_typed_ptr::<i32>(),
+                out_scores: scores.as_mut_ptr(),
+                num_rows: rows as i32,
+                idx_heads: self.local_idx_heads,
+                page_size_comp,
+                max_blocks_per_seq,
+                ratio,
+                max_comp_len,
+            };
+            let topk_desc = OnecatMlaTopkCausalDesc {
+                scores: scores.as_ptr(),
+                positions: pos_ptr.as_typed_ptr::<i32>(),
+                out_topk_i32: tk_out.as_typed_mut_ptr::<i32>(),
+                num_rows: rows as i32,
+                ratio,
+                max_comp_len,
+                max_pages_cap,
+                topk: self.idx_topk,
+            };
+            // L20 rebuilds its list on each replay. Never split a compact AR.
+            if index.compact && path == LongIndex::Consumer {
+                anyhow::ensure!(rows == total, "compact verify needs a whole score tile");
+                let blocks = self
+                    .d_idx_candidates
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("compact verify missing candidate storage"))?;
+                if let Some(t) = &mut timer {
+                    t.begin(Component::IndexCompact, stream);
+                }
+                ops_mla::mla_index_verify_candidates_fp32(
+                    require_comm(comm, "MLA compact verify all_reduce")?,
+                    &score_desc,
+                    &topk_desc,
+                    blocks,
+                    scores,
+                    stream,
+                )?;
+                if let Some(t) = &mut timer {
+                    t.end(stream);
+                    t.compact_rows += rows;
+                }
+                return Ok(());
+            }
+            if let Some(t) = timer.as_deref_mut().filter(|_| b1) {
+                t.begin(Component::IndexScoreExchange, stream);
+            }
+            if use_fp16_idx {
+                ops_mla::attn_mla_index_score_partial_fp16(sess, &score_desc, stream)?;
+                // Do not shrink the dense tile: that changes TP4 scalar tails.
+                // Borrow only the workspace *after* the full score reservation,
+                // dead between projection and attention. Both collectives must
+                // stay above the LL/one-shot cutoff. Mixed short rows gather
+                // [0, visible) on device without consulting uninitialized IDs.
+                if compact_prefill
+                    && rows > 8
+                    && let Some(blocks) = &self.d_idx_candidates
+                    && ops_mla::try_mla_index_reduce_candidates_fp16(
+                        require_comm(comm, "MLA compact indexer all_reduce")?,
+                        &topk_desc,
+                        blocks,
+                        row_start,
+                        &self.d_workspace,
+                        self.idx_score_bytes,
+                        stream,
+                    )?
+                {
+                    if let Some(t) = &mut timer {
+                        t.compact_rows += rows;
+                    }
+                    row_start += rows;
+                    continue;
+                }
+                if self.tp_size > 1
+                    && self.reduce_index_fp16(
+                        require_comm(comm, "MLA FP16 indexer all_reduce")?,
+                        scores,
+                        &topk_desc,
+                        id,
+                        num_seqs == 1 && !index.sampled,
+                        stream,
+                    )?
+                {
+                    row_start += rows;
+                    continue;
+                }
+            } else if index.owner && path == LongIndex::Source {
+                anyhow::ensure!(rows == total, "owner verify needs a whole score tile");
+                ops_mla::mla_index_score_owner_fp32(
+                    require_comm(comm, "MLA owner verify")?,
+                    &score_desc,
+                    scores,
+                    stream,
+                )?;
+                if let Some(t) = &mut timer {
+                    t.owner_rows += rows;
+                }
+            } else {
+                ops_mla::attn_mla_index_score_partial(sess, &score_desc, stream)?;
+                if self.tp_size > 1 {
+                    ops_comm::all_reduce(
+                        require_comm(comm, "MLA FP32 indexer all_reduce")?,
+                        DevicePtr::from_buf(scores),
+                        DeviceMutPtr::from_buf(scores),
+                        rows * (max_comp_len as usize),
+                        OnecatDtype::ONECAT_DTYPE_FP32,
+                        stream,
+                    )?;
+                }
+            }
+            if let Some(t) = timer.as_deref_mut().filter(|_| b1) {
+                t.end(stream);
+                t.begin(Component::IndexSelect, stream);
+            }
+            self.select_index(
+                &topk_desc,
+                id,
+                b1 && rows == total,
+                use_fp16_idx,
+                row_start,
+                stream,
+            )?;
+            if let Some(t) = timer.as_deref_mut().filter(|_| b1) {
+                t.end(stream);
+            }
+            row_start += rows;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_layer_attention(
+        &self,
+        sess: &Session,
+        pass: &mut AttentionPass<'_>,
+        layer: &DeepseekV41Layer,
+        num_seqs: i32,
+        num_tokens: i32,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         softmax_scale: f32,
         hidden_elems: usize,
-        skip_output_ar: bool,
-        precompact_valid_ratio: &mut i32,
-        mode_a_compacted: &mut bool,
+        kv_only: bool,
         stream: OnecatStream,
+        mut timer: Option<&mut LayerTimer>,
     ) -> Result<()> {
+        let comm = pass.comm;
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
         let rope_cache_ptr = if layer.ratio > 0 {
@@ -318,82 +591,41 @@ impl DeepseekV41Rank {
         } else {
             DevicePtr::from_buf(&self.window_rope_cache)
         };
-        let direct_ring_write = max_q_len <= 16;
 
-        // ---- MLA Q & Window KV Projections (fused wq_a+wkv & fused q_norm+wq_b[+idx.wq_b]) ----
-        let idx_q_precomputed = self.run_mla_qkv_proj(
-            sess,
-            comm,
-            &layer.wq_a,
-            layer.q_norm,
-            &layer.wq_b,
-            &layer.wkv,
-            layer.indexer.as_ref().map(|i| &i.wq_b),
-            num_tokens,
-            stream,
-        )?;
-
-        let dcp_comm = self.dcp_comm.as_ref().or(comm);
-        let comp_slot = if layer.ratio > 0 {
-            layer.comp_cache_slot
-        } else {
-            None
-        };
-        let dcp_ll_max_m = if self.local_q_heads == 16 { 32 } else { 64 };
-        let use_ll_fused_dcp = (layer.ratio == 0 || comp_slot.is_some())
-            && direct_ring_write
-            && self.dcp_size == 4
-            && matches!(self.local_q_heads, 8 | 16)
-            && self.head_dim == 512
-            && (1..=dcp_ll_max_m).contains(&num_tokens)
-            && (num_tokens as usize) <= DSV41_DCP_CHUNK_ROWS
-            && self.d_dcp_q_ag.len()
-                >= 4 * (num_tokens as usize) * (self.local_q_heads as usize) * 512 * 2
-            && self.d_dcp_o_lse_send.len() >= (num_tokens as usize) * 2080
-            && dcp_comm.is_some_and(|c| c.has_nvlink_p2p() && c.world_size() == 4);
-
-        let ring_prep_desc = OnecatMlaRingPrepDesc {
-            q_inout: self.d_q_full.as_mut_ptr(),
+        let prep = OnecatMlaPrepDesc {
+            q_inout: if kv_only {
+                ptr::null_mut()
+            } else {
+                self.d_q_full.as_mut_ptr()
+            },
             kv_raw_fp16: self.d_kv_latent.as_ptr(),
             kv_norm_w_fp16: layer.kv_norm.as_ptr(),
-            kv_normed_out_fp16: if direct_ring_write {
-                ptr::null_mut()
-            } else {
-                self.d_kv_latent.as_mut_ptr()
-            },
-            win_ring_fp16: if direct_ring_write {
-                self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
-            } else {
-                ptr::null_mut()
-            },
+            win_cache_fp16: self
+                .win_kv_caches
+                .get(layer.win_cache_slot)
+                .ok_or_else(|| anyhow::anyhow!("missing MLA window"))?
+                .as_mut_ptr(),
+            window: self.mla_window(),
             cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+            block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
             token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq).as_typed_ptr::<i32>(),
-            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
             positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
             num_tokens,
-            num_q_heads: self.local_q_heads,
+            num_q_heads: if kv_only { 0 } else { self.local_q_heads },
             head_dim: self.head_dim,
-            win_ring_len: DSV41_WIN_RING_LEN,
+            max_blocks_per_seq,
+            block_size: self.block_size,
             max_position: self.max_rope_pos,
             norm_eps: DSV41_RMS_EPS,
-            direct_ring_write: i32::from(direct_ring_write),
         };
-        if use_ll_fused_dcp {
-            let dcp_c = require_comm(dcp_comm, "DCP LL fused ring_prep+Q AG")?;
-            ops_mla::attn_mla_ring_prep_dcp_ag_fp16(
-                dcp_c,
-                &ring_prep_desc,
-                DeviceMutPtr::from_buf(&self.d_dcp_q_ag),
-                stream,
-            )?;
-        } else {
-            ops_mla::attn_mla_ring_prep_fp16(&ring_prep_desc, stream)?;
-        }
-
-        if let Some(comp) = &layer.compressor {
+        // Both schedules publish the same stripes and run the same index policy on compute.
+        let publish = || -> Result<()> {
+            let Some(comp) = &layer.compressor else {
+                return Ok(());
+            };
             self.run_mla_compressor(
                 sess,
-                comm,
+                pass,
                 layer,
                 comp,
                 num_seqs,
@@ -401,158 +633,151 @@ impl DeepseekV41Rank {
                 max_blocks_per_seq,
                 stream,
             )?;
-        }
-        if let Some(idx) = &layer.indexer {
-            *precompact_valid_ratio = -1;
-            self.run_mla_indexer_dcp(
+            // Publish both stripes, including earlier DSpark page transfers.
+            // Short contexts skip score AllReduce but still read remote rows.
+            self.mla_fence(comm, stream)
+        };
+        let mut index = |query| -> Result<()> {
+            let Some(idx) = &layer.indexer else {
+                return Ok(());
+            };
+            if let Some(t) = &mut timer {
+                t.begin(Component::Indexer, stream);
+            }
+            self.run_mla_indexer(
                 sess,
                 comm,
                 layer,
                 idx,
-                idx_q_precomputed,
+                pass.index,
+                query,
                 num_seqs,
                 num_tokens,
                 max_kv_len,
                 max_blocks_per_seq,
-                mode_a_compacted,
                 stream,
+                timer.as_deref_mut(),
             )?;
+            if let Some(t) = &mut timer {
+                t.end(stream);
+            }
+            Ok(())
+        };
+
+        #[cfg(feature = "mla-compressor-overlap")]
+        let overlapped = !kv_only
+            && self.try_overlap_mla(
+                sess, pass, layer, num_seqs, max_kv_len, &prep, stream, publish, &mut index,
+            )?;
+        #[cfg(not(feature = "mla-compressor-overlap"))]
+        let overlapped = false;
+        if !overlapped {
+            let query = self.project_target_qkv(
+                sess, pass, layer, num_seqs, num_tokens, max_kv_len, kv_only, stream,
+            )?;
+            ops_mla::attn_mla_prep_fp16(&prep, stream)?;
+            publish()?;
+            // KV-only L20 still needs the compressor and index K write published above.
+            if kv_only {
+                return Ok(());
+            }
+            index(query)?;
+        }
+        #[cfg(feature = "mla-compressor-overlap")]
+        if overlapped {
+            pass.paths.compressor_overlap += 1;
         }
 
-        // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
-        if use_ll_fused_dcp {
-            let dcp_c = require_comm(dcp_comm, "DCP LL fused attention")?;
-            let eff_ratio = if comp_slot.is_some() { layer.ratio } else { 0 };
-            let reuse_pre = *precompact_valid_ratio == eff_ratio;
-            let attn_desc = OnecatMlaDcpInt8AttnDesc {
-                q_fp16: self.d_dcp_q_ag.as_ptr(),
-                win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
-                kv_normed_fp16: ptr::null(),
-                comp_cache_i8: comp_slot.map_or(ptr::null(), |s| self.comp_kv_i8[s].as_ptr()),
-                comp_scales_fp32: comp_slot.map_or(ptr::null(), |s| {
-                    DevicePtr::from_buf(&self.comp_kv_scales[s]).as_typed_ptr::<f32>()
-                }),
+        // ---- Exact MLA Window-128 + Compressed Top-512 + Attn-Sink Attention ----
+        let (comp_ptr, topk_ptr, topk_k) = if layer.ratio > 0 {
+            if let Some(cslot) = layer.comp_cache_slot {
+                (
+                    DevicePtr::from_buf(&self.comp_kv_caches[cslot]),
+                    DevicePtr::from_buf(&self.d_idx_topk),
+                    self.idx_topk,
+                )
+            } else {
+                (DevicePtr::null(), DevicePtr::null(), 0)
+            }
+        } else {
+            (DevicePtr::null(), DevicePtr::null(), 0)
+        };
+
+        // Volta HMMA884 MLA Attention + Fused Inverse Tail-64 RoPE!
+        #[cfg(not(feature = "target12-reuse"))]
+        use ops_mla::attn_mla_invrope_fp16 as attend;
+        #[cfg(feature = "target12-reuse")]
+        let attend = super::reuse::attention(pass, layer, &self.d_attn_out);
+        attend(
+            sess,
+            &OnecatMlaAttnDesc {
+                q_fp16: self.d_q_full.as_ptr(),
+                win_cache_fp16: self.win_kv_caches[layer.win_cache_slot].as_ptr(),
+                comp_cache_fp16: comp_ptr.as_ptr(),
+                window: self.mla_window(),
+                history: match layer.comp_cache_slot {
+                    Some(slot) if layer.ratio > 0 => self.mla_history(slot, false)?,
+                    _ => Default::default(),
+                },
                 block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
                 token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
                     .as_typed_ptr::<i32>(),
-                query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                    .as_typed_ptr::<i32>(),
-                state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                topk_indices: if comp_slot.is_some() {
-                    DevicePtr::from_buf(&self.d_idx_topk).as_typed_ptr::<i32>()
-                } else {
-                    ptr::null()
-                },
-                out_local_fp16: ptr::null_mut(),
-                lse_local_fp32: ptr::null_mut(),
-                workspace: ws_ptr.as_mut_ptr(),
-                workspace_bytes: ws_bytes,
-                peer_stride_bytes: 0,
-                num_tokens,
-                token_offset: 0,
-                local_q_heads: self.local_q_heads,
-                head_dim: self.head_dim,
-                max_blocks_per_seq,
-                block_size: self.block_size,
-                ratio: eff_ratio,
-                window_size: DSV41_SLIDING_WINDOW,
-                win_ring_len: DSV41_WIN_RING_LEN,
-                topk: self.idx_topk,
-                dcp_size: 4,
-                dcp_rank: self.dcp_rank as i32,
-                virtual_dummy_block: self.dummy_kv_block,
-                phys_dummy_block: self.phys_dummy_kv_block,
-                softmax_scale,
-            };
-            let combine_desc = OnecatMlaDcpCombineDesc {
-                out_partials_fp16: ptr::null(),
-                lse_partials_fp32: ptr::null(),
+                topk_indices: topk_ptr.as_typed_ptr::<i32>(),
                 attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
                 cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                max_position: self.max_rope_pos,
                 out_fp16: self.d_attn_out.as_mut_ptr(),
-                peer_stride_bytes: 0,
+                workspace: ws_ptr.as_mut_ptr(),
+                workspace_bytes: ws_bytes,
                 num_tokens,
                 num_q_heads: self.local_q_heads,
                 head_dim: self.head_dim,
-                num_shards: 4,
-                max_position: self.max_rope_pos,
-                group2_layout: i32::from(
-                    self.local_o_groups == 2
-                        && self.local_q_heads == 16
-                        && (self.o_lora_rank & 7) == 0,
-                ),
-                out_group_stride_tokens: num_tokens,
-                out_token_offset: 0,
-            };
-            ops_mla::attn_mla_dcp_int8_ll_fused(
-                sess,
-                dcp_c,
-                &attn_desc,
-                &combine_desc,
-                DeviceMutPtr::from_buf(&self.d_dcp_o_lse_send),
-                reuse_pre,
-                stream,
-            )?;
-            *precompact_valid_ratio = eff_ratio;
-        } else {
-            *precompact_valid_ratio = -1;
-            self.run_mla_dcp_attention(
-                sess,
-                comm,
-                layer,
-                num_tokens,
                 max_blocks_per_seq,
-                direct_ring_write,
-                rope_cache_ptr,
+                block_size: self.block_size,
+                ratio: layer.ratio,
+                window_size: DSV41_SLIDING_WINDOW,
+                topk: topk_k,
                 softmax_scale,
-                stream,
-            )?;
-        }
+            },
+            stream,
+        )?;
 
-        // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
-        if !direct_ring_write {
-            ops_mla::attn_mla_ring_commit_fp16(
-                &OnecatMlaRingCommitDesc {
-                    kv_normed_fp16: self.d_kv_latent.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_mut_ptr(),
-                    query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                        .as_typed_ptr::<i32>(),
-                    state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                        .as_typed_ptr::<i32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    num_seqs,
-                    window_size: DSV41_SLIDING_WINDOW,
-                    win_ring_len: DSV41_WIN_RING_LEN,
-                },
-                stream,
-            )?;
+        // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
+        self.project_target_wo_a(
+            sess,
+            #[cfg(feature = "chain13")]
+            pass,
+            &layer.wo_a,
+            num_tokens,
+            stream,
+        )?;
+        #[cfg(feature = "target12-fused")]
+        if let Some(push) = &pass.push {
+            push.project(sess, &layer.wo_b, timer)?;
+            pass.paths.direct_push += 1;
+            return Ok(());
         }
-
-        // Grouped low-rank output projection: fused `wo_a -> wo_b` (M<=8 TP8) or 2-step + TP AR.
-        if !self.try_run_fused_wo_ab(sess, &layer.wo_a, &layer.wo_b, num_tokens, stream)? {
-            self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
-            linear_forward_fast(
-                &layer.wo_b,
-                sess,
-                DevicePtr::from_buf(&self.d_o_mid),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-                num_tokens,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
+        let w = &layer.wo_b;
+        let x = DevicePtr::from_buf(&self.d_o_mid);
+        let y = DeviceMutPtr::from_buf(&self.d_block_out_fp16);
+        #[cfg(feature = "mla-prefill-loan")]
+        let cached = self.loan_projection(sess, w, x, y, num_tokens, stream)?;
+        #[cfg(not(feature = "mla-prefill-loan"))]
+        let cached = false;
+        if !cached {
+            linear_forward_fast(w, sess, x, y, num_tokens, ws_ptr, ws_bytes, stream)?;
         }
-        if self.tp_size > 1 && !skip_output_ar {
-            ops_comm::all_reduce(
-                require_comm(comm, "MLA output all_reduce")?,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-                hidden_elems,
-                OnecatDtype::ONECAT_DTYPE_FP16,
-                stream,
-            )?;
+        if self.tp_size > 1 {
+            if let Some(t) = &mut timer {
+                t.begin(Component::AttentionReduce, stream);
+            }
+            let comm = require_comm(comm, "MLA output all_reduce")?;
+            let fp16 = OnecatDtype::ONECAT_DTYPE_FP16;
+            ops_comm::all_reduce(comm, y.as_const(), y, hidden_elems, fp16, stream)?;
+            if let Some(t) = timer {
+                t.end(stream);
+            }
         }
         Ok(())
     }

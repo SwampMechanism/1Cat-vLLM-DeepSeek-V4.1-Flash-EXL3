@@ -13,7 +13,22 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20400u
+// 20304: EXL3 PP peers must agree on effective DSpark width and graph mode.
+// 20305: packed EXL3 word alignment and optional SM70 warp-vector reader.
+// 20306: MLA compressed history and bounded window descriptors.
+// 20307: compact FP16 candidate reduction, with unchanged descriptor layouts.
+// 20308: exact sparse proposal correction; existing descriptors unchanged.
+// 20310: add FP32 verify candidate scoring alongside sparse proposal correction.
+// 20311: add TP4 owner-computed dense FP32 MLA scores; no layout change.
+// 20312: add no-launch TP4 MLA owner validation; no layout change.
+// 20313: sampled TP4 consumer admits H=98304. Earlier libraries reject
+// that collective after the stage-wide vote; require a matched pair.
+// 20314: 1CatRT 2.0.0 plus PP2 MLA history/window, EXL3 and sparse proposals.
+// 20315: upstream 20303 descriptors and APIs (including Mistral) plus PP2 extensions.
+// 20316: coordinated weight replication and grouped proposal capability query.
+// 20317: combined router and local EXL3 projection (no POD changes).
+// 20401: 1CatRT ABI 20400 plus the PP2/EXL3 and MLA extensions above.
+#define ONECAT_ABI_VERSION 20401u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,

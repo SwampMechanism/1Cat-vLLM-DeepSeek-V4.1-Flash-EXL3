@@ -11,12 +11,6 @@
 #include <mutex>
 #include <new>
 
-struct OnecatEventImpl {
-  cudaEvent_t event = nullptr;
-  int32_t device_id = -1;
-  bool timing_enabled = false;
-};
-
 struct OnecatSessionImpl {
   int32_t device_id = -1;
   OnecatStreamImpl compute_stream{};
@@ -313,6 +307,18 @@ OnecatStatus onecat_device_count(int32_t* out_count) {
   }
   ONECAT_CUDA_CHECK(err);
   *out_count = static_cast<int32_t>(count);
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_device_uuid(int32_t device_id, uint8_t* out_uuid_16) {
+  if (!out_uuid_16 || device_id < 0) {
+    onecat::detail::set_last_error("onecat_device_uuid: invalid arguments");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  cudaDeviceProp prop{};
+  ONECAT_CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
+  static_assert(sizeof(prop.uuid.bytes) == 16);
+  std::memcpy(out_uuid_16, prop.uuid.bytes, sizeof(prop.uuid.bytes));
   return ONECAT_OK;
 }
 
@@ -668,8 +674,21 @@ OnecatStatus onecat_event_record(OnecatEvent event, OnecatStream stream) {
                                                      : event->device_id;
   onecat::detail::ScopedDevice sd(dev);
   ONECAT_CUDA_CHECK(sd.err);
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(event->event, onecat::detail::unwrap_stream(stream)));
+  const auto cu = onecat::detail::unwrap_stream(stream);
+#if defined(ONECAT_GRAPH_TIMERS)
+  // A normal captured event only declares an edge. Diagnostics need a real
+  // timestamp on each replay. Never externalize fork/join or lifetime fences.
+  if (event->timing_enabled && cu != nullptr) {
+    cudaStreamCaptureStatus status{};
+    ONECAT_CUDA_CHECK(cudaStreamIsCapturing(cu, &status));
+    if (status == cudaStreamCaptureStatusActive) {
+      ONECAT_CUDA_CHECK(cudaEventRecordWithFlags(event->event, cu,
+                                                cudaEventRecordExternal));
+      return ONECAT_OK;
+    }
+  }
+#endif
+  ONECAT_CUDA_CHECK(cudaEventRecord(event->event, cu));
   return ONECAT_OK;
 }
 

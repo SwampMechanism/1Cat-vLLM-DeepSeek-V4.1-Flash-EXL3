@@ -33,6 +33,15 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// Optional fixed TN plan: M=256, N=384, K=5120, FP16 -> FP32, no bias,
+// alpha=1, beta=0. Session compute stream only. split_k=1..5, Lt 21/64x64.
+// check_only=1 checks support without submitting work; check_only=0 enqueues
+// exactly the specified plan. Any enqueue error is fatal, never retry it.
+OnecatStatus onecat_gemm_fp16_fixed(OnecatSession sess,
+                                    const OnecatGemmFp16Desc* desc,
+                                    int32_t split_k, int32_t check_only,
+                                    OnecatStream stream);
+
 // Has cuBLAS load the code that these products need. It loads it when a call
 // first needs some, and with CUDA_MODULE_LOADING=EAGER that call waits until
 // every GPU of the process is idle. In a pass with exchanges they never are:
@@ -111,6 +120,24 @@ typedef struct OnecatGemmFp8Desc {
 
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
                              OnecatStream stream);
+
+// Optional Tier-2. FP8_QPN8, 32x32 blocks, NULL bias, M=1024, (N,K)=(8192,1280)
+// or (5120,2048). Requires an explicit stream on sess's device outside graph capture.
+// All five device buffers must be non-NULL, disjoint and 16-byte aligned.
+// workspace is a dedicated, caller-owned FP16 [K,N] page of exactly 2*N*K
+// bytes. No slicing, direct kernel or alternate page. The separate session
+// scratch is used only by cuBLASLt, never to hold the expanded weights.
+// reuse=0 overwrites the whole page from codes/scales, then runs NN GEMM.
+// reuse=1 runs only NN GEMM; codes/scales are required but not read on device.
+// The caller tracks page identity (device, shape, weight and scale generation)
+// and readiness. Only reuse an unchanged page after a successful fill, ordered
+// on the same stream or by event. Keep buffers live and serialize session BLAS
+// work through completion; do not recycle a page until all readers finish.
+// Success means enqueued, not completed. On error discard readiness; submitted
+// work may still be in flight. No ownership or readiness is retained here.
+OnecatStatus onecat_gemm_fp8_cached(OnecatSession sess,
+                                    const OnecatGemmFp8Desc* desc,
+                                    int32_t reuse, OnecatStream stream);
 
 // Fused 2-group FP8-QPN8 GEMM for grouped low-rank projections (e.g., MLA wo_a):
 // input is [2, M, K] FP16, weights are contiguous [2, N/2, K] FP8-QPN8, and
@@ -592,6 +619,20 @@ OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
     void* q_lat_fp16, void* kv_lat_fp16, void* q_out_fp16, void* idx_out_fp16,
     float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t block_n,
     int32_t block_k, float norm_eps, OnecatStream stream);
+
+// TP4, M=1..8: P1 (including LL and RMS) stays on stream; record ready
+// (non-timing), then run only local P2 on side. The caller must join side
+// before reading Q, index Q, or reusing any part of ws_part_fp32. Never retry
+// after an error. All ranks must submit the same ordered collective sequence.
+OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_fork(
+    OnecatSession sess, OnecatComm comm, const void* x_fp16,
+    const void* wqa_codes, const float* wqa_scales, const void* wkv_codes,
+    const float* wkv_scales, const void* q_norm_w_fp16, const void* wqb_codes,
+    const float* wqb_scales, const void* idx_codes, const float* idx_scales,
+    void* q_lat_fp16, void* kv_lat_fp16, void* q_out_fp16, void* idx_out_fp16,
+    float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t block_n,
+    int32_t block_k, float norm_eps, OnecatStream stream, OnecatEvent ready,
+    OnecatStream side);
 
 OnecatStatus onecat_dense_fp8_qpn8_sharded_ag_m8(
     OnecatSession sess, OnecatComm comm, const void* a_fp16,

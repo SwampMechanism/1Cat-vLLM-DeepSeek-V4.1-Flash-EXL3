@@ -5,6 +5,51 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+# Independent admission for the PP2 x TP4 experiments.
+mla-row-prefill = []
+mla-qkv-row-prefill = []
+hc-row-prefill = ["mla-qkv-row-prefill"]
+mla-compressor-overlap = ["target12-reuse"]
+mla-prefill-loan = []
+tp4-projections = []
+dspark-main-tp4 = []
+dspark-ctx3 = []
+pp-greedy-next = []
+engram-early-anchor = ["engram-fast-prep"]
+dspark-tail = []
+pp-history-prefill = []
+gate-row-prefill = []
+c2-row-prefill = []
+engram-gate-tp4 = []
+pp-c4-target = []
+pp-near-verify = []
+# Experimental: qualify dense vs compact FP16 reduction on the target TP4 mesh first.
+mla-compact-prefill = []
+# Parallel radix over full FP32 source rows, independent of owner scoring.
+mla-parallel-verify = []
+# Opt in to measured TP4 owner tiles on bounded B1 verify graphs only.
+mla-medium-owner = []
+# Four-way host row cache, independent of the short-step reader selection.
+engram-assoc4 = []
+engram-fast-prep = []
+engram-direct-miss = ["engram-fast-prep"]
+# Admit PP0's unpadded, single-sequence ordinary decode to the same readers.
+engram-b1-prep = ["engram-fast-prep"]
+dspark-proposal-shadow = []
+branch-q = []
+wide-q = ["branch-q"]
+# PP2/TP4 target MLA: QPN8 wo_b DirectPush + rank-ordered FP16 receive.
+target12-fused = []
+# Local B1 history staging. Independent of the output projection policy.
+target12-reuse = ["onecat-ops/mla-reuse11"]
+# Independent local routing vote on prepared text B1 graphs. Never enables the collective.
+exl3-flow-zip = ["target12-reuse"]
+chain13 = ["target12-reuse", "onecat-ops/chain13"]
+# T23 B1 verify only. Requires an admitted target12-reuse stage; never enable MLA on its own.
+ll-post-ffn = []
+ll-pp-boundary = ["ll-post-ffn", "target12-reuse"]
+
 [dependencies]
 anyhow.workspace = true
 rayon = "1"

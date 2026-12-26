@@ -772,13 +772,15 @@ fn p1_15_commit_pp_spec_step_handles_kv_oom_cleanly_for_sole_and_concurrent_seqs
     assert_eq!(db.seqs.len(), 2);
     assert_eq!(sched2.kv_blocks_free(), 0);
     // Seq 10 accepts 1 token (no extra block); Seq 11 accepts 5 tokens (needs extra block -> preempted!).
-    let _ = sched2.commit_pp_spec_step(
+    let cs = sched2.commit_pp_spec_step_with_widths(
         &db,
         &[vec![30], vec![31, 32, 33, 34, 35]],
+        &[0, 4],
         None,
-        &[5, 5],
         &tok,
     );
+    assert_eq!((cs.mtp_rounds, cs.mtp_draft_proposed), (1, 4));
+    assert_eq!(cs.mtp_accepted_tokens, 5);
     assert_eq!(sched2.running_count(), 1);
     assert_eq!(sched2.waiting_count(), 1);
     assert_eq!(sched2.active_generated_len(10), Some(2));

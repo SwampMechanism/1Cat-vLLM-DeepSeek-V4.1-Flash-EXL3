@@ -731,11 +731,48 @@ pub(super) fn order_prefill_indices(
 }
 
 impl ContinuousScheduler {
+    /// Keep the release FIFO/SRPT and tail packing policy for ordinary prefill.
+    /// MLA chunks have their own logical cuts; rotate only the filtered row indices,
+    /// never `running` (which also defines decode and preemption order).
+    pub(super) fn prefill_order_and_reserve(&mut self, budget: usize) -> (Vec<usize>, usize) {
+        let (reserve, hold) = self.pp_prefill_tail_reserve(budget);
+        if hold {
+            if self.running.iter().any(|s| {
+                s.is_prefilling()
+                    && s.req.prompt_tokens.len().saturating_sub(s.prompt_processed) <= reserve
+            }) {
+                self.policy.note_pp_tail_hold();
+            }
+        } else {
+            self.policy.clear_pp_tail_hold();
+        }
+        // Keep single-stage Aging-SRPT when the ready prompts exceed this budget.
+        let fifo = self.pp_mla_windows
+            || hold
+            || (self.policy.pp_stages() <= 1
+                && self
+                    .running
+                    .iter()
+                    .filter(|s| s.is_prefilling())
+                    .map(|s| s.req.prompt_tokens.len().saturating_sub(s.prompt_processed))
+                    .sum::<usize>()
+                    <= budget)
+            || self.policy.schedule_policy() == SchedulePolicy::Fcfs;
+        let mut order = order_prefill_indices(&self.running, Instant::now(), fifo);
+        if self.isolated_pp_prefill() {
+            let first = order.partition_point(|&idx| idx < self.pp_prefill_cursor);
+            order.rotate_left(first);
+        }
+        (order, reserve)
+    }
+
     pub(super) fn pp_prefill_tail_reserve(&self, budget: usize) -> (usize, bool) {
         const MAX_PP_TAIL_PACK_SEQS: usize = 8;
         const MAX_PP_TAIL_HOLD_BODY_TOKENS: usize = 160_000;
         const MAX_PP_TAIL_HOLD_STEPS: usize = 36;
-        if self.policy.pp_stages() <= 1 || self.policy.pp_tail_hold_steps >= MAX_PP_TAIL_HOLD_STEPS
+        if self.pp_mla_windows
+            || self.policy.pp_stages() <= 1
+            || self.policy.pp_tail_hold_steps >= MAX_PP_TAIL_HOLD_STEPS
         {
             return (0, false);
         }

@@ -179,6 +179,23 @@ impl StepDeviceStaging {
         Ok(())
     }
 
+    // Watermarks belong to device rows, not pinned banks. Only an unpadded B1
+    // decode can shorten its transfer; the graph's row stride never changes.
+    pub(super) fn decode_table_span(
+        last: &mut [usize],
+        actual: usize,
+        bucket: usize,
+        src: usize,
+        cap: usize,
+    ) -> usize {
+        if bucket == 1 && actual == 1 && src > 0 {
+            return std::mem::replace(&mut last[0], src).max(src).min(cap);
+        }
+        last[..actual].fill(src);
+        last[actual..bucket].fill(1);
+        cap
+    }
+
     /// Stages only the minimal changed range `[start..start+len)` of row `s` into
     /// `h_pad_block_table` against the host shadow of `d_block_table`, reducing steady-state
     /// 128K-1M verify H2D traffic from 32-256 KiB/seq down to 0-8 bytes!
@@ -186,33 +203,45 @@ impl StepDeviceStaging {
         self.row_upload_target_slot[s] = -1;
         self.row_d2d_slot[s] = -1;
         self.row_cached_slot[s] = -1;
-        let copy_len = src.len().min(dst_stride);
-        let src_valid = &src[..copy_len];
-        let upload_len = copy_len.max(self.last_row_bt_len[s]).min(dst_stride);
         let d0 = s * dst_stride;
-        if self.bt_shadow_valid[s] {
-            let shadow = &mut self.bt_shadow[s];
+        let (start, len) = Self::stage_sparse_prefix(
+            &mut self.h_pad_block_table[d0..d0 + dst_stride],
+            &mut self.bt_shadow[s],
+            self.bt_shadow_valid[s],
+            &mut self.last_row_bt_len[s],
+            src,
+        );
+        self.row_upload_starts[s] = start;
+        self.row_upload_lens[s] = len;
+        self.bt_shadow_valid[s] = true;
+    }
+
+    pub(super) fn stage_sparse_prefix(
+        host: &mut [i32],
+        shadow: &mut Vec<i32>,
+        valid: bool,
+        last_len: &mut usize,
+        src_valid: &[i32],
+    ) -> (usize, usize) {
+        let copy_len = src_valid.len();
+        let upload_len = std::mem::replace(last_len, copy_len)
+            .max(copy_len)
+            .min(host.len());
+        if valid {
             if shadow.len() == copy_len && shadow.as_slice() == src_valid && upload_len <= copy_len
             {
-                self.row_upload_starts[s] = 0;
-                self.row_upload_lens[s] = 0;
-                self.last_row_bt_len[s] = copy_len;
-                return;
+                return (0, 0);
             }
             if shadow.len() < copy_len
                 && upload_len <= copy_len
                 && shadow.as_slice() == &src_valid[..shadow.len()]
             {
                 let beg = shadow.len();
-                self.h_pad_block_table[d0 + beg..d0 + copy_len]
-                    .copy_from_slice(&src_valid[beg..copy_len]);
+                host[beg..copy_len].copy_from_slice(&src_valid[beg..copy_len]);
                 shadow.extend_from_slice(&src_valid[beg..copy_len]);
-                self.row_upload_starts[s] = beg;
-                self.row_upload_lens[s] = copy_len - beg;
-                self.last_row_bt_len[s] = copy_len;
-                return;
+                return (beg, copy_len - beg);
             }
-            let total = upload_len.max(shadow.len()).min(dst_stride);
+            let total = upload_len.max(shadow.len()).min(host.len());
             let mut first = total;
             for i in 0..total {
                 let tv = if i < copy_len { src_valid[i] } else { -1 };
@@ -222,11 +251,11 @@ impl StepDeviceStaging {
                     break;
                 }
             }
+            let mut last = total;
             if first == total {
-                self.row_upload_starts[s] = 0;
-                self.row_upload_lens[s] = 0;
+                first = 0;
+                last = 0;
             } else {
-                let mut last = total;
                 while last > first {
                     let i = last - 1;
                     let tv = if i < copy_len { src_valid[i] } else { -1 };
@@ -238,32 +267,45 @@ impl StepDeviceStaging {
                 }
                 let c_end = last.min(copy_len);
                 if first < c_end {
-                    self.h_pad_block_table[d0 + first..d0 + c_end]
-                        .copy_from_slice(&src_valid[first..c_end]);
+                    host[first..c_end].copy_from_slice(&src_valid[first..c_end]);
                 }
                 if c_end < last {
-                    self.h_pad_block_table[d0 + c_end..d0 + last].fill(-1);
+                    host[c_end..last].fill(-1);
                 }
-                self.row_upload_starts[s] = first;
-                self.row_upload_lens[s] = last - first;
             }
             shadow.clear();
             shadow.extend_from_slice(src_valid);
-            self.last_row_bt_len[s] = copy_len;
-            return;
+            return (first, last - first);
         }
-        if copy_len > 0 {
-            self.h_pad_block_table[d0..d0 + copy_len].copy_from_slice(src_valid);
+        host[..copy_len].copy_from_slice(src_valid);
+        host[copy_len..upload_len].fill(-1);
+        shadow.clear();
+        shadow.extend_from_slice(src_valid);
+        (0, upload_len)
+    }
+
+    // A slot can reside in multiple rows across micro-batches. Compare the
+    // actual pages, not just the stable slot ID or length. Invalidate even
+    // inactive rows on every change, including a shrink with no H2D payload.
+    pub(super) fn slot_replay_hits(
+        cached: &mut [i32],
+        row: usize,
+        slot: i32,
+        prev_row_len: usize,
+        shadow: Option<&[i32]>,
+        src: &[i32],
+    ) -> (bool, bool) {
+        let unchanged = shadow == Some(src);
+        if !unchanged {
+            for resident in cached.iter_mut() {
+                if *resident == slot {
+                    *resident = -1;
+                }
+            }
         }
-        if copy_len < upload_len {
-            self.h_pad_block_table[d0 + copy_len..d0 + upload_len].fill(-1);
-        }
-        self.row_upload_starts[s] = 0;
-        self.row_upload_lens[s] = upload_len;
-        self.bt_shadow[s].clear();
-        self.bt_shadow[s].extend_from_slice(src_valid);
-        self.bt_shadow_valid[s] = true;
-        self.last_row_bt_len[s] = copy_len;
+        let same_row = unchanged && cached[row] == slot && prev_row_len == src.len();
+        cached[row] = slot;
+        (unchanged, same_row)
     }
 
     /// Stages only the minimal changed range of sequence `slot` against `slot_bt_shadow[slot]`
@@ -279,11 +321,20 @@ impl StepDeviceStaging {
         let copy_len = src.len().min(dst_stride);
         let src_valid = &src[..copy_len];
         let d0 = s * dst_stride;
-        let (up_start, up_len) = if self.slot_bt_shadow_valid[slot] {
+        let prev_row_len = self.last_row_bt_len[s];
+        let (unchanged, same_resident) = Self::slot_replay_hits(
+            &mut self.row_cached_slot,
+            s,
+            slot as i32,
+            prev_row_len,
+            self.slot_bt_shadow_valid[slot].then_some(self.slot_bt_shadow[slot].as_slice()),
+            src_valid,
+        );
+        let (up_start, up_len) = if unchanged {
+            (0, 0)
+        } else if self.slot_bt_shadow_valid[slot] {
             let shadow = &mut self.slot_bt_shadow[slot];
-            if shadow.len() == copy_len && shadow.as_slice() == src_valid {
-                (0usize, 0usize)
-            } else if shadow.len() < copy_len && shadow.as_slice() == &src_valid[..shadow.len()] {
+            if shadow.len() < copy_len && shadow.as_slice() == &src_valid[..shadow.len()] {
                 let beg = shadow.len();
                 self.h_pad_block_table[d0 + beg..d0 + copy_len]
                     .copy_from_slice(&src_valid[beg..copy_len]);
@@ -338,9 +389,6 @@ impl StepDeviceStaging {
         self.row_upload_lens[s] = up_len;
         self.row_upload_target_slot[s] = if up_len > 0 { slot as i32 } else { -1 };
 
-        let prev_row_len = self.last_row_bt_len[s];
-        let same_resident =
-            up_len == 0 && self.row_cached_slot[s] == slot as i32 && prev_row_len == copy_len;
         if same_resident {
             self.row_d2d_slot[s] = -1;
             self.row_d2d_len[s] = 0;
@@ -350,7 +398,6 @@ impl StepDeviceStaging {
             self.row_d2d_len[s] = copy_len;
             self.row_d2d_clear_end[s] = prev_row_len.max(copy_len);
         }
-        self.row_cached_slot[s] = slot as i32;
         self.last_row_bt_len[s] = copy_len;
         self.bt_shadow_valid[s] = false;
     }
@@ -479,15 +526,17 @@ impl StepDeviceStaging {
         dummy_kv_block: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        if row_idx >= self.max_batch || src_row.len() > self.max_blocks_per_seq_cap {
+            bail!(
+                "block table row {row_idx} of length {} exceeds staging",
+                src_row.len()
+            );
+        }
         let off = row_idx * self.max_blocks_per_seq_cap;
         let dst = DeviceMutPtr::from_buf_offset(&self.d_block_table, off * 4);
-        if row_idx < self.last_row_bt_len.len() {
-            self.last_row_bt_len[row_idx] = self.last_row_bt_len[row_idx]
-                .max(src_row.len().max(1))
-                .min(self.max_blocks_per_seq_cap);
-            self.bt_shadow_valid[row_idx] = false;
-            self.row_cached_slot[row_idx] = -1;
-        }
+        self.last_row_bt_len[row_idx] = self.last_row_bt_len[row_idx].max(src_row.len().max(1));
+        self.bt_shadow_valid[row_idx] = false;
+        self.row_cached_slot[row_idx] = -1;
         if !src_row.is_empty() {
             ops_mem::memcpy_h2d_slice_async(dst, src_row, stream)
         } else {

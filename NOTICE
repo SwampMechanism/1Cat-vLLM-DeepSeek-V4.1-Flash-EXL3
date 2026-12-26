@@ -147,3 +147,63 @@ https://docs.nvidia.com/cuda/eula/index.html
 Distributors who publish portable archives must ensure compliance with the
 NVIDIA CUDA Toolkit EULA or publish `--thin` archives that rely on a
 user-installed NVIDIA CUDA 12 runtime.
+
+================================================================================
+3. DeepSeek tokenizer-derived Engram metadata (MIT License)
+================================================================================
+
+assets/engram-1214/engram_hash.bin is derived from DeepSeek's Flash 1214
+tokenizer and Engram conventions. Copyright (c) 2023 DeepSeek. See
+assets/engram-1214/LICENSE for the MIT terms and assets/engram-1214/README.md
+for provenance. Model weights and Engram embedding shards are not included.
+
+================================================================================
+4. SM70 FP16 verification kernels (Apache License, Version 2.0)
+================================================================================
+
+The FP16 local Top-K and tensor-core decode kernels, helpers and tests
+include Apache-2.0 contributions by Peuqui to 1CatAI/1CatRT:
+  FP16 local Top-K, PR #2006, cb5e7ebe807a5aceb450cdce40a0199231ab69a5
+  FP16 decode GEMM, PR #2012, 09325662d3bb64cd10289c58b425ddbd09efa653
+
+This fork modifies masked-row handling and the test cases, and integrates
+these files with its own build options and shape-specific dispatch in
+CMakeLists.txt, rejection_sampler.cu and fp16_hmma_decode.cu under csrc/sm70.
+See LICENSE for the Apache-2.0 terms.
+
+================================================================================
+5. SM70 EXL3 MUL1 routed experts (Apache License, Version 2.0)
+================================================================================
+
+Copyright contributors to the vLLM project.
+Portions of the H128 transform and MUL1 codebook arithmetic in
+csrc/sm70/kernels/moe/{moe_exl3.cu,exl3_strip.cuh} are adapted from
+philbert440/deepseek-v4.1-v100, revision bcb425fa112e68cdb617973a4b4d3a6de6c23f85,
+csrc/sm70_turbomind/ops/exl3_moe_sm70.cu. Modified for OneCat's mixed-bit
+strip layout, Volta register decode, route grouping, split-K, caller-owned
+scratch and ordered FP32 reduction. See LICENSE for the Apache-2.0 terms.
+
+The EXL3 trellis format and MUL1 codebook follow turboderp-org/exllamav3
+(revision 0ae901ba08387d3b5d4237af0bd2d798ad75d22c). Its notice follows:
+
+MIT License
+
+Copyright (c) 2025 Turboderp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

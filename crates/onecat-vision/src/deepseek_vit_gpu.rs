@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::ptr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
@@ -30,7 +30,9 @@ use super::{DeepseekV41VisionConfig, prepare_deepseek_v41_patches, unfold_channe
 const DSV41_VISION_CACHE_CAP: usize = 16;
 
 struct Dsv41Linear {
-    weight: DeviceBuffer,
+    // Keep the immutable FP16 projection in host RAM. One image-only device slot
+    // replaces ~925 MiB of permanent PP0 allocations on each 32 GiB V100.
+    weight: Vec<u8>,
     bias: Option<DeviceBuffer>,
     out_features: i32,
     in_features: i32,
@@ -95,13 +97,28 @@ impl DeepseekV41VisionTower {
                 cfg.text_hidden_size
             );
         }
-        let Ok(sf) = SafetensorsSource::open(model_dir) else {
-            return Ok(None);
+        let sf = match SafetensorsSource::open(model_dir) {
+            Ok(sf) => sf,
+            Err(e) if model_dir.join(".require-dsv41-vision").exists() => {
+                return Err(e.context("opening required Vision weights"));
+            }
+            Err(_) => return Ok(None),
         };
         if sf.meta("vision.patch_embed.proj.weight").is_none() {
             return Ok(None);
         }
 
+        ensure!(
+            (
+                cfg.hidden_size,
+                cfg.num_attention_heads,
+                cfg.num_hidden_layers
+            ) == (1024, 16, 32)
+                && (cfg.intermediate_size, cfg.patch_size, cfg.downsample_ratio) == (2816, 14, 3)
+                && cfg.text_hidden_size == 5120
+                && (4..=1024).contains(&cfg.max_image_tokens),
+            "unsupported DeepSeek-V4.1 ViT geometry"
+        );
         let dim = cfg.hidden_size as i32;
         let inter = cfg.intermediate_size as i32;
         let patch_dim = (3 * cfg.patch_size * cfg.patch_size) as i32;
@@ -160,8 +177,18 @@ impl DeepseekV41VisionTower {
         let image_end = load_fp16_buf(sess, &sf, "image_end", stream)?;
         let image_newline = load_fp16_buf(sess, &sf, "image_newline", stream)?;
         ops_mem::stream_sync(stream)?;
+        ensure!(
+            [&image_start, &image_end, &image_newline]
+                .iter()
+                .all(|x| x.len() == 2 * cfg.text_hidden_size)
+                && final_norm_w.len() == 2 * cfg.hidden_size
+                && blocks.iter().all(|b| b.norm1_w.len() == 2 * cfg.hidden_size
+                    && b.norm2_w.len() == 2 * cfg.hidden_size),
+            "invalid DeepSeek-V4.1 ViT norm or delimiter extent"
+        );
 
         info!(
+            image_only_weight_slot_bytes = aligner_w1.weight.len(),
             layers = cfg.num_hidden_layers,
             dim = cfg.hidden_size,
             heads = cfg.num_attention_heads,
@@ -305,9 +332,13 @@ impl DeepseekV41VisionTower {
         let d_mlp_gu = sess.alloc_buffer(n * 2 * inter * 2)?;
         let d_mlp_mid = sess.alloc_buffer(n * inter * 2)?;
 
+        // All copies and consumers are ordered on the same stream. The aligner
+        // has the largest matrix (5120×9216). Neither text nor cache hits enter here.
+        let slot = sess.alloc_buffer(self.aligner_w1.weight.len())?;
         // 1. Patch embedding -> FP32 stream 0.
         run_linear(
             sess,
+            &slot,
             &self.patch_proj,
             DevicePtr::from_buf(&d_patches),
             DeviceMutPtr::from_buf(&d_sub_out),
@@ -341,6 +372,7 @@ impl DeepseekV41VisionTower {
             )?;
             run_linear(
                 sess,
+                &slot,
                 &blk.wqkv,
                 DevicePtr::from_buf(&d_norm),
                 DeviceMutPtr::from_buf(&d_qkv),
@@ -392,6 +424,7 @@ impl DeepseekV41VisionTower {
             )?;
             run_linear(
                 sess,
+                &slot,
                 &blk.wo,
                 DevicePtr::from_buf(&d_attn_o),
                 DeviceMutPtr::from_buf(&d_sub_out),
@@ -427,6 +460,7 @@ impl DeepseekV41VisionTower {
             )?;
             run_linear(
                 sess,
+                &slot,
                 &blk.mlp_w1,
                 DevicePtr::from_buf(&d_norm),
                 DeviceMutPtr::from_buf(&d_mlp_gu),
@@ -443,6 +477,7 @@ impl DeepseekV41VisionTower {
             )?;
             run_linear(
                 sess,
+                &slot,
                 &blk.mlp_w2,
                 DevicePtr::from_buf(&d_mlp_mid),
                 DeviceMutPtr::from_buf(&d_sub_out),
@@ -496,6 +531,7 @@ impl DeepseekV41VisionTower {
         let d_align_out = sess.alloc_buffer(n_align * text_h * 2)?;
         run_linear(
             sess,
+            &slot,
             &self.aligner_w1,
             DevicePtr::from_buf(&d_unfold),
             DeviceMutPtr::from_buf(&d_align_mid),
@@ -510,6 +546,7 @@ impl DeepseekV41VisionTower {
         )?;
         run_linear(
             sess,
+            &slot,
             &self.aligner_w2,
             DevicePtr::from_buf(&d_align_mid),
             DeviceMutPtr::from_buf(&d_align_out),
@@ -557,17 +594,19 @@ impl DeepseekV41VisionTower {
 
 fn run_linear(
     sess: &Session,
+    slot: &DeviceBuffer,
     lin: &Dsv41Linear,
     input: DevicePtr,
     output: DeviceMutPtr,
     m: i32,
     stream: OnecatStream,
 ) -> Result<()> {
+    slot.copy_from_host_slice(&lin.weight, stream)?;
     ops_linear::gemm_fp16(
         sess,
         &OnecatGemmFp16Desc {
             a: input.as_ptr(),
-            b: lin.weight.as_ptr(),
+            b: slot.as_ptr(),
             bias: lin.bias.as_ref().map_or(ptr::null(), DeviceBuffer::as_ptr),
             c: output.as_mut_ptr(),
             m,
@@ -588,6 +627,13 @@ fn load_fp16_buf(
     name: &str,
     stream: OnecatStream,
 ) -> Result<DeviceBuffer> {
+    let fp16_bytes = read_fp16(sf, name)?;
+    let buf = sess.alloc_buffer(fp16_bytes.len())?;
+    buf.copy_from_host_slice(&fp16_bytes, stream)?;
+    Ok(buf)
+}
+
+fn read_fp16(sf: &SafetensorsSource, name: &str) -> Result<Vec<u8>> {
     let meta = sf
         .meta(name)
         .with_context(|| format!("missing DeepSeek-V4.1 vision tensor '{name}'"))?;
@@ -598,9 +644,7 @@ fn load_fp16_buf(
         SourceDtype::F32 => f32_to_fp16_vec(&raw)?,
         other => bail!("unsupported vision tensor dtype {other:?} for '{name}'"),
     };
-    let buf = sess.alloc_buffer(fp16_bytes.len())?;
-    buf.copy_from_host_slice(&fp16_bytes, stream)?;
-    Ok(buf)
+    Ok(fp16_bytes)
 }
 
 fn load_linear(
@@ -612,9 +656,20 @@ fn load_linear(
     has_bias: bool,
     stream: OnecatStream,
 ) -> Result<Dsv41Linear> {
-    let weight = load_fp16_buf(sess, sf, &format!("{prefix}.weight"), stream)?;
+    let name = format!("{prefix}.weight");
+    ensure!(
+        sf.meta(&name)
+            .is_some_and(|m| m.shape == [out_features as usize, in_features as usize]),
+        "invalid or missing {name}: expected [{out_features}, {in_features}]"
+    );
+    let weight = read_fp16(sf, &name)?;
     let bias = if has_bias {
-        Some(load_fp16_buf(sess, sf, &format!("{prefix}.bias"), stream)?)
+        let buf = load_fp16_buf(sess, sf, &format!("{prefix}.bias"), stream)?;
+        ensure!(
+            buf.len() == 2 * out_features as usize,
+            "invalid {prefix}.bias"
+        );
+        Some(buf)
     } else {
         None
     };

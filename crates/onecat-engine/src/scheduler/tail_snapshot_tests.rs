@@ -260,7 +260,7 @@ fn a_checkpoint_evicted_after_the_cut_was_chosen_is_not_saved_in_that_pass() {
     // Back to the start of a prompt whose first checkpoint, 96, is still cached.
     s.running[0].prompt_processed = 0;
     s.running[0].checkpoint_targets = vec![96, 144];
-    let (chunk, passed) = s.choose_prefill_chunk(0, 150, 4096);
+    let (chunk, passed) = s.choose_prefill_chunk(0, s.running[0].prompt_processed, 150, 4096);
     assert_eq!((chunk, passed), (150, Some(144)));
     let hash = s.checkpoint_hash(&s.running[0].req, 96).unwrap();
     s.hybrid_cache.as_mut().unwrap().invalidate_hash(hash);

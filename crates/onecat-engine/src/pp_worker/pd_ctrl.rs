@@ -1,10 +1,9 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Dedicated Sideband TCP PD Control Plane (Stage 0 <-> Stages 1..PP-1).
 //
 // Operates on `pp_master_port + 1` completely decoupled from the hot-path `TAG_STEP`/`TAG_TOKENS`
-// pipeline so cross-cluster IB RDMA KV transfers (`PdStageXferPool`) overlap 100% with active
-// Decode CUDA-Graph execution on Stages 0..PP-1 with ZERO Decode stall or frame interleaving.
+// pipeline. The transport needs a compatible stage backend: the INT8/DCP
+// exporter from the release cannot read striped FP16 MLA or paired PP2 state.
 
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -15,10 +14,30 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use tracing::{info, warn};
 
-use super::pd_xfer::PdStageXferPool;
-use super::wire::{
-    WireReader, WireWriter, connect_with_retry, parse_master_port, read_frame, write_frame,
-};
+use super::wire::{WireReader, WireWriter, connect_with_retry, read_frame, write_frame};
+
+/// Stage-local KV transfer boundary, independent of the model's physical layout.
+/// No exporter is registered for the colocated PP2 profile.
+pub trait PdStageTransfer: Send + Sync {
+    fn tp_size(&self) -> usize;
+    fn connect_peer(
+        &self,
+        peer_id: u64,
+        is_prefill: bool,
+        uids: &[[u8; ONECAT_NCCL_ID_BYTES]],
+    ) -> Result<()>;
+    fn disconnect_peer(&self, peer_id: u64) -> Result<()>;
+    /// Returns (bytes transferred, elapsed microseconds).
+    fn transfer_kv_and_slot(
+        &self,
+        peer_id: u64,
+        is_send: bool,
+        state_slot: i32,
+        include_dspark: bool,
+        vblocks: Vec<i32>,
+    ) -> Result<(u64, u64)>;
+    fn shutdown(&self);
+}
 
 const TAG_PD_HELLO: u8 = 20;
 const TAG_PD_CONNECT: u8 = 21;
@@ -36,7 +55,12 @@ pub struct PdClusterTransferReport {
 
 /// Derives the sideband PD control TCP port (`pp_master_port + 1`).
 pub(crate) fn pd_ctrl_port(pp_master: Option<&str>) -> Result<u16> {
-    let base = parse_master_port(pp_master)?;
+    let base = pp_master
+        .and_then(|m| m.rsplit_once(':'))
+        .map(|(_, p)| p.parse::<u16>())
+        .transpose()
+        .context("invalid PP master port")?
+        .unwrap_or(29500);
     base.checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("PD control port overflow from --pp-master port {base}"))
 }
@@ -54,7 +78,7 @@ pub(crate) fn pd_ctrl_master_addr(pp_master: &str) -> Result<String> {
 /// Stage-0 cluster-wide PD IB RDMA transport coordinator (safe to call concurrently with
 /// `pp_coordinator_loop` running nonstop CUDA-Graph Decode!).
 pub struct PdClusterTransport {
-    stage0_xfer: Arc<PdStageXferPool>,
+    stage0_xfer: Arc<dyn PdStageTransfer>,
     peer_ctrl: Mutex<Vec<TcpStream>>, // ordered [stage 1, ..., stage pp_size - 1]
     pp_size: usize,
     tp_size: usize,
@@ -65,7 +89,7 @@ pub struct PdClusterTransport {
 
 impl PdClusterTransport {
     /// Binds Stage 0's sideband PD control listener on `pp_master_port + 1` before workers boot.
-    pub(crate) fn bind_listener(pp_master: Option<&str>) -> Result<TcpListener> {
+    pub fn bind_listener(pp_master: Option<&str>) -> Result<TcpListener> {
         let port = pd_ctrl_port(pp_master)?;
         let addr = format!("0.0.0.0:{port}");
         let listener = TcpListener::bind(&addr)
@@ -75,9 +99,9 @@ impl PdClusterTransport {
     }
 
     /// Accepts sideband connections from Stages `1..pp_size-1` and constructs the cluster transport.
-    pub(crate) fn accept_stages(
+    pub fn accept_stages(
         listener: TcpListener,
-        stage0_xfer: Arc<PdStageXferPool>,
+        stage0_xfer: Arc<dyn PdStageTransfer>,
         pp_size: usize,
         tp_size: usize,
         dcp_size: usize,
@@ -251,7 +275,7 @@ impl PdClusterTransport {
         let mut total_bytes = 0u64;
         let mut first_err: Option<anyhow::Error> = None;
         match s0_res {
-            Ok(st) => total_bytes = total_bytes.saturating_add(st.bytes),
+            Ok((bytes, _)) => total_bytes = total_bytes.saturating_add(bytes),
             Err(e) => first_err = Some(e),
         }
 
@@ -275,7 +299,7 @@ impl PdClusterTransport {
         })
     }
 
-    /// Signals shutdown to Stages `1..PP-1` sideband workers and joins Stage 0's `PdStageXferPool`.
+    /// Signals shutdown to Stages `1..PP-1` and joins Stage 0's transfer backend.
     pub fn shutdown(&self) {
         if let Ok(mut peers) = self.peer_ctrl.lock() {
             for sock in peers.iter_mut() {
@@ -288,10 +312,10 @@ impl PdClusterTransport {
 }
 
 /// Spawns the non-zero PP stage sideband PD control loop (`onecat-pp{stage}-pd-ctrl`).
-pub(crate) fn spawn_stage_pd_ctrl_worker(
+pub fn spawn_stage_pd_ctrl_worker(
     pp_stage: usize,
     pp_master: &str,
-    xfer_pool: Arc<PdStageXferPool>,
+    xfer_pool: Arc<dyn PdStageTransfer>,
 ) -> Result<JoinHandle<()>> {
     let addr = pd_ctrl_master_addr(pp_master)?;
     let tp_size = xfer_pool.tp_size();
@@ -339,15 +363,13 @@ pub(crate) fn spawn_stage_pd_ctrl_worker(
                     TAG_PD_TRANSFER => {
                         let res = decode_pd_transfer(&payload).and_then(
                             |(peer_id, is_send, state_slot, include_dspark, vblocks)| {
-                                xfer_pool
-                                    .transfer_kv_and_slot(
-                                        peer_id,
-                                        is_send,
-                                        state_slot,
-                                        include_dspark,
-                                        vblocks,
-                                    )
-                                    .map(|st| (st.bytes, st.elapsed_us))
+                                xfer_pool.transfer_kv_and_slot(
+                                    peer_id,
+                                    is_send,
+                                    state_slot,
+                                    include_dspark,
+                                    vblocks,
+                                )
                             },
                         );
                         if send_pd_ack(&mut sock, res).is_err() {

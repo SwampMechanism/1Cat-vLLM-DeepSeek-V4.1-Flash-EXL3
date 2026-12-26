@@ -25,7 +25,8 @@ mod leviathan;
 mod shortlist;
 mod spec;
 use self::shortlist::try_gather_shortlist;
-pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
+#[cfg(test)]
+pub(crate) use self::shortlist::{Shortlist, shortlist_for};
 #[cfg(test)]
 mod tests;
 
@@ -34,7 +35,6 @@ use self::spec::upload_staged_row_params;
 pub(in crate::engine) use self::spec::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
 };
-pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
 pub(in crate::engine) const SPARSE_TOPK_PACK_STRIDE: usize =

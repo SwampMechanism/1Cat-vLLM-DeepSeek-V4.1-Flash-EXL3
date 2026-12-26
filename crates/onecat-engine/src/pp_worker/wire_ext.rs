@@ -1,45 +1,121 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Copyright (c) 2025-2026 1CatAI and contributors
+// SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Backwards-Clean PP Wire Extensions (Logit Bias, Token Bitmasks & Logprobs).
 
 use anyhow::{Result, bail};
 
 use crate::request::TokenLogprobInfo;
+use crate::scheduler::PenaltyHistoryCsr;
+use std::sync::Arc;
 
-use super::block_table_sync::BlockTableDelta;
-use super::wire_codec::{PpStepWire, WireReader, WireWriter};
+use super::q_layout::{PACKET, WORDS};
+use super::wire_codec::{PpStepWire, StageStepReply, WireReader, WireWriter};
+
+impl PartialEq for StageStepReply {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (
+                Self::Standard {
+                    tokens: t1,
+                    logprobs: l1,
+                },
+                Self::Standard {
+                    tokens: t2,
+                    logprobs: l2,
+                },
+            ) => t1 == t2 && logprobs_bits_eq(l1, l2),
+            (
+                Self::PrefillDspark {
+                    tokens: t1,
+                    drafts: d1,
+                    logprobs: l1,
+                },
+                Self::PrefillDspark {
+                    tokens: t2,
+                    drafts: d2,
+                    logprobs: l2,
+                },
+            ) => t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2),
+            (
+                Self::Verify6Dspark {
+                    groups: g1,
+                    paired_horizon: p1,
+                    accepted_counts: c1,
+                    accepted_tokens: t1,
+                    new_drafts: d1,
+                    logprobs: l1,
+                },
+                Self::Verify6Dspark {
+                    groups: g2,
+                    paired_horizon: p2,
+                    accepted_counts: c2,
+                    accepted_tokens: t2,
+                    new_drafts: d2,
+                    logprobs: l2,
+                },
+            ) => {
+                g1 == g2 && p1 == p2 && c1 == c2 && t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn read_proposal(r: &mut WireReader<'_>, last: bool, id: u32) -> Result<Vec<u32>> {
+    let rows = match id {
+        super::wire::B1_TRIAL_ID if cfg!(feature = "pp-sparse-q") => 1,
+        super::paired_rows::PAIR_ID if cfg!(feature = "pp-c4-target") => 2,
+        _ => bail!("unexpected PP proposal"),
+    };
+    if !last {
+        bail!("unexpected PP proposal")
+    }
+    read_q_words(r, rows * WORDS)
+}
+
+pub(super) fn read_groups(r: &mut WireReader<'_>, present: bool) -> Result<Vec<u32>> {
+    if !present {
+        return Ok(Vec::new());
+    }
+    if !cfg!(feature = "pp-sparse-q") {
+        bail!("unexpected PP proposal response");
+    }
+    let groups = read_q_words(r, PACKET)?;
+    #[cfg(feature = "pp-wide-q")]
+    if groups[0] != super::q_layout::BRANCH {
+        bail!("missing conditional Q32 response");
+    }
+    Ok(groups)
+}
+
+fn read_q_words(r: &mut WireReader<'_>, expected: usize) -> Result<Vec<u32>> {
+    if r.u32()? as usize != expected {
+        bail!("invalid PP proposal size");
+    }
+    let bytes = r.take(expected * size_of::<u32>())?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
+}
 
 const EXT_LOGIT_BIAS: u8 = 1 << 0;
 const EXT_TOKEN_MASK: u8 = 1 << 1;
 const EXT_LOGPROBS: u8 = 1 << 2;
-const EXT_STATE_COPIES: u8 = 1 << 3;
-const EXT_BLOCK_TABLE_DELTA: u8 = 1 << 4;
-const EXT_PENALTY_SEEDS: u8 = 1 << 5;
-const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
-    | EXT_TOKEN_MASK
-    | EXT_LOGPROBS
-    | EXT_STATE_COPIES
-    | EXT_BLOCK_TABLE_DELTA
-    | EXT_PENALTY_SEEDS;
+const EXT_PENALTY_CSR: u8 = 1 << 3;
+const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS | EXT_PENALTY_CSR;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
 pub(crate) struct PpStepResult {
     pub accepted_per_seq: Vec<Vec<i32>>,
     pub logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
-    pub is_dspark_round: bool,
-    /// Positions the verify round of each sequence checked (its draft tokens plus the current
-    /// one); `0` for a sequence that decoded without a round. Empty when no sequence ran one.
-    pub verify_len_per_seq: Vec<usize>,
-}
-
-/// Draft tokens of the widest verify round of a step (every round of a step has the same width
-/// except results a drained pipeline kept from an earlier round); `0` without a round.
-pub(crate) fn widest_draft_count(verify_len_per_seq: &[usize]) -> usize {
-    verify_len_per_seq
-        .iter()
-        .max()
-        .map_or(0, |len| len.saturating_sub(1))
+    /// Per-row verified draft width (K-1); zero for ordinary rows. May be
+    /// empty for an entirely regular step. Not part of the network protocol.
+    pub draft_widths: Vec<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -48,16 +124,10 @@ pub(super) struct StepWireExtensions {
     pub(super) token_mask_bitmasks: Vec<Option<Vec<u32>>>,
     pub(super) want_logprobs: Vec<bool>,
     pub(super) top_logprobs: Vec<usize>,
-    pub(super) restore_state_copies: Vec<(i32, i32)>,
-    pub(super) save_state_copies: Vec<(i32, i32)>,
-    pub(super) block_table_deltas: Vec<BlockTableDelta>,
-    pub(super) penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
+    pub(super) penalty_csr: Option<Arc<PenaltyHistoryCsr>>,
 }
 
-pub(super) fn step_extensions_wire_capacity(
-    s: &PpStepWire,
-    bt_deltas: Option<&[BlockTableDelta]>,
-) -> usize {
+pub(super) fn step_extensions_wire_capacity(s: &PpStepWire) -> usize {
     let mut cap = 0usize;
     if !s.logit_bias.is_empty() {
         cap += 4 + s.logit_bias.iter().map(|b| 4 + b.len() * 8).sum::<usize>();
@@ -72,35 +142,15 @@ pub(super) fn step_extensions_wire_capacity(
     if !s.want_logprobs.is_empty() || !s.top_logprobs.is_empty() {
         cap += 8 + s.want_logprobs.len() + s.top_logprobs.len() * 4;
     }
-    if !s.restore_state_copies.is_empty() || !s.save_state_copies.is_empty() {
-        cap += 8 + (s.restore_state_copies.len() + s.save_state_copies.len()) * 8;
-    }
-    if let Some(deltas) = bt_deltas
-        && !deltas.is_empty()
-    {
-        cap += 4 + deltas
-            .iter()
-            .map(|d| 16 + d.changed.len() * 4)
-            .sum::<usize>();
-    }
-    if !s.penalty_history_seeds.is_empty() {
-        cap += 4 + s
-            .penalty_history_seeds
-            .iter()
-            .map(|(_, entries)| 8 + entries.len() * 8)
-            .sum::<usize>();
+    if let Some(csr) = &s.penalty_csr {
+        cap += 12 + 4 * (csr.offsets.len() + csr.ids.len() + csr.counts.len());
     }
     if cap > 0 { cap + 1 } else { 0 }
 }
 
 /// Appends optional trailing `PpStepWire` extension sections (`logit_bias`, `token_mask_bitmasks`,
-/// `want_logprobs`/`top_logprobs`, `restore_state_copies`/`save_state_copies`, `block_table_deltas`).
-/// Writes 0 extra bytes when all extension vectors are empty.
-pub(super) fn encode_step_extensions(
-    w: &mut WireWriter,
-    s: &PpStepWire,
-    bt_deltas: Option<&[BlockTableDelta]>,
-) {
+/// `want_logprobs`/`top_logprobs`, `penalty_csr`). Writes 0 extra bytes when absent.
+pub(super) fn encode_step_extensions(w: &mut WireWriter, s: &PpStepWire) {
     let mut flags = 0u8;
     if !s.logit_bias.is_empty() {
         flags |= EXT_LOGIT_BIAS;
@@ -111,14 +161,8 @@ pub(super) fn encode_step_extensions(
     if !s.want_logprobs.is_empty() || !s.top_logprobs.is_empty() {
         flags |= EXT_LOGPROBS;
     }
-    if !s.restore_state_copies.is_empty() || !s.save_state_copies.is_empty() {
-        flags |= EXT_STATE_COPIES;
-    }
-    if bt_deltas.is_some_and(|d| !d.is_empty()) {
-        flags |= EXT_BLOCK_TABLE_DELTA;
-    }
-    if !s.penalty_history_seeds.is_empty() {
-        flags |= EXT_PENALTY_SEEDS;
+    if s.penalty_csr.is_some() && s.has_penalties() {
+        flags |= EXT_PENALTY_CSR;
     }
     if flags == 0 {
         return;
@@ -156,45 +200,55 @@ pub(super) fn encode_step_extensions(
             w.u32(top_k as u32);
         }
     }
-    if flags & EXT_STATE_COPIES != 0 {
-        w.u32(s.restore_state_copies.len() as u32);
-        for &(src, dst) in &s.restore_state_copies {
-            w.i32(src);
-            w.i32(dst);
-        }
-        w.u32(s.save_state_copies.len() as u32);
-        for &(src, dst) in &s.save_state_copies {
-            w.i32(src);
-            w.i32(dst);
-        }
-    }
-    if flags & EXT_BLOCK_TABLE_DELTA != 0
-        && let Some(deltas) = bt_deltas
+    if flags & EXT_PENALTY_CSR != 0
+        && let Some(csr) = &s.penalty_csr
     {
-        w.u32(deltas.len() as u32);
-        for d in deltas {
-            w.i32(d.slot);
-            w.u32(d.total_len);
-            w.u32(d.diff_start);
-            w.vec_i32(&d.changed);
-        }
+        w.vec_i32(&csr.offsets);
+        w.vec_i32(&csr.ids);
+        w.vec_i32(&csr.counts);
     }
-    if flags & EXT_PENALTY_SEEDS != 0 {
-        w.u32(s.penalty_history_seeds.len() as u32);
-        for (slot, entries) in &s.penalty_history_seeds {
-            w.i32(*slot);
-            w.u32(entries.len() as u32);
-            for &(tok_id, cnt) in entries {
-                w.i32(tok_id);
-                w.i32(cnt);
+}
+
+fn decode_penalty_csr(r: &mut WireReader<'_>, num_seqs: usize) -> Result<PenaltyHistoryCsr> {
+    // Check both the declared extent and the remaining bytes before allocating each vector.
+    let mut read_vec = |expected: usize| -> Result<Vec<i32>> {
+        let len = r.u32()? as usize;
+        if len != expected || len > r.remaining() / 4 {
+            bail!("invalid PP penalty CSR length {len}, expected {expected}");
+        }
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            let value = r.i32()?;
+            if value < 0 {
+                bail!("negative PP penalty CSR value");
             }
+            values.push(value);
         }
+        Ok(values)
+    };
+    let offsets = read_vec(num_seqs + 1)?;
+    if offsets[0] != 0 || offsets.windows(2).any(|w| w[0] > w[1]) {
+        bail!("invalid PP penalty CSR offsets");
     }
+    let entries = offsets[num_seqs] as usize;
+    let ids = read_vec(entries)?;
+    let counts = read_vec(entries)?;
+    if r.remaining() != 0 {
+        bail!("trailing bytes after PP penalty CSR");
+    }
+    Ok(PenaltyHistoryCsr {
+        offsets,
+        ids,
+        counts,
+    })
 }
 
 /// Decodes optional trailing `PpStepWire` extensions. Backwards-clean: returns empty vectors
 /// when the frame ends immediately after `prefix_deltas` (`remaining == 0`).
-pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireExtensions> {
+pub(super) fn decode_step_extensions(
+    r: &mut WireReader<'_>,
+    num_seqs: usize,
+) -> Result<StepWireExtensions> {
     if r.remaining() == 0 {
         return Ok(StepWireExtensions::default());
     }
@@ -277,83 +331,8 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
         ext.want_logprobs = want;
         ext.top_logprobs = top;
     }
-
-    if flags & EXT_STATE_COPIES != 0 {
-        let n_restore = r.u32()? as usize;
-        if n_restore > r.remaining() / 8 {
-            bail!(
-                "wire frame truncated for restore_state_copies len {n_restore} (remaining {} bytes)",
-                r.remaining()
-            );
-        }
-        let mut restore = Vec::with_capacity(n_restore);
-        for _ in 0..n_restore {
-            restore.push((r.i32()?, r.i32()?));
-        }
-        let n_save = r.u32()? as usize;
-        if n_save > r.remaining() / 8 {
-            bail!(
-                "wire frame truncated for save_state_copies len {n_save} (remaining {} bytes)",
-                r.remaining()
-            );
-        }
-        let mut save = Vec::with_capacity(n_save);
-        for _ in 0..n_save {
-            save.push((r.i32()?, r.i32()?));
-        }
-        ext.restore_state_copies = restore;
-        ext.save_state_copies = save;
-    }
-
-    if flags & EXT_BLOCK_TABLE_DELTA != 0 {
-        let n_bt = r.u32()? as usize;
-        if n_bt > r.remaining() / 16 {
-            bail!(
-                "wire frame truncated for block_table_deltas len {n_bt} (remaining {} bytes)",
-                r.remaining()
-            );
-        }
-        let mut deltas = Vec::with_capacity(n_bt);
-        for _ in 0..n_bt {
-            let slot = r.i32()?;
-            let total_len = r.u32()?;
-            let diff_start = r.u32()?;
-            let changed = r.vec_i32()?;
-            deltas.push(BlockTableDelta {
-                slot,
-                total_len,
-                diff_start,
-                changed,
-            });
-        }
-        ext.block_table_deltas = deltas;
-    }
-
-    if flags & EXT_PENALTY_SEEDS != 0 {
-        let n_slots = r.u32()? as usize;
-        if n_slots > r.remaining() / 8 {
-            bail!(
-                "wire frame truncated for penalty_history_seeds len {n_slots} (remaining {} bytes)",
-                r.remaining()
-            );
-        }
-        let mut seeds = Vec::with_capacity(n_slots);
-        for _ in 0..n_slots {
-            let slot = r.i32()?;
-            let n_entries = r.u32()? as usize;
-            if n_entries > r.remaining() / 8 {
-                bail!(
-                    "wire frame truncated for penalty_history_seeds entries {n_entries} (remaining {} bytes)",
-                    r.remaining()
-                );
-            }
-            let mut entries = Vec::with_capacity(n_entries);
-            for _ in 0..n_entries {
-                entries.push((r.i32()?, r.i32()?));
-            }
-            seeds.push((slot, entries));
-        }
-        ext.penalty_history_seeds = seeds;
+    if flags & EXT_PENALTY_CSR != 0 {
+        ext.penalty_csr = Some(Arc::new(decode_penalty_csr(r, num_seqs)?));
     }
 
     Ok(ext)
@@ -455,14 +434,15 @@ pub(super) fn logprobs_bits_eq(
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct StageReadyReport {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
-    pub(super) num_prefix_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
+    pub(super) c4_ready: bool,
     pub(super) has_dspark: bool,
     pub(super) boot_s: f64,
     pub(super) pread_h2d_s: f64,
@@ -472,9 +452,48 @@ pub(super) struct StageReadyReport {
     pub(super) total_file_bytes: u64,
 }
 
+/// Preserve the base report and its optional paired-row capability. Only the
+/// minimum resident bank on this stage is safe to advertise to the scheduler.
+#[derive(Debug, Clone)]
+pub(super) struct StageReadiness {
+    report: StageReadyReport,
+    pub(super) window_slots: usize,
+}
+
+impl std::ops::Deref for StageReadiness {
+    type Target = StageReadyReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.report
+    }
+}
+
 impl StageReadyReport {
+    pub(super) fn with_window_slots(self, window_slots: usize) -> StageReadiness {
+        StageReadiness {
+            report: self,
+            window_slots,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn encode(&self) -> Vec<u8> {
-        let mut w = WireWriter::with_capacity(232);
+        self.clone()
+            .with_window_slots(onecat_plan::exl3::WINDOW_CHECKPOINTS)
+            .encode()
+    }
+
+    #[cfg(test)]
+    pub(super) fn decode(buf: &[u8]) -> Result<Self> {
+        Ok(StageReadiness::decode(buf)?.report)
+    }
+}
+
+const MLA_SLOTS_ID: u32 = u32::from_le_bytes(*b"MLA1");
+
+impl StageReadiness {
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::with_capacity(224);
         w.u64(self.usable_kv_blocks as u64);
         w.u64(self.usable_gdn_slots as u64);
         w.i32(self.graph_max_kv_len);
@@ -498,7 +517,15 @@ impl StageReadyReport {
         w.f64(self.repack_s);
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
-        w.u32(self.num_prefix_slots as u32);
+        if self.window_slots > onecat_plan::exl3::WINDOW_CHECKPOINTS {
+            w.u32(MLA_SLOTS_ID);
+            w.u32(self.window_slots as u32);
+        }
+        // Legacy readers ignore the suffix. A missing or unknown capability
+        // never authorizes combining frames on the sender.
+        if self.c4_ready {
+            w.u32(super::paired_rows::PAIR_ID);
+        }
         w.buf
     }
 
@@ -531,15 +558,17 @@ impl StageReadyReport {
         let repack_s = r.f64()?;
         let graph_s = r.f64()?;
         let total_file_bytes = r.u64()?;
-        let num_prefix_slots = if r.remaining() >= 4 {
-            r.u32()? as usize
-        } else {
-            0
+        // A legacy EXL3 peer with prefix caching has exactly the base bank.
+        let window_slots = match r.remaining() {
+            0 | 4 => onecat_plan::exl3::WINDOW_CHECKPOINTS,
+            8 | 12 if r.u32()? == MLA_SLOTS_ID => r.u32()? as usize,
+            _ => bail!("invalid PP stage readiness extension"),
         };
-        Ok(Self {
+        let c4_ready = r.remaining() == 4 && r.u32()? == super::paired_rows::PAIR_ID;
+        Ok(StageReadyReport {
+            c4_ready,
             usable_kv_blocks,
             usable_gdn_slots,
-            num_prefix_slots,
             graph_max_kv_len,
             captured_buckets,
             captured_verify_buckets,
@@ -551,19 +580,31 @@ impl StageReadyReport {
             repack_s,
             graph_s,
             total_file_bytes,
-        })
+        }
+        .with_window_slots(window_slots))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_draft_count_of_a_step_follows_the_verify_rounds_it_ran() {
-        assert_eq!(widest_draft_count(&[]), 0);
-        assert_eq!(widest_draft_count(&[0, 0]), 0);
-        assert_eq!(widest_draft_count(&[3]), 2);
-        assert_eq!(widest_draft_count(&[7, 0, 5]), 6);
+#[test]
+fn stage_window_slots_roundtrip_with_and_without_paired_rows() -> Result<()> {
+    for c4_ready in [false, true] {
+        let base = StageReadyReport {
+            c4_ready,
+            ..Default::default()
+        };
+        let legacy = base.encode();
+        for slots in [onecat_plan::exl3::WINDOW_CHECKPOINTS, 17, 121, 256] {
+            let frame = base.clone().with_window_slots(slots).encode();
+            let decoded = StageReadiness::decode(&frame)?;
+            assert_eq!(decoded.window_slots, slots);
+            assert_eq!(decoded.c4_ready, c4_ready);
+            if slots == onecat_plan::exl3::WINDOW_CHECKPOINTS {
+                assert_eq!(frame, legacy);
+            } else {
+                assert_eq!(frame.len(), legacy.len() + 8);
+                assert!(StageReadiness::decode(&frame[..frame.len() - 1]).is_err());
+            }
+        }
     }
+    Ok(())
 }
