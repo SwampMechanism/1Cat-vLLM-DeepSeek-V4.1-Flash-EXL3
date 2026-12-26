@@ -4,7 +4,7 @@
 
 This is an experimental V2 profile for a **specific 1214 derivative**, not a conversion of a dense checkpoint or a general EXL3 loader. Only the **backbone routed experts** use mixed-rate EXL3 MUL1. Keep the other backbone weights, shared path and the separate DSpark5 sidecar in their checkpoint formats. The measured run used FP16 KV, native sparse attention with `index_topk=512`, and dynamic sampled verification. The sampling parameter `top_k=64` is unrelated to the attention budget.
 
-The fork started at `9dd65715389f0fa4dcf8be2f3f204a9fb962ca32`. The current port integrates [1CatRT `b5c907b`](https://github.com/1CatAI/1CatRT/commit/b5c907b03fac8e86cfd7f466c75d5e164a747d94) with the 1214 runner. Do not copy this runner over a different DCP implementation. The **whole-model** comparisons below are within this development line, not against upstream, other quantizations or other engines. The earlier operator-only comparison is labelled separately. The tested input averages 2.90 bits per routed weight (codes only), not per model weight. Neither the checkpoint nor any prebuilt artifacts are included.
+The fork started at `9dd65715389f0fa4dcf8be2f3f204a9fb962ca32`. This tree integrates [1CatRT `dda0dd0e`](https://github.com/1CatAI/1CatRT/commit/dda0dd0ef416697d28b19a355f2cc60cf89420aa) with the 1214 runner from [Atlas `58cd5a8`](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/commit/58cd5a867e7adc27babb8ff54804961649da941f). See the [ABI 20401 experiment matrix](1214-abi20401.md) for additional, separately gated paths. Do not copy this runner over a different DCP implementation. The **whole-model** comparisons below are within this development line, not against upstream, other quantizations or other engines. The earlier operator-only comparison is labelled separately. The tested input averages 2.90 bits per routed weight (codes only), not per model weight. Neither the checkpoint nor any prebuilt artifacts are included.
 
 ## From checkpoint to a serving model
 
@@ -32,9 +32,22 @@ The starting point was a V2 checkout with a DeepSeek runner but **no routed EXL3
 
 The ungrouped default build uses the split scan and reduction from upstream [#1893](https://github.com/1CatAI/1CatRT/pull/1893). The **grouped profile below** still uses the [persistent Markov grid](../csrc/sm70/kernels/spec_decode/v41_markov_persistent.cuh) and its non-cooperative rendezvous. The upstream PP4 hang under concurrent NCCL work was not reproduced on this PP2 host. The split path is not a drop-in replacement: it must carry group winners and their proposal masses through both phases. Progress under contention is not established.
 
+### Opt-in experiments (not part of the measured profile)
+
+Start from the profile below. Use a clean build directory per variant, change **one** option at a time, keep PP2 × TP4, the same `.1cw` packs, native FP16 LM head and DSpark5. The following options are off by default. They do not change the pack or select another ABI within this tree. Keep the exact CLI/library pair together across both stages.
+
+| Build delta | Selection and control | What to check before measuring |
+|---|---|---|
+| CMake `-DONECAT_PROPOSAL_STEP=ON` | Proposal builds only. One stream-ordered grid per transition; the last CTA exchanges winners, other CTAs retire. No per-step host synchronization. Keep the 80-way partition, tile order, per-workspace counter, conditional Q16/Q32 packets and shadow record. | `test_markov_tile4` checks the captured node chain, IDs, score bits and counter wrap. Run `test_markov_groups` on **each** TP4 mesh. The peer polls still require progress on every rank. Check contention and round time, not just the number of launches. |
+| CMake `-DONECAT_EXL3_PANEL32=ON` | Standard TP4 EXL3 prefill only, H5120, I512/640, top-6, policy 0, actual unsplit chunk >256. One unpack feeds up to four eight-row groups. Short tails skip inactive groups within the same MT32 kernel, so they still pay its register cost. Policy 11 is the MT16 control at these sizes. | `test_exl3`: tile counts, eager/replay, mixed rates and exact FP32 parity. Check distribution of per-expert hits, active tiles and cold/follow-up TTFT. A tile count reduction alone does not imply a speedup. |
+| CMake `-DONECAT_EXL3_ZIP4_W13=ON` or `-DONECAT_EXL3_ZIP4_W2=ON` | Requires both CMake `ONECAT_EXL3_FLOW_ZIP` and Cargo `onecat-models/exl3-flow-zip` in the runner. Only K2/K3/K4 in the two-wave M5/M6 projections. Four compressed packets, on-demand activations; I640 W2 has a two-packet tail. K2.5/K5 keep the scalar reader. | `test_exl3_flow` on both widths, including graph replay, routing, weights, partials and final sums. Isolate W13 from W2 before combining. |
+| Append `,onecat-models/engram-assoc4` to `feat` | Four-way LRU instead of direct mapping for both Engram readers. Same 2²⁰ rows and 8 MiB directory per table, 544 MiB in total. Reader scheduling, file validation, rollback and row encoding are unchanged. | Run the model crate's Engram tests with and without this feature. Compare misses, I/O wait and round latency on the same routes, with matched cache state. |
+
+Design references: [OneCatRT Wave 11](https://github.com/1CatAI/1CatRT/commit/699c5369c3763f735007aa766f5c46324238c1e3) for per-transition last-CTA reduction and four-packet prefetch, [PLI](https://github.com/ProprietaryLegal/Volta-8X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-8xV100-SXM2-PP2xTP4/commit/a3dde207cc51a46373e24e435db6cd37034fdce3) for wider panel reuse, [Voltaseek](https://github.com/luis-7654/voltaseek/commit/f008ae15c3fe009a316aace6ede48de8fe212dd6) for collision-tolerant Engram caching. The implementations here extend the local operators; donor measurements are not measurements of these variants.
+
 ## Rebuild the measured profile
 
-The current **ABI 20317** profile combines two-wave expert execution and exact candidate selection with conditional Q32 verification and restored-prefix prefill on G3 with [S10, S11 and C16](1214-short-paths.md) and [Vision](1214-vision.md). For the earlier G3 + S10/S11/C16 build, use [its source and recipe together](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/blob/11f8a99ba13d0d1260e432f4143599cd71b3dcd0/docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build also reports ABI 20317. Do not mix this profile with an ABI 20316 library. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
+For the original **ABI 20317** measurements, check out [the complete Atlas revision](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/tree/58cd5a867e7adc27babb8ff54804961649da941f) and follow its instructions instead. The commands here build the **ABI 20401 port control**. They do not reproduce the historical binary or certify numerical parity. The control combines two-wave expert execution and exact candidate selection with conditional Q32 verification and restored-prefix prefill on G3 with [S10, S11 and C16](1214-short-paths.md) and [Vision](1214-vision.md). For the earlier G3 + S10/S11/C16 build, use [its source and recipe together](https://github.com/SwampMechanism/1Cat-vLLM-DeepSeek-V4.1-Flash-EXL3/blob/11f8a99ba13d0d1260e432f4143599cd71b3dcd0/docs/deepseek-v41-1214-sm70.md#rebuild-the-measured-profile). ABI 20313 and the older tables describe earlier builds. The [M5 → G3 comparison](1214-streaming.md) predates these additions. Use Linux, Bash, CUDA 12.8.93 with SM70, CMake ≥3.20, a compatible C++20 compiler, Ninja and Rust 1.95.0. Serving requires `libnccl.so.2`; optional audits also use rustfmt, Clippy, ShellCheck, `readelf` and `cuobjdump`. Keep the CLI and library from the same build on both stages, even if another build reports the same ABI. Never use either upstream ABI 20400 or Atlas ABI 20317 libraries with this binary. This is a colocated 1214 profile. The unmodified upstream checkout is needed for stock V4.1 INT8+DCP and disaggregated PD. A stock config-only estimate is not admission of such a pack.
 
 **Private client only:** the final `feat+=` line enables a CPU cache for a single trusted client connecting directly over HTTP/1.1. Omit that entire line for a shared server or a proxy. `warm-token-private` asserts isolation; it does not enforce it. Direct mode can qualify without an API key, and the server cannot detect all connection pooling.
 
@@ -65,9 +78,11 @@ feat+=,onecat-models/target12-fused,onecat-engine/pp-target12-owner,onecat-model
 feat+=,onecat-models/target12-reuse,onecat-models/chain13
 feat+=,onecat-engine/pp-wide-q,onecat-models/ll-post-ffn,onecat-models/mla-medium-owner
 feat+=,onecat-engine/pp-restore-pipe
-feat+=,onecat-models/exl3-flow-zip
 # Dedicated direct client only. Omit the next line for shared or proxied service.
 feat+=,onecat-serve/warm-token-direct,onecat-serve/warm-token-private,onecat-serve/warm-token-timing
+feat+=,onecat-models/exl3-flow-zip
+extra=()
+# Insert any optional experiment delta here, before configuring a fresh build.
 cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DONECAT_TARGET_FAST=ON -DONECAT_GRAPH_TIMERS=ON -DONECAT_PROPOSAL_SHADOW=ON \
@@ -77,7 +92,8 @@ cmake -S csrc/sm70 -B "$OUT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DONECAT_TARGET12_VERIFY2=ON -DONECAT_TARGET12_VERIFY3=ON \
   -DONECAT_VERIFY_TC=OFF -DONECAT_VERIFY_TOPK=ON \
   -DONECAT_MHC_WAVE26=ON -DONECAT_MLA_HIT2=ON \
-  -DONECAT_EXL3_FLOW_ZIP=ON -DONECAT_ORDINAL_VERIFY=ON -DONECAT_ORBIT_SELECT=ON
+  -DONECAT_EXL3_FLOW_ZIP=ON -DONECAT_ORDINAL_VERIFY=ON -DONECAT_ORBIT_SELECT=ON \
+  -DONECAT_ATLAS_FP16=ON -DONECAT_ATLAS_ENGRAM=ON -DONECAT_ATLAS_MOE=ON "${extra[@]}"
 cmake --build "$OUT/build" -j 3 --target 1cat_sm70
 common=(--manifest-path crates/Cargo.toml --workspace --locked --offline)
 cargo build "${common[@]}" --release --features "$feat"
@@ -89,7 +105,7 @@ ls -l "$cli" "$OUT/build/lib1cat_sm70.so" "$OUT/target/release/examples/engram12
 
 `pp-c4-target` enables the [concurrent profile](1214-concurrency.md), including isolated rows. `pp-near-verify`, `pp-mixed-pair` and `pp-agent-cache` add an 8,192-token verify tier, bounded turns and extra MLA snapshots subject to the full KV capacity requirement. `pp-mixed-bridge`, `pp-fast-sample` and `pp-local-b1` enable an independent verification between prompt chunks, early sampling setup and an optional 5,120-token physical graph on PP0. `target12-fused`, `pp-target12-owner`, `engram-b1-prep`, `target12-reuse`, `chain13` and the four `ONECAT_TARGET12_*` options enable the [short target paths](1214-short-paths.md#activation).
 
-- **Routed experts:** `exl3-flow-zip` and `ONECAT_EXL3_FLOW_ZIP` enable the [two-wave route](../csrc/sm70/kernels/moe/moe_exl3.cu) on eligible text-only B1 verify graphs (5 or 6 rows). Look for `EXL3 route preflight` with all four votes per stage and `EXL3 route recordings` with 10 narrow and 10 wide layers per rank for each width. Ordinary one-row decode, eager forwards and the draft model keep their original routes. [Buffer and event rules](../csrc/sm70/include/onecat/ops_moe.h) apply to direct callers; only an unsupported route may be retried with separate operations.
+- **Routed experts:** `exl3-flow-zip` and `ONECAT_EXL3_FLOW_ZIP` enable the [two-wave route](../csrc/sm70/kernels/moe/moe_exl3.cu) on eligible text-only B1 verify graphs (5 or 6 rows). Look for `EXL3 route preflight` with all four votes per stage and `EXL3 route recordings` with 10 narrow and 10 wide layers per rank for each width. Ordinary one-row decode, eager forwards and the draft model keep their original routes. [Buffer and event rules](../csrc/core/include/onecat/ops_moe.h#L334) apply to direct callers; only an unsupported route may be retried with separate operations.
 - **Long verify:** `ONECAT_ORDINAL_VERIFY` addresses compact candidate scores by ordinal. `ONECAT_ORBIT_SELECT` uses [exact threshold selection](../csrc/sm70/kernels/attention/mla_indexer_orbit.cuh) with deterministic tie handling. These options affect eligible late consumers of the layer-20 candidate list, not the sampler or KV format.
 - **DSpark5:** `pp-wide-q` conditions each subsequent proposal on the sampled token. Q32 uses 8 ID stripes per TP rank, not global top-32. It changes neither sampling `top_k=64` nor attention `index_topk=512`. Keep `ONECAT_PROPOSAL_GROUPS=ON` and use matching Rust and native builds on both stages. Old proposal layouts are incompatible. Paired verification keeps the two FP16 output projections separate to preserve single-request accumulation order.
 - **Prefill:** `pp-restore-pipe` allows one eligible successor chunk after a restored prefix. It does not enable live decode-tail reuse. Leave `pp-tail-shadow` and `pp-tail-reuse` off.
@@ -121,7 +137,7 @@ cmake --build "$OUT/build" -j 3 --target test_mla_tp4 test_markov_groups bench_t
 )
 ```
 
-On a **reserved, idle** 8× V100 system only, confirm mapping, topology and library resolution before device tests. Adapt both masks to actual NVLink groups. Inspect `doctor --json` for `healthy=true`, 8 GPUs and ABI 20317. The CTest invocation below is for the second group, not 2 runs of the suite.
+On a **reserved, idle** 8× V100 system only, confirm mapping, topology and library resolution before device tests. Adapt both masks to actual NVLink groups. Inspect `doctor --json` for `healthy=true`, 8 GPUs and ABI 20401. The CTest invocation below is for the second group, not 2 runs of the suite.
 
 ```bash
 unset NVIDIA_VISIBLE_DEVICES

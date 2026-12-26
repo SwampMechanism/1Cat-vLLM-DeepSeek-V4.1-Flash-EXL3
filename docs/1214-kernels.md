@@ -13,7 +13,7 @@ as 5/5/4/4, rotating the extra groups from `global_layer % 4`. Each rank owns a 
 and W3 (up) align with the inputs of W2 (down). The nonlinearity stays local; only the resulting hidden vectors need a TP sum.
 
 The [packer](../crates/onecat-weights/src/pack_dsv41_exl3/mod.rs#L169) copies pairs of 16×16 trellis tiles into `.1cw` strips of 32 outputs, ordered by strip then input tile, without requantizing.
-Each global ID addresses a [record](../csrc/sm70/include/onecat/ops_moe.h#L226): `(offset in 32-bit words, local scale row, twice_bits, 0)`.
+Each global ID addresses a [record](../csrc/core/include/onecat/ops_moe.h#L262): `(offset in 32-bit words, local scale row, twice_bits, 0)`.
 Each FP16 scale row holds 6 vectors: `SU1, SU3, SV1, SV3, SU2, SV2`. W1/W3/W2 share a rate, but adjacent experts can differ.
 The [digit plan](../crates/onecat-weights/src/pack_dsv41_exl3/plan.rs#L122) uses 2/3/4/5 bits; the decoder also accepts 2.5 (`twice_bits=5`, not plan digit `5`). The reported 2.90 bpw counts routed codes only.
 
@@ -25,7 +25,7 @@ selects 6 of 384 experts by `sqrt(softplus(logit)) + bias` but normalizes the **
 
 For eligible B1 text verification graphs, the [combined path](../csrc/sm70/kernels/moe/moe_exl3.cu#L676) writes the same route outputs but [prepares the inputs during selection](../csrc/sm70/kernels/moe/exl3_flow.cuh#L152).
 It splits the tile range after 11 tiles for 5 rows and after 13 for 6 rows. Each stream runs its own W1/W3, activation and W2 chain. Reduction waits for both chains and the shared expert, then consumes the slots in the original order.
-Score pairs must stay separate from the active projection workspace: several blocks still read them while others start writing the plan. The [entry point](../csrc/sm70/include/onecat/ops_moe.h#L278) rejects overlap before submission. Only `UNSUPPORTED` allows fallback.
+Score pairs must stay separate from the active projection workspace: several blocks still read them while others start writing the plan. The [entry point](../csrc/core/include/onecat/ops_moe.h#L334) rejects overlap before submission. Only `UNSUPPORTED` allows fallback.
 The [capture pass](../crates/onecat-models/src/deepseek_v41/reuse.rs#L130), not a diagnostic counter, controls admission. A failed graph preparation cannot opt an eager retry into this route.
 
 The FP8 shared expert keeps its 576-channel shard. Direct QPN8 projections can overlap routing at ≤64 rows. Above 256 rows, prefill can fork **after** routing
@@ -83,8 +83,8 @@ Rust then runs the TP AllReduce in FP32. Fixed route order does not imply bitwis
 
 ## How the same 6 queries reach history
 
-[MLA](../crates/onecat-models/src/deepseek_v41/mla.rs#L605) precedes the MoE. Its [window ring](../csrc/sm70/kernels/attention/mla_attn_cache.cuh) reserves `128 + max_step` rows per sequence slot:
-writing a whole step before reading must not evict the accepted tail. Only [latent and index history](../csrc/sm70/kernels/attention/mla_history.cuh) grows by 16-token pages.
+[MLA](../crates/onecat-models/src/deepseek_v41/mla.rs) precedes the MoE. Its [window ring](../csrc/core/kernels/attention/mla_attn_cache.cuh) reserves `128 + max_step` rows per sequence slot:
+writing a whole step before reading must not evict the accepted tail. Only [latent and index history](../csrc/core/kernels/attention/mla_history.cuh) grows by 16-token pages.
 Rank `r` owns rows `4j + r` within each compressed page. A [TP barrier](../crates/onecat-models/src/deepseek_v41/kv.rs#L141) publishes writes before peer reads.
 At 512 latent + 128 index FP16 elements per row, [PP0](../crates/onecat-plan/src/exl3_kv.rs) stores 3 ratio-2 (C2) sources (L2/8/14) × 2 rows = 7,680 bytes per rank per page;
 PP1 stores 1 ratio-1 source (L20) × 4 rows = 5,120. Rings and scratch are extra.
@@ -100,7 +100,7 @@ A gather and remap restore logical column order. Ranks [agree before capture](..
 Above 16,384 **live** keys, L20 also [selects 2,047 blocks](../csrc/sm70/kernels/attention/mla_indexer_causal.cu#L779) by max score over 8 keys and pins the newest block.
 L24/28/32/36 choose their **own** top 512 from these candidates. At [verify tiers](../crates/onecat-models/src/deepseek_v41/verify.rs#L27) starting at 98,304 they can
 [score only candidates](../csrc/sm70/kernels/attention/mla_indexer_verify.cuh). The [ordinal path](../csrc/sm70/kernels/attention/mla_indexer_ordinal.cuh) addresses the candidate list by position. Its [Top512 selector](../csrc/sm70/kernels/attention/mla_indexer_orbit.cuh) uses the full FP32 score and original ordinal to resolve ties. By contrast, [compact prefill](../csrc/sm70/kernels/attention/mla_indexer_compact.cuh) still computes dense scores,
-then gathers FP16 scores for a smaller reduction, preserving the scalar tail. [Split decode attention](../csrc/sm70/kernels/attention/mla_attn_hmma.cu#L567) consumes the window
+then gathers FP16 scores for a smaller reduction, preserving the scalar tail. [Split decode attention](../csrc/core/kernels/attention/mla_attn_hmma.cu) consumes the window
 and selected keys in tiles of 32, with FP32 softmax statistics but FP16 partial vectors and output.
 
 ## What survives a step
@@ -113,7 +113,7 @@ The [draft W2 kernel](../csrc/sm70/kernels/moe/moe_mxfp4_decode.cu) uses one FP3
 
 PP1's MXFP4 drafter supplies 5 proposals. [Paired K5/K6 graphs](../crates/onecat-engine/src/pp_worker/adaptive_b1.rs#L243) verify 4 or 5 plus the anchor. On eligible sampled B1 steps,
 [16 group winners](../csrc/sm70/kernels/spec_decode/v41_markov_persistent.cuh#L308) define [proposal masses](../crates/onecat-engine/src/pp_worker/sparse_q.rs#L121). After a draw departs from the greedy path, later proposals are deterministic; proposal 5 always is.
-The verifier needs the full proposal `q`, not just the drawn ID: [rejection](../csrc/sm70/kernels/spec_decode/rejection_sparse.cuh) samples in proportion to `max(p−q, 0)` over the target distribution `p` (top 64).
+The verifier needs the full proposal `q`, not just the drawn ID: [rejection](../csrc/core/kernels/spec_decode/rejection_sparse.cuh) samples in proportion to `max(p−q, 0)` over the target distribution `p` (top 64).
 [Commit](../crates/onecat-models/src/deepseek_v41/verify.rs#L364) advances C2 and Engram through accepted input rows only. The [persistent Markov synchronization risk](deepseek-v41-1214-sm70.md#markov-synchronization-limitation) remains.
 
 [Vision B](1214-vision.md) reuses SM70 operators in a [Rust tower](../crates/onecat-vision/src/deepseek_vit_gpu.rs#L215) on PP0. Both stages apply a separate router bias to image spans during prefill, not decode.
