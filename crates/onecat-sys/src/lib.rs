@@ -1170,11 +1170,26 @@ impl Comm {
     }
 }
 
+/// Opaque comm handle moved to a detached destroy thread.
+struct CommDestroyRaw(*mut ffi::OnecatCommImpl);
+unsafe impl Send for CommDestroyRaw {}
+impl CommDestroyRaw {
+    fn destroy(self) {
+        unsafe { ffi::onecat_comm_destroy(self.0) }
+    }
+}
+
 impl Drop for Comm {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { ffi::onecat_comm_destroy(self.raw) };
+            // ncclCommDestroy is collective: all ranks must call it concurrently.
+            // On an asymmetric error path (one rank errors, peers keep the comm)
+            // a synchronous destroy deadlocks forever and masks the real error.
+            // Destroy detached so init errors surface; the stage aborts anyway.
+            let raw = self.raw;
             self.raw = ptr::null_mut();
+            let raw = CommDestroyRaw(raw);
+            std::thread::spawn(move || raw.destroy());
         }
     }
 }
